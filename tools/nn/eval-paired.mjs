@@ -1,0 +1,187 @@
+// Compare two fixed NN checkpoints in the same full-physics scenarios.
+import fs from 'node:fs';
+import { createHash } from 'node:crypto';
+import { dirname } from 'node:path';
+import { parseArgs } from 'node:util';
+import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads';
+import { runGame, mulberry32 } from '../headless.mjs';
+import { START_ORDER } from '../../js/auto.js';
+import { BLUE, RED, other } from '../../js/constants.js';
+import { Policy } from '../../js/nn/policy.js';
+import { ROBOT_ORDER } from '../../js/robotConfigs.js';
+
+const TEAM_SIZES = [1, 3];
+const OPPONENTS = ['scorer', 'defense', 'hybrid'];
+const POLICY_A = 'runs/desktop-gpu-v2/policy/current.json';
+const POLICY_B = 'runs/desktop-from-ai-v1/policy/current.json';
+const DEFAULT_ROBOTS = '4414,4946,2910';
+const DEFAULT_SEED = 7201;
+
+function selection(value, allowed, name) {
+  const items = [...new Set(value.split(',').map((item) => item.trim()))];
+  if (items.some((item) => !allowed.includes(item))) {
+    throw new Error(`--${name} accepts a comma-separated list of ${allowed.join(', ')}`);
+  }
+  return items;
+}
+
+function integer(value, name, min, max = Number.MAX_SAFE_INTEGER) {
+  const n = Number(value);
+  if (!/^\d+$/.test(value) || !Number.isSafeInteger(n) || n < min || n > max) {
+    throw new Error(`--${name} must be an integer between ${min} and ${max}`);
+  }
+  return n;
+}
+
+function loadPolicy(path) {
+  try {
+    const bytes = fs.readFileSync(path);
+    const checkpoint = JSON.parse(bytes.toString('utf8'));
+    const { info, version } = new Policy(checkpoint);
+    return {
+      checkpoint,
+      identity: {
+        path, run: info.run ?? null, version,
+        sha256: createHash('sha256').update(bytes).digest('hex'),
+      },
+    };
+  } catch (error) {
+    throw new Error(`Cannot load policy ${path}: ${error.message}`, { cause: error });
+  }
+}
+
+function scenarioFor(round, teams, opp, robots, baseSeed) {
+  const teamIndex = TEAM_SIZES.indexOf(teams);
+  const oppIndex = OPPONENTS.indexOf(opp);
+  // Keep each scenario's seed and lineup stable when running a subset.
+  const seed = (baseSeed + (round * TEAM_SIZES.length + teamIndex) * OPPONENTS.length + oppIndex) >>> 0;
+  const alliance = (baseSeed + round + teamIndex + oppIndex) % 2 === 0 ? BLUE : RED;
+  const roster = Array.from({ length: teams }, (_, i) => robots[(round + oppIndex + i) % robots.length]);
+  const random = mulberry32(seed);
+  const slots = [BLUE, RED].flatMap((side) => {
+    const starts = [...START_ORDER];
+    const driver = side === alliance ? 'nn' : opp;
+    const auto = driver === 'nn' ? 'none' : 'best';
+    return Array.from({ length: 3 }, (_, i) => {
+      if (i >= teams) return { driver: 'empty' };
+      const [start] = starts.splice(Math.floor(random() * starts.length), 1);
+      return { robot: roster[i], driver, auto, start, skill: 'champs' };
+    });
+  });
+  return { round: round + 1, teams, opp, seed, alliance, slots };
+}
+
+async function play({ alliance, slots, seed }, policy) {
+  // Use explicit slots for both team sizes so every robot has a recorded start and model.
+  const game = await runGame({ matchMode: '3v3', alliance, slots, slotPolicy: policy }, { seed });
+  const nn = game[alliance].total;
+  const them = game[other(alliance)].total;
+  return { nn, them, margin: nn - them, result: nn > them ? 'win' : nn < them ? 'loss' : 'tie', ...game };
+}
+
+function playInWorker(scenario, checkpoint) {
+  // Cold and warm game setup consume different numbers of random draws from the
+  // seeded stream. A fresh worker gives both policies the same initial caches.
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(new URL(import.meta.url), { workerData: { scenario, checkpoint } });
+    let result;
+    worker.once('message', (value) => { result = value; });
+    worker.once('error', reject);
+    worker.once('exit', (code) => {
+      if (code === 0 && result) resolve(result);
+      else reject(new Error(`Match at seed ${scenario.seed} exited without a result (code ${code})`));
+    });
+  });
+}
+
+function summarize(pairs) {
+  const mean = (value) => Number((pairs.reduce((sum, pair) => sum + value(pair), 0) / pairs.length).toFixed(1));
+  const wins = (key) => pairs.filter((pair) => pair[key].result === 'win').length;
+  return {
+    Pairs: pairs.length,
+    'Avg A pts': mean(({ a }) => a.nn),
+    'Avg B pts': mean(({ b }) => b.nn),
+    'B-A pts': mean(({ a, b }) => b.nn - a.nn),
+    'B-A margin': mean(({ a, b }) => b.margin - a.margin),
+    'Wins A/B': `${wins('a')}/${wins('b')}`,
+  };
+}
+
+async function main() {
+  const { values } = parseArgs({
+    options: {
+      help: { type: 'boolean', short: 'h' },
+      'policy-a': { type: 'string', default: POLICY_A },
+      'policy-b': { type: 'string', default: POLICY_B },
+      rounds: { type: 'string', default: '1' },
+      robots: { type: 'string', default: DEFAULT_ROBOTS },
+      teams: { type: 'string', default: TEAM_SIZES.join(',') },
+      opponents: { type: 'string', default: OPPONENTS.join(',') },
+      seed: { type: 'string', default: String(DEFAULT_SEED) },
+      out: { type: 'string' },
+    },
+  });
+  if (values.help) {
+    console.log(`node --import ./tools/node-env.mjs tools/nn/eval-paired.mjs [options]
+  --policy-a PATH    First policy JSON (default: ${POLICY_A})
+  --policy-b PATH    Second policy JSON (default: ${POLICY_B})
+  --rounds N         Pairs per team size and opponent (default: 1)
+  --robots LIST      Comma-separated robot pool (default: ${DEFAULT_ROBOTS})
+  --teams LIST       Team sizes (default: ${TEAM_SIZES.join(',')})
+  --opponents LIST   Champs strategies (default: ${OPPONENTS.join(',')})
+  --seed N           Base seed (default: ${DEFAULT_SEED})
+  --out PATH         New JSONL file (default: runs/paired-compare-<timestamp>.jsonl)`);
+    return;
+  }
+
+  const rounds = integer(values.rounds, 'rounds', 1);
+  const baseSeed = integer(values.seed, 'seed', 0, 0xffffffff);
+  const robots = selection(values.robots, ROBOT_ORDER, 'robots');
+  const sizes = selection(values.teams, TEAM_SIZES.map(String), 'teams').map(Number);
+  const opponents = selection(values.opponents, OPPONENTS, 'opponents');
+  const a = loadPolicy(values['policy-a']);
+  const b = loadPolicy(values['policy-b']);
+  const policies = { a: a.identity, b: b.identity };
+  const out = values.out ?? `runs/paired-compare-${Date.now()}.jsonl`;
+  fs.mkdirSync(dirname(out), { recursive: true });
+  const file = fs.openSync(out, 'wx');
+  const pairs = [];
+  const total = rounds * sizes.length * opponents.length;
+  try {
+    console.log(`A: ${policies.a.path}\nB: ${policies.b.path}\nWriting ${total} pairs to ${out}`);
+    for (let round = 0; round < rounds; round++) {
+      for (const teams of sizes) {
+        for (const opp of opponents) {
+          const scenario = scenarioFor(round, teams, opp, robots, baseSeed);
+          console.log(`[${pairs.length + 1}/${total}] ${teams}v${teams} ${opp}, seed ${scenario.seed}`);
+          const [first, second] = await Promise.all([
+            playInWorker(scenario, a.checkpoint),
+            playInWorker(scenario, b.checkpoint),
+          ]);
+          const pair = { ...scenario, policies, a: first, b: second };
+          fs.appendFileSync(file, JSON.stringify(pair) + '\n');
+          pairs.push(pair);
+        }
+      }
+    }
+  } finally {
+    fs.closeSync(file);
+  }
+  const breakdown = sizes.flatMap((teams) => opponents.map((opp) => [
+    `${teams}v${teams} ${opp}`,
+    summarize(pairs.filter((pair) => pair.teams === teams && pair.opp === opp)),
+  ]));
+  console.table(Object.fromEntries([...breakdown, ['ALL', summarize(pairs)]]));
+}
+
+if (isMainThread) {
+  try {
+    await main();
+  } catch (error) {
+    console.error(error.message);
+    process.exitCode = 1;
+  }
+} else {
+  const { scenario, checkpoint } = workerData;
+  parentPort.postMessage(await play(scenario, new Policy(checkpoint)));
+}
