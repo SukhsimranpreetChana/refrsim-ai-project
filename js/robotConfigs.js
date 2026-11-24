@@ -1312,6 +1312,7 @@ ROBOTS['7769'] = {
     // all the way up)
     hood: { x: -0.2286, y: 0.4953, r: 0.123, cadDeg: 79, stowDeg: 79 },
     bps: 20, // not published: its physical ball path sets the rate (tools/mechlab7769.mjs dump)
+    hubShotMaxSpeed: 0.25,
     hoodMin: 37, hoodMax: 79,
     speedMax: 11.0, // (its FUEL slip on the wheels past ~4000 RPM: ~11 m/s at its last pass row, 5440 RPM)
     spin: 0.9, // (the backspin its FUEL leave with, R w / v, about: tools/pass-range.mjs; its shot tables carry its Magnus lift)

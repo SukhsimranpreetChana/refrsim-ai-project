@@ -225,6 +225,65 @@ While training runs, the newest network is written to `js/nn/driver.json` after 
 
 More matches give a better clone; 10 or more is a good start. Play the way you want it to play.
 
+### Train across chassis with FRSim replays
+
+The live FRSim replays contain scores, clock updates, and game state. Use
+`replay_profile.py` to fit scoring pace from their FUEL events and from the
+repository's solo scoring CSVs. It holds out whole matches, deduplicates replay
+files, and reports solo, 1v1, 2v1, and 2v2 scores by format. The profile gives
+extra weight to simulator demonstrations around the windows when players score.
+The Scorer demonstration recorder supplies the actual movement and button labels.
+
+From the repository root in PowerShell, place your exported FRSim replays in
+`frsim-replays` and choose an unused run name. Set `$base` to your best MLP
+policy export.
+
+```powershell
+$py = '.\.venv\Scripts\python.exe'
+$base = 'runs/4414-real/policy/current.json'
+$run = 'frsim-all-robots'
+$demos = 'recordings-ai-scorer-all'
+$profile = "runs/$run/replay-profile.json"
+
+& $py tools/nn/replay_profile.py --replays frsim-replays --solo-csv expert-replay-data --out $profile
+node --import ./tools/node-env.mjs tools/nn/record-ai.mjs --strategy scorer --robots all --teams '1,2,3' --matches-per-robot 2 --workers 12 --out $demos
+& $py tools/nn/train.py --run $run --init-policy $base --bc $demos --replay-profile $profile --bc-only --bc-epochs 15 --lr 0.0005 --device cuda --no-publish
+```
+
+`--matches-per-robot` makes sure every supported chassis appears at each team
+size. `--init-policy` seeds the actor from a policy JSON and starts a fresh
+critic and optimizer. The clone is saved in `runs/<run>/policy/current.json`
+alongside a resumable `ckpt.pt`.
+
+Train a second clone with uniform demonstration weights as a control. Compare
+both clones on held-out matches before choosing whether to use the profile
+for the larger run.
+
+For the first million decisions with full physics, start with 12 simulation
+workers and use the GPU for learning. After measuring decisions per second,
+try 16 workers if they improve throughput on your machine.
+
+```powershell
+& $py tools/nn/train.py --run $run --resume --device cuda --workers 12 --robots all --teams 1 1 2 3 --level 3 --teacher scorer --teacher-skill champs --bc $demos --replay-profile $profile --lr 0.0001 --total-steps 1000000 --no-publish
+```
+
+The simplified GPU simulator also includes all 17 chassis. Its shooting
+calibration includes 6328, 2056, and 7769. On 7769, HUB shots require slowing
+to 0.25 m/s or below, as in the full simulator.
+
+Evaluate on held-out setups. For example, 17 rounds with `--robots all` cover
+every chassis in 1v1 once per opponent in the current simulator. Inspect each
+robot's score differential and FUEL totals in the JSONL before choosing which
+policy to continue.
+
+```powershell
+node --import ./tools/node-env.mjs tools/nn/eval-paired.mjs --policy-a $base --policy-b "runs/$run/policy/current.json" --robots all --teams 1 --opponents 'scorer,hybrid' --rounds 17 --seed 23001 --out "runs/$run/held-out-23001.jsonl"
+```
+
+For transfer, compare against FRSim replays of the same match format. Each
+additional chassis needs a simulator configuration and checks that its intake,
+shooter, autonomous behavior, and drive limits match FRSim.
+
 ### Opponent curriculum
 It starts alone on the field and moves up a level once it wins at least 55% of matches against everything in the level before it:
 

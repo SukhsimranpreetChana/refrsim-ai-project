@@ -10,7 +10,8 @@ import { BLUE, RED, other } from '../../js/constants.js';
 import { Policy } from '../../js/nn/policy.js';
 import { ROBOT_ORDER } from '../../js/robotConfigs.js';
 
-const TEAM_SIZES = [1, 3];
+const DEFAULT_TEAM_SIZES = [1, 3];
+const TEAM_SIZES = [1, 2, 3];
 const OPPONENTS = ['scorer', 'defense', 'hybrid'];
 const POLICY_A = 'runs/desktop-gpu-v2/policy/current.json';
 const POLICY_B = 'runs/desktop-from-ai-v1/policy/current.json';
@@ -51,10 +52,13 @@ function loadPolicy(path) {
 }
 
 function scenarioFor(round, teams, opp, robots, baseSeed) {
-  const teamIndex = TEAM_SIZES.indexOf(teams);
+  const teamIndex = teams === 2 ? 2 : DEFAULT_TEAM_SIZES.indexOf(teams);
   const oppIndex = OPPONENTS.indexOf(opp);
   // Keep each scenario's seed and lineup stable when running a subset.
-  const seed = (baseSeed + (round * TEAM_SIZES.length + teamIndex) * OPPONENTS.length + oppIndex) >>> 0;
+  // Reserve a separate seed range for 2v2 so earlier 1v1 and 3v3 benchmarks stay reproducible.
+  const sequence = teams === 2 ? 0x80000000 + round * OPPONENTS.length
+    : (round * DEFAULT_TEAM_SIZES.length + teamIndex) * OPPONENTS.length;
+  const seed = (baseSeed + sequence + oppIndex) >>> 0;
   const alliance = (baseSeed + round + teamIndex + oppIndex) % 2 === 0 ? BLUE : RED;
   const roster = Array.from({ length: teams }, (_, i) => robots[(round + oppIndex + i) % robots.length]);
   const random = mulberry32(seed);
@@ -115,7 +119,7 @@ async function main() {
       'policy-b': { type: 'string', default: POLICY_B },
       rounds: { type: 'string', default: '1' },
       robots: { type: 'string', default: DEFAULT_ROBOTS },
-      teams: { type: 'string', default: TEAM_SIZES.join(',') },
+      teams: { type: 'string', default: DEFAULT_TEAM_SIZES.join(',') },
       opponents: { type: 'string', default: OPPONENTS.join(',') },
       seed: { type: 'string', default: String(DEFAULT_SEED) },
       out: { type: 'string' },
@@ -126,8 +130,8 @@ async function main() {
   --policy-a PATH    First policy JSON (default: ${POLICY_A})
   --policy-b PATH    Second policy JSON (default: ${POLICY_B})
   --rounds N         Pairs per team size and opponent (default: 1)
-  --robots LIST      Comma-separated robot pool (default: ${DEFAULT_ROBOTS})
-  --teams LIST       Team sizes (default: ${TEAM_SIZES.join(',')})
+  --robots LIST      Comma-separated robot pool or all (default: ${DEFAULT_ROBOTS})
+  --teams LIST       Team sizes from 1,2,3 (default: ${DEFAULT_TEAM_SIZES.join(',')})
   --opponents LIST   Champs strategies (default: ${OPPONENTS.join(',')})
   --seed N           Base seed (default: ${DEFAULT_SEED})
   --out PATH         New JSONL file (default: runs/paired-compare-<timestamp>.jsonl)`);
@@ -136,7 +140,7 @@ async function main() {
 
   const rounds = integer(values.rounds, 'rounds', 1);
   const baseSeed = integer(values.seed, 'seed', 0, 0xffffffff);
-  const robots = selection(values.robots, ROBOT_ORDER, 'robots');
+  const robots = values.robots === 'all' ? ROBOT_ORDER : selection(values.robots, ROBOT_ORDER, 'robots');
   const sizes = selection(values.teams, TEAM_SIZES.map(String), 'teams').map(Number);
   const opponents = selection(values.opponents, OPPONENTS, 'opponents');
   const a = loadPolicy(values['policy-a']);

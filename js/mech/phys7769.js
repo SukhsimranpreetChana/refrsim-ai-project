@@ -33,7 +33,7 @@ const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
 const HALF = 0.35; // the hopper's half width (its walls)
 // its gates (estimates): the wheels within 4% of the shot, the hood within HOOD.tol, the heading within
 // 4 deg (10 passing), stopped (under 0.25 m/s) for a HUB shot
-const TOL = { rpm: 0.04, aim: 4 * DEG, passAim: 10 * DEG, speed: 0.25 };
+const TOL = { rpm: 0.04, aim: 4 * DEG, passAim: 10 * DEG };
 const IDLE = { share: 0.7, rpm: 1500 };
 // the shot table (estimates: no code is public): distance from the robot's center to the HUB's center
 // (m) -> shooter RPM, hood (deg up and back from down). The hood's schedule is set (the flattest
@@ -171,7 +171,7 @@ export class Physical7769 extends PhysicalRobot {
     const v = r.estVel(), speed = Math.hypot(v.x, v.z), aim = Math.abs(r.aimErr ?? Infinity);
     const spun = !!want && Math.abs(now - want.rpm) <= TOL.rpm * want.rpm;
     const hoodOk = Math.abs(this.hoodDeg - this.hoodGoal) <= HOOD.tol;
-    const ready = !!want && spun && hoodOk && (pass ? aim <= TOL.passAim : aim <= TOL.aim && speed <= TOL.speed);
+    const ready = !!want && spun && hoodOk && (pass ? aim <= TOL.passAim : aim <= TOL.aim && speed <= r.cfg.shooter.hubShotMaxSpeed);
     this.feed = on && feeding && ready && r.passClear !== false;
     // (the trigger held at a shot: the shuffle runs from then, whether or not the gates hold)
     const shooting = on && feeding && !!want;

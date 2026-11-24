@@ -96,6 +96,8 @@ class GpuSim:
         self.S['latched'] = spec('latched') > 0.5
         self.S['fits'] = spec('fitsTrench') > 0.5
         self.S['packs'] = spec('packs') > 0.5
+        speed_limits = [P['robots'][r].get('hubShotMaxSpeed') for r in self.order]
+        self.S['hubShotMaxSpeed'] = torch.tensor([math.inf if v is None else v for v in speed_limits], device=d)
         tab = lambda k: torch.tensor([[float('nan') if v is None else v for v in P['robots'][r][k]] for r in self.order], device=d)
         self.hubV, self.passV = tab('hubV'), tab('passV')
         # share of shots that score, by robot, at 0 / 33 / 66 / 100% of its top speed (measured in
@@ -759,6 +761,8 @@ class GpuSim:
         self.vel = self.vel - torch.stack([dvx.sum(-1), dvz.sum(-1)], -1) * (0.215 / mass[..., None])
 
         # ---- shoot / pass: feed while ready
+        spd = self.vel.norm(dim=-1)
+        self.ready = self.ready & (passMode | (spd <= self.spec('hubShotMaxSpeed')))
         period = 1.0 / self.spec('bps')
         self.feedT = torch.minimum(self.feedT + h, period * 1.5)
         fire = wantShoot & self.ready & has & (self.feedT >= period)
@@ -769,7 +773,6 @@ class GpuSim:
         fire = fire & (nheld > 0)
         first = mine.to(torch.uint8).argmax(-1)
         last = (mine.to(torch.int16) * self._ar_bb16).argmax(-1)
-        spd = self.vel.norm(dim=-1)
         fr = (spd / ms.clamp(min=0.1)).clamp(0, 1) * 3
         i0 = fr.floor().long().clamp(max=2)
         acc = self.shotAcc[self.rtype]

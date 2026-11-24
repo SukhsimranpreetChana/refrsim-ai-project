@@ -47,6 +47,7 @@ for (const key of ROBOT_ORDER) {
     latched: !!ic.latched, capIn, capOut, capMax: r.maxCapacity(),
     turret: sh.type !== 'fixed', turrets: sh.turrets ? sh.turrets.length : 1,
     bps: sh.bps, spinTau: sh.spinTau, speedMax: sh.speedMax, turretRate: sh.turretRate || 0, turretRange: sh.turretRange || 0,
+    ...(sh.hubShotMaxSpeed == null ? {} : { hubShotMaxSpeed: sh.hubShotMaxSpeed }),
     fitsTrench: fitsTrench(cfg), starts, aimOffset: r.aimOffset, hubV, passV,
     // hoppers that pack FUEL jam before their listed capacity (tools/intake-test.mjs: ~0.8);
     // a single-file ball path (8793, 341) holds exactly what it fits

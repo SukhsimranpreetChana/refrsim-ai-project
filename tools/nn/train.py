@@ -443,6 +443,7 @@ class Trainer:
         self.own_hist = collections.defaultdict(lambda: collections.deque(maxlen=100))
         self.pool = []  # self-play snapshot paths
         self.demos = None
+        self.parent_policy = None
         self.teacher_start = None  # steps when it started learning from its teacher (--teacher)
         self.teacher_upd0 = None   # (updates then: it only copies it for --teacher-warmup updates)
 
@@ -458,6 +459,47 @@ class Trainer:
         self.opt = torch.optim.Adam([*self.actor.parameters(), *self.critic.parameters()], lr=a.lr, eps=1e-5)
         self.norm = RunningNorm(obs_dim)
 
+    def initialize_policy(self, path, obs_dim):
+        """Warm-start the actor from an inference export with a fresh optimizer and critic."""
+        d = json.loads(Path(path).read_text(encoding='utf-8-sig'))
+        if (d.get('format') != 'rebuilt-nn-policy' or d.get('arch', 'mlp') != 'mlp'
+                or d.get('activation', 'tanh') != 'tanh' or not 2 <= d.get('obsVersion', 0) <= OBS_VERSION):
+            raise ValueError('Expected a compatible tanh MLP policy export')
+        old_dim = d['obsDim']
+        hidden = d['hidden']
+        if not 1 <= old_dim <= obs_dim or not hidden or any(not isinstance(h, int) or h < 1 for h in hidden):
+            raise ValueError('Policy has incompatible observation or layer sizes')
+        mean, std, log_std = (np.asarray(d[key], dtype=np.float64) for key in ('obsMean', 'obsStd', 'logStd'))
+        if (mean.shape != (old_dim,) or std.shape != (old_dim,) or log_std.shape != (ACT_CONT,)
+                or any(not np.isfinite(a).all() for a in (mean, std, log_std)) or np.any(std <= 0)):
+            raise ValueError('Policy has invalid normalization or exploration values')
+        raw = np.frombuffer(base64.b64decode(d['weights'], validate=True), dtype='<f4')
+        layers = [old_dim, *hidden]
+        expected = sum((m + 1) * n for m, n in zip(layers, layers[1:])) + (hidden[-1] + 1) * (ACT_CONT + ACT_BIN)
+        if len(raw) != expected or not np.isfinite(raw).all():
+            raise ValueError('Policy contains invalid weights')
+        self.a.hidden = hidden
+        self.build(obs_dim)
+        linear = [m for m in self.actor.body if isinstance(m, nn.Linear)] + [self.actor.mu, self.actor.lg]
+        i = 0
+        with torch.no_grad():
+            for j, layer in enumerate(linear):
+                inputs = old_dim if j == 0 else layer.in_features
+                shape = (layer.out_features, inputs)
+                end = i + math.prod(shape)
+                layer.weight.zero_()
+                layer.weight[:, :inputs].copy_(torch.from_numpy(raw[i:end].reshape(shape).copy()))
+                i = end + layer.out_features
+                layer.bias.copy_(torch.from_numpy(raw[end:i].copy()))
+            self.actor.log_std.copy_(torch.from_numpy(log_std))
+        info = d.get('info') or {}
+        self.norm.mean[:old_dim] = mean
+        self.norm.var[:old_dim] = np.maximum(0, std ** 2 - 1e-8)
+        self.norm.count = max(1, info.get('steps') or 0)
+        self.version = d.get('version') or 0
+        self.parent_policy = {'run': info.get('run'), 'version': self.version, 'steps': info.get('steps')}
+        print(f'Initialized the actor from {path}')
+
     def save(self):
         ck = {
             'actor': self.actor.state_dict(), 'critic': self.critic.state_dict(), 'opt': self.opt.state_dict(),
@@ -468,6 +510,7 @@ class Trainer:
             'hist': {k: list(v) for k, v in self.hist.items()}, 'own_hist': {k: list(v) for k, v in self.own_hist.items()},
             'elapsed': self.elapsed(), 'teacher': self.teacher_key(), 'teacher_start': self.teacher_start,
             'teacher_upd0': self.teacher_upd0,
+            'parent_policy': self.parent_policy,
         }
         tmp = self.run / 'ckpt.tmp'
         torch.save(ck, tmp)
@@ -500,6 +543,7 @@ class Trainer:
         for g in self.opt.param_groups:
             g['lr'] = self.a.lr
         self.norm.load(ck['norm'])
+        self.parent_policy = ck.get('parent_policy')
         self.version, self.steps, self.updates = ck['version'], ck['steps'], ck['updates']
         self.level, self.pool, self.episodes = ck['level'], [p for p in ck['pool'] if Path(p).exists()], ck['episodes']
         for k, v in ck['hist'].items():
@@ -520,6 +564,7 @@ class Trainer:
             'hours': round(self.elapsed() / 3600, 2), 'episodes': self.episodes,
             'date': time.strftime('%Y-%m-%d %H:%M'), 'device': str(self.dev), 'arch': self.arch,
             'vs': {k: round(float(np.mean(v)), 1) for k, v in self.hist.items() if v},
+            **({'parentPolicy': self.parent_policy} if self.parent_policy else {}),
         }
 
     def export(self, path):
@@ -588,21 +633,37 @@ class Trainer:
                 pass
 
     # ---- behavior cloning (learning from recorded human driving)
+    def set_demos(self, obs, act):
+        weights = None
+        if self.a.replay_profile:
+            from replay_profile import demo_weights
+            weights = torch.from_numpy(demo_weights(self.a.replay_profile, obs)).to(self.dev)
+            print(f'Demonstration weights fitted from {self.a.replay_profile}')
+        self.demos = (torch.tensor(self.norm.apply(obs), device=self.dev), torch.tensor(act, device=self.dev), weights)
+
+    def demo_loss(self, indices):
+        X, Y, weights = self.demos
+        mu, lg = self.actor(X[indices])
+        loss = teacher_loss(mu, lg, Y[indices])
+        if weights is None:
+            return loss.mean()
+        weight = weights[indices]
+        return (loss * weight).sum() / weight.sum()
+
     def bc(self, obs, act, epochs):
         a = self.a
-        self.norm.update(obs)
-        X = torch.tensor(self.norm.apply(obs), device=self.dev)
-        Y = torch.tensor(act, device=self.dev)
-        opt = torch.optim.Adam(self.actor.parameters(), lr=1e-3)
-        n = len(X)
+        if not a.init_policy:
+            self.norm.update(obs)
+        self.set_demos(obs, act)
+        opt = torch.optim.Adam(self.actor.parameters(), lr=a.lr if a.init_policy else 1e-3)
+        n = len(obs)
         print(f'Learning from {n:,} recorded decisions ({n / 600:.1f} min) on {self.dev} ...')
         for ep in range(epochs):
             perm = torch.randperm(n, device=self.dev)
             tot = 0.0
             for i in range(0, n, 1024):
                 idx = perm[i:i + 1024]
-                mu, lg = self.actor(X[idx])
-                loss = ((mu - Y[idx, :ACT_CONT]) ** 2).sum(-1).mean() + nn.functional.binary_cross_entropy_with_logits(lg, Y[idx, ACT_CONT:], reduction='none').sum(-1).mean()
+                loss = self.demo_loss(idx)
                 opt.zero_grad()
                 loss.backward()
                 opt.step()
@@ -612,13 +673,13 @@ class Trainer:
         # a cloned policy acts with little noise at first so self-play starts out driving like you
         with torch.no_grad():
             self.actor.log_std.fill_(-1.2)
-        self.demos = (X, Y)
+        if a.init_policy:
+            self.version += 1
 
     def bc_loss(self, mb):
-        X, Y = self.demos
+        X, _, _ = self.demos
         idx = torch.randint(0, len(X), (mb,), device=self.dev)
-        mu, lg = self.actor(X[idx])
-        return ((mu - Y[idx, :ACT_CONT]) ** 2).sum(-1).mean() + nn.functional.binary_cross_entropy_with_logits(lg, Y[idx, ACT_CONT:], reduction='none').sum(-1).mean()
+        return self.demo_loss(idx)
 
     # ---- learning from a scripted AI (--teacher): it rides along with every robot the network
     # drives and says what it would do there (the network learns to play like it in the situations
@@ -876,7 +937,7 @@ class Trainer:
         if self.a.resume and a.bc:
             demos = load_demos(a.bc, self.obs_dim, max_n=a.bc_max)
             if demos is not None:
-                self.demos = (torch.tensor(self.norm.apply(demos[0]), device=self.dev), torch.tensor(demos[1], device=self.dev))
+                self.set_demos(*demos)
         if a.level is not None:
             self.level = max(0, min(len(LEVELS) - 1, a.level))
         if self.teacher_key() and self.teacher_start is None:
@@ -989,7 +1050,9 @@ class Trainer:
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--run', default='driver', help='run name (folder under runs/)')
-    p.add_argument('--resume', action='store_true', help='continue the run from runs/<run>/ckpt.pt')
+    start = p.add_mutually_exclusive_group()
+    start.add_argument('--resume', action='store_true', help='continue the run from runs/<run>/ckpt.pt')
+    start.add_argument('--init-policy', type=Path, help='start from a tanh MLP policy JSON in a new run')
     p.add_argument('--workers', type=int, default=0, help='simulation workers (default: CPU threads - 1)')
     p.add_argument('--device', default='auto', help='cuda, cpu or auto')
     p.add_argument('--full-priority', action='store_true', help="don't lower the workers' CPU priority")
@@ -1023,6 +1086,7 @@ def main():
     p.add_argument('--save-minutes', type=float, default=10)
     p.add_argument('--no-publish', dest='publish', action='store_false', help="don't write js/nn/driver.json")
     p.add_argument('--bc', help='folder of recordings (exported from the game) to learn from first')
+    p.add_argument('--replay-profile', type=Path, help='weight --bc examples by scoring pace from FRSim replay_profile.py')
     p.add_argument('--bc-epochs', type=int, default=30)
     p.add_argument('--bc-max', type=int, default=400000, help='use at most this many recorded decisions (a random sample)')
     p.add_argument('--bc-only', action='store_true', help='only clone the recordings, export and exit')
@@ -1037,6 +1101,12 @@ def main():
     p.add_argument('--teacher-steps', type=float, default=40e6, help='decisions over which the pull fades out')
     p.add_argument('--teacher-warmup', type=int, default=30, help='updates at the start in which it only copies the teacher (no trial and error yet)')
     a = p.parse_args()
+    if a.replay_profile and not a.bc:
+        p.error('--replay-profile requires --bc')
+    if a.init_policy and (ROOT / 'runs' / a.run / 'ckpt.pt').exists():
+        p.error('--init-policy needs a fresh run. Use --resume to continue an existing checkpoint.')
+    if a.init_policy and a.arch not in (None, 'mlp'):
+        p.error('--init-policy accepts only an MLP export')
     if a.robots == ['all']:
         a.robots = None
     if a.teacher_brain and not Path(a.teacher_brain).exists():
@@ -1044,15 +1114,22 @@ def main():
         a.teacher_brain = None
 
     tr = Trainer(a)
+    if a.init_policy:
+        try:
+            tr.initialize_policy(a.init_policy, OBS_DIM_FROM_JS())
+        except (KeyError, OSError, ValueError) as error:
+            p.error(f'--init-policy: {error}')
     if a.bc_only:
         if not a.bc:
             sys.exit('--bc-only needs --bc <folder>')
-        from_obs = OBS_DIM_FROM_JS()
-        tr.build(from_obs)
-        demos = load_demos(a.bc, from_obs)
+        if tr.obs_dim is None:
+            tr.build(OBS_DIM_FROM_JS())
+        demos = load_demos(a.bc, tr.obs_dim, max_n=a.bc_max)
         if demos is None:
             sys.exit(f'No recordings found in {a.bc}')
         tr.bc(*demos, a.bc_epochs)
+        if a.init_policy:
+            tr.save()
         tr.publish()
         print('Exported the cloned driver' + (' to js/nn/driver.json' if a.publish else ''))
         return
