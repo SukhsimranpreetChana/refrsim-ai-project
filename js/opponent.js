@@ -10,7 +10,7 @@
 //            numbers tools/train.mjs tunes by self-play; the result is js/trainedBrain.js.
 import { BLUE, HALF_L, HALF_W, HUB, TIMING, TRENCH, other } from './constants.js';
 import { Field } from './field.js';
-import { NavGrid, obstacleAt, underTrench } from './nav.js';
+import { NavGrid, obstacleAt, underTrench, towerRect } from './nav.js';
 import { towerProtected, PIN_RESET } from './rules.js';
 import { clamp, wrapAngle, rand } from './util.js';
 import { TRAINED_BRAIN } from './trainedBrain.js';
@@ -425,8 +425,14 @@ export class OpponentAI {
     const left = TIMING.teleop - m.phaseTime;
     const canShoot = active || this._inGrace();
     // off shift: feed our zone until it's time to load the hopper and head in
+/* FRSIM_V6_EXPERIMENT_A */
+    // Opt-in load-aware staging: preserve the full original logic for ordinary brains.
+    // Less waiting when partially loaded; a bit more slack when defended.
+    const stageSlack = B.__v6 === true
+      ? Math.min(B.stageMargin, 0.35 + 0.8 * Math.min(1, stored / Math.max(1, cap)) + (this.foes.length ? 0.25 : 0))
+      : B.stageMargin;
     const loadTime = Math.max(0, cap - stored) / Math.max(0.8, this.rate);
-    const feed = B.shuttle >= 0.5 && !canShoot && untilActive > travel + loadTime + B.stageMargin;
+    const feed = B.shuttle >= 0.5 && !canShoot && untilActive > travel + loadTime + stageSlack;
 
     this.thinkT -= dt;
     if (this.thinkT <= 0) {
@@ -453,7 +459,7 @@ export class OpponentAI {
           || (this.natural && ((stored >= cap && stale > 2) || (stored >= 0.75 * cap && stale > 3)))
           || (stored >= this.fillTarget && active)
           || lastCall
-          || (stored >= 3 && !active && untilActive <= travel + B.stageMargin)
+          || (stored >= 3 && !active && untilActive <= travel + stageSlack)
           || (stored > 0 && left < travel + 4);
         // a turret already in its zone just keeps collecting there and shoots as it goes (one that
         // keeps its FUEL flowing, wherever the next FUEL is: it shoots on its way to it)
@@ -668,6 +674,9 @@ export class OpponentAI {
     const cands = [];
     const CELL = 0.5;
     const tall = !r.fitsTrenchLowered();
+    // Reachable FUEL beside the tower can be useful; still reject FUEL
+    // INSIDE any solid navigation obstacle (including the tower).
+    const v6Tower = B.__v6 === true ? towerRect(this.own) : null;
     for (const b of this.fuel.balls) {
       // (held: inside a robot built of its mechanisms, still a body on the FIELD, but taken)
       if (b.state !== 'field' || b.inFlight || b.hubFresh || b.inCorral || b.held) continue;
@@ -701,6 +710,9 @@ export class OpponentAI {
       const own = inOwn(b);
       if (!feed && own && sparse && d > 1.0) continue; // scraps: only grab them if they're right here
       let gain = 1 + B.density * (Math.min(room, around(i, j)) - 1);
+      // Experiment: modest preference for accessible FUEL around our tower.
+      if (v6Tower && Math.abs(p.x - v6Tower.x) < v6Tower.hx + 1.2
+          && Math.abs(p.z - v6Tower.z) < v6Tower.hz + 1.2) gain *= 1.25;
       for (const P of this.others) if (Math.hypot(p.x - P.pos.x, p.z - P.pos.z) < 1.3) gain *= 0.5; // leave it to them
       // stealing from the opponent's zone counts twice: one fewer for them, one more for us
       if (Field.inAllianceZone(oppZone, p.x)) gain *= 1 + 0.3 * B.steal;

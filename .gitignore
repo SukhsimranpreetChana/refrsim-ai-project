@@ -10,3 +10,10 @@ recordings-ai*/
 js/nn/driver.json.tmp
 share/
 results/
+node_modules/
+.venv/
+__pycache__/
+*.pyc
+*.log
+.env
+.env.*

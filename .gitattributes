@@ -1,2 +1,6 @@
 # keep Windows line endings in the batch launcher (also in GitHub ZIP downloads)
 *.bat -text
+*.frcreplay filter=lfs diff=lfs merge=lfs -text
+*.npz filter=lfs diff=lfs merge=lfs -text
+*.npy filter=lfs diff=lfs merge=lfs -text
+*.pt filter=lfs diff=lfs merge=lfs -text
