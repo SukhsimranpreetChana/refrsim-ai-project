@@ -3,7 +3,8 @@
 // writing what each robot saw (the network's observation) and what it did (as network actions)
 // every 0.1 s. Runs one match per CPU thread at a time until it has --samples decisions.
 //   node --import ./tools/node-env.mjs tools/nn/record-ai.mjs [--out recordings-ai] [--samples 1000000]
-//        [--workers N] [--skill champs] [--teams 1,3]
+//        [--workers N] [--skill champs] [--teams 1,3] [--robots 4414] [--strategy scorer]
+// With --strategy, record only the alliance playing that strategy, against the usual mix.
 // Then: nn-train-gpu.bat --bc recordings-ai   (or train.py --bc recordings-ai)
 // Each file: a uint32 header length, a JSON header, then obs as float16 [n*obsDim] and actions as
 // float32 [n*actDim].
@@ -20,9 +21,14 @@ const SAMPLES = +arg('samples', 1000000);
 const WORKERS = +arg('workers', Math.max(1, os.cpus().length - 1));
 const SKILL = arg('skill', 'champs');
 const TEAMS = arg('teams', '1,3').split(',').map(Number);
-const ONLY = arg('robots', '') ? arg('robots').split(',') : null; // record only these robots (blue drives them)
+const ONLY = arg('robots', '') ? arg('robots').split(',') : null;
+const FOCUS = arg('strategy', null);
 const PARENT = +arg('parent', 0); // the trainer that started it: stop when it's gone
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+if (FOCUS !== null && !['scorer', 'hybrid', 'defense'].includes(FOCUS)) {
+  console.error('--strategy must be scorer, hybrid, or defense');
+  process.exit(1);
+}
 
 // float32 -> float16 bits (round to nearest; enough for observations, which are all small numbers)
 const f32 = new Float32Array(1), u32 = new Uint32Array(f32.buffer);
@@ -77,10 +83,15 @@ if (!args.includes('--worker')) {
   for (let n = 0; ; n++) {
     if (!alive(process.ppid) || (PARENT && !alive(PARENT))) process.exit(0);
     const k = pick(TEAMS);
+    const demoSide = FOCUS ? pick([BLUE, RED]) : BLUE;
     const slots = [];
     for (const a of [BLUE, RED]) {
       const st = [...START_ORDER].sort(() => Math.random() - 0.5);
-      for (let i = 0; i < 3; i++) slots.push(i < k ? { driver: strategy(), robot: pick(ONLY && a === BLUE ? ONLY : ROBOT_ORDER), auto: 'best', start: st[i], skill: SKILL } : { driver: 'empty', robot: '2910' });
+      const models = ONLY && a === demoSide ? ONLY : ROBOT_ORDER;
+      for (let i = 0; i < 3; i++) {
+        if (i >= k) slots.push({ driver: 'empty', robot: '2910' });
+        else slots.push({ driver: a === demoSide && FOCUS ? FOCUS : strategy(), robot: pick(models), auto: 'best', start: st[i], skill: SKILL });
+      }
     }
     const world = await createWorld();
     const obs = [], act = [];
@@ -95,6 +106,7 @@ if (!args.includes('--worker')) {
         stepGame(game, world, PHYSICS_DT); // the AIs set their commands in here
         if (m.robotEnabled && step % every === 0) {
           robots.forEach((r, i) => {
+            if (FOCUS && r.alliance !== demoSide) return;
             if (ONLY && !ONLY.includes(r.cfg.key)) return;
             buildObs(r, others[i], m, world.fuel, o);
             cmdToAction(r, r.cmd, a);
@@ -112,7 +124,10 @@ if (!args.includes('--worker')) {
       world.physics.world.free();
     }
     const N = obs.length;
-    const head = Buffer.from(JSON.stringify({ format: 'rebuilt-nn-aidemo', obsVersion: OBS_VERSION, obsDim: OBS_DIM, actDim: ACT_DIM, n: N, skill: SKILL, teams: k }));
+    const head = Buffer.from(JSON.stringify({
+      format: 'rebuilt-nn-aidemo', obsVersion: OBS_VERSION, obsDim: OBS_DIM, actDim: ACT_DIM, n: N, skill: SKILL, teams: k,
+      ...(FOCUS ? { strategy: FOCUS, alliance: demoSide } : {}),
+    }));
     const len = Buffer.alloc(4);
     len.writeUInt32LE(head.length);
     const ob = Buffer.alloc(N * OBS_DIM * 2), ab = Buffer.alloc(N * ACT_DIM * 4);
