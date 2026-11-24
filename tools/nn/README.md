@@ -284,6 +284,29 @@ For transfer, compare against FRSim replays of the same match format. Each
 additional chassis needs a simulator configuration and checks that its intake,
 shooter, autonomous behavior, and drive limits match FRSim.
 
+### Compare tactical TELEOP
+
+Keep the same neural AUTO checkpoint in both arms and try the simulator's
+Scorer controller for TELEOP. Scorer uses the navigation grid for driving,
+picks contested FUEL, and ferries FUEL into its zone while the HUB is inactive.
+
+```powershell
+$base = 'runs/frsim-all-robots-v1/baseline.json'
+node --import ./tools/node-env.mjs tools/nn/eval-paired.mjs --policy-a $base --teleop-b scorer --robots 4414 --teams 1 --opponents 'scorer,hybrid' --rounds 5 --seed 31001 --out runs/tactical-4414-31001.jsonl
+```
+
+With `--teleop-b`, B defaults to the checkpoint passed as `--policy-a`.
+The table includes changes in opponent score, TELEOP FUEL points, pickups, and
+match margin. Use fresh seeds before promoting a controller and look at the
+fouls and pass counts in the JSONL.
+
+Use `--teleop-a scorer --teleop-b route` to isolate the experimental FUEL
+selector. It compares a shortlist of clusters using navigable approach and
+return distance. The `hybrid` mode can switch to defense when its HUB is
+inactive. At a single team size you can assign roles in slot order, for
+example `--teams 2 --teleop-a scorer --teleop-b scorer,hybrid`. The opponent,
+start, robot model, and seed stay paired in every comparison.
+
 ### Opponent curriculum
 It starts alone on the field and moves up a level once it wins at least 55% of matches against everything in the level before it:
 

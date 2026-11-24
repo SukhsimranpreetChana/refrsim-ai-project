@@ -16,6 +16,8 @@ import { clamp, wrapAngle, rand } from './util.js';
 import { TRAINED_BRAIN } from './trainedBrain.js';
 import { fitsTrench } from './robotConfigs.js';
 
+const ROUTE_CANDIDATES = 8;
+
 export const OPP_STRATEGIES = {
   off: { name: 'Off (solo)', desc: 'No opponent: just you, the FUEL and the clock.' },
   scorer: { name: 'Scorer', desc: 'Runs its own cycles: collects FUEL, stages when its HUB is inactive and shoots on the move when it is active.' },
@@ -378,25 +380,25 @@ export class OpponentAI {
   get turret() { return this.robot.cfg.shooter.type === 'turret'; }
 
   // where a chassis-aimed shooter (2910) goes to shoot from
-  _spot() {
+  _spot(pos) {
     const s = this.own === BLUE ? 1 : -1;
     const zMin = this.brain.spotZ;
-    const z = clamp(this.robot.pos.z, -2.6, 2.6);
+    const z = clamp(pos.z, -2.6, 2.6);
     return { x: s * (-HALF_L + this.brain.spotFx), z: Math.abs(z) < zMin ? Math.sign(z || 1) * zMin : z };
   }
 
   // a turret can shoot from anywhere in the zone: the nearest point just inside the zone line,
   // beside the HUB rather than right in front of it
-  _entry() {
-    const r = this.robot;
+  _entry(pos) {
     const lineX = Field.allianceLineX(this.own);
     const inside = this.own === BLUE ? -1 : 1;
-    const z = clamp(Math.abs(r.pos.z), 1.3, 2.6) * (Math.sign(r.pos.z) || 1);
-    const x = Field.inAllianceZone(this.own, r.pos.x) && Math.abs(r.pos.x - lineX) > 0.8 ? r.pos.x : lineX + inside * 0.9;
-    return { x, z: Field.inAllianceZone(this.own, r.pos.x) ? r.pos.z : z };
+    const z = clamp(Math.abs(pos.z), 1.3, 2.6) * (Math.sign(pos.z) || 1);
+    const inZone = Field.inAllianceZone(this.own, pos.x);
+    const x = inZone && Math.abs(pos.x - lineX) > 0.8 ? pos.x : lineX + inside * 0.9;
+    return { x, z: inZone ? pos.z : z };
   }
 
-  _home() { return this.turret ? this._entry() : this._spot(); }
+  _home(pos = this.robot.pos) { return this.turret ? this._entry(pos) : this._spot(pos); }
 
   // how much FUEL is lying in our own ALLIANCE ZONE (recounted each decision)
   _zoneFuel() {
@@ -703,6 +705,7 @@ export class OpponentAI {
     const sparse = this._zoneFuel() < B.zoneMin;
     const room = Math.max(1, this.maxLoad - r.stored.length);
     const f = r.forward();
+    const shortlist = B.__routeFuel === true ? new Map() : null;
     let best = null, bc = Infinity;
     for (const [b, i, j] of cands) {
       const p = b.pos;
@@ -731,6 +734,27 @@ export class OpponentAI {
       }
       const c = Math.max(0.2, dist) / gain;
       if (c < bc) { bc = c; best = b; }
+      if (shortlist) {
+        // Keep one target per square meter so a dense pile cannot take every slot.
+        const bin = Math.floor(i / 2) * 1000 + Math.floor(j / 2);
+        const old = shortlist.get(bin);
+        if (!old || c < old.cost) shortlist.set(bin, { b, d, dist, gain, own, cost: c });
+      }
+    }
+    if (shortlist) {
+      const nav = tall ? this.navTall : this.navFit;
+      const targets = [...shortlist.values()].sort((a, b) => a.cost - b.cost).slice(0, ROUTE_CANDIDATES);
+      let bestRoute = Infinity;
+      for (const { b, d, dist, gain, own } of targets) {
+        const { x, z } = b.pos;
+        let routed = dist + nav.distance(r.pos.x, r.pos.z, x, z) - d;
+        if (!feed && !own) {
+          const home = this._home(b.pos);
+          routed += (nav.distance(x, z, home.x, home.z) - Math.abs(x - lineX)) * 0.5;
+        }
+        const cost = Math.max(0.2, routed) / gain;
+        if (cost < bestRoute) { bestRoute = cost; best = b; }
+      }
     }
     return best;
   }

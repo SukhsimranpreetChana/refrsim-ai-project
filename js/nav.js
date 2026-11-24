@@ -194,10 +194,23 @@ export class NavGrid {
   plan(x0, z0, x1, z1, avoid = null) {
     if (avoid && avoid.length) this._markDyn(avoid);
     try {
-      return this._plan(x0, z0, x1, z1);
+      return this._plan(x0, z0, x1, z1) ?? [{ x: x1, z: z1 }];
     } finally {
       this.dynRun = -1;
     }
+  }
+
+  // Distance along the static route, including the final offset to a projected goal.
+  distance(x0, z0, x1, z1) {
+    const path = this._plan(x0, z0, x1, z1);
+    if (!path) return Infinity;
+    let distance = 0;
+    for (const p of path) {
+      distance += Math.hypot(p.x - x0, p.z - z0);
+      x0 = p.x;
+      z0 = p.z;
+    }
+    return distance + Math.hypot(x1 - x0, z1 - z0);
   }
 
   _plan(x0, z0, x1, z1) {
@@ -242,7 +255,7 @@ export class NavGrid {
         }
       }
     }
-    if (!found) return [{ x: x1, z: z1 }];
+    if (!found) return null;
     const cells = [];
     for (let c = t; c !== -1; c = from[c]) cells.push(c);
     cells.reverse();
