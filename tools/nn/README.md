@@ -286,11 +286,16 @@ shooter, autonomous behavior, and drive limits match FRSim.
 
 ### Check transfer to FRSim
 
-In [FRSim REBUILT](https://rebuilt.frsim.com/), open Singleplayer, choose 4946,
-then select Rules → Free play. At 100% drive speed, record a straight drive
-from rest, a fill until the hopper stops accepting FUEL, and a stationary shot
-from inside your alliance zone. Keep the HUD visible. Repeat with 4414 using
-the same landmarks. Note the game version, control settings, and FUEL count.
+In [FRSim REBUILT](https://rebuilt.frsim.com/), open Singleplayer and choose
+4414. Use Rules → Free play to record a straight drive from rest at 100% drive
+speed. For the scoring test, fill the hopper in the neutral zone, return over a
+BUMP, and stop fully inside your alliance zone. In a timed match, wait for your
+HUB to turn on before starting a stationary unload. Keep the scoreboard visible
+through the last shot. Note the game version and control settings.
+
+A full 4414 hopper pushes its net above the TRENCH clearance. Use a BUMP for
+the full-hopper return and save TRENCH routes for loads whose net clears the
+arm. Record outbound and loaded return times separately when calibrating trips.
 
 The FRSim v42.1 robot picker lists about 115 FUEL for 4414 and 100 for 4946.
 The local full-physics models report maximum capacities of 62 and 96,
