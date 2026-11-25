@@ -305,7 +305,20 @@ selector. It compares a shortlist of clusters using navigable approach and
 return distance. The `hybrid` mode can switch to defense when its HUB is
 inactive. At a single team size you can assign roles in slot order, for
 example `--teams 2 --teleop-a scorer --teleop-b scorer,hybrid`. The opponent,
-start, robot model, and seed stay paired in every comparison.
+start, robot model, and seed stay paired when comparing TELEOP controllers
+with the same AUTO mode.
+
+### Compare AUTO routines
+
+With both arms driving Scorer in TELEOP, use `--auto-b best` to test the
+chassis's built-in AUTO against the neural checkpoint. The built-in routine can
+choose its preferred start. Check the `robots` entries in the JSONL for actual
+starting positions, and read AUTO FUEL together with wins and final margin.
+
+```powershell
+$base = 'runs/frsim-all-robots-v1/baseline.json'
+node --import ./tools/node-env.mjs tools/nn/eval-paired.mjs --policy-a $base --teleop-a scorer --teleop-b scorer --auto-b best --robots 4414 --teams 1 --opponents 'scorer,hybrid' --rounds 5 --seed 32001 --out runs/tactical-4414-auto-32001.jsonl
+```
 
 ### Opponent curriculum
 It starts alone on the field and moves up a level once it wins at least 55% of matches against everything in the level before it:

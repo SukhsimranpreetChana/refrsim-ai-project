@@ -14,9 +14,9 @@ export function nearest(robot, list) {
 export class NNDriver {
   // foes: the other ALLIANCE's robots; the network watches the nearest one
   // foes / mates: the robots on the other ALLIANCE and its own
-  constructor({ robot, foes = [], mates = [], match, fuel, policy, sampleButtons = true, createTeleop = null }) {
+  constructor({ robot, foes = [], mates = [], match, fuel, policy, sampleButtons = true, createTeleop = null, scriptedAuto = false }) {
     Object.assign(this, { robot, foes, mates, match, fuel, policy, sampleButtons, createTeleop });
-    this.drivesAuto = true; // the network plays the whole match, AUTO included
+    this.drivesAuto = !scriptedAuto;
     this.t = DECISION_DT;   // decide on the first step
     this.obs = new Float32Array(OBS_DIM);
     this.state = policy.newState ? policy.newState() : null; // its memory this match (attn-gru networks)
@@ -26,6 +26,7 @@ export class NNDriver {
   }
 
   update(dt) {
+    if (!this.drivesAuto && !this.match.isTeleop) return;
     if (this.match.isTeleop && this.createTeleop) {
       this.teleop ??= this.createTeleop();
       this.teleop.update(dt);

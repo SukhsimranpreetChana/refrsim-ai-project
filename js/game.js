@@ -9,8 +9,9 @@
 // Without a matchMode (the headless tools) it's '1v1', with no opponent if opponent is 'off'.
 // Neural-network drivers (js/nn): a driver / opponent of 'nn' drives with settings.driverPolicy /
 // oppPolicy (a js/nn/policy.js Policy), AUTO included. In an 'nn' slot, optional `teleop`
-// selects a scripted strategy after AUTO. A driver of 'external' is driven by the
-// caller, which sets robot.cmd every step (the neural-net training workers do this).
+// selects a scripted strategy after AUTO, and `scriptedAuto` runs the slot's AUTO routine.
+// A driver of 'external' is driven by the caller, which sets robot.cmd every step
+// (the neural-net training workers do this).
 import { Robot } from './robot.js';
 import { Match } from './match.js';
 import { HumanPlayer } from './humanPlayer.js';
@@ -43,7 +44,8 @@ export function matchEntries(s) {
     return (s.slots || DEFAULT_SLOTS).map((sl, i) => ({ sl, i })).filter(({ sl }) => sl.driver !== 'empty').map(({ sl, i }) => ({
       alliance: slotAlliance(i), station: i % 3, robot: sl.robot, auto: sl.auto, start: sl.start, customSide: 'drawn',
       driver: sl.driver === 'you' ? 'human' : sl.driver, skill: sl.skill, brain: sl.brain || (sl.skill === 'mine' ? s.mineBrain : null),
-      preload, you: sl.driver === 'you' || sl.driver === 'external', policy: sl.policy || s.slotPolicy, teleop: sl.teleop,
+      preload, you: sl.driver === 'you' || sl.driver === 'external', policy: sl.policy || s.slotPolicy,
+      teleop: sl.teleop, scriptedAuto: sl.scriptedAuto,
     }));
   }
   const out = [{
@@ -100,14 +102,14 @@ export function createGame(world, settings, { onEvent = () => {}, prev = null } 
   for (const u of units) {
     if (u.human || u.external) continue;
     const a = u.robot.alliance;
-    const { driver, policy, teleop, skill, brain } = u.entry;
+    const { driver, policy, teleop, scriptedAuto, skill, brain } = u.entry;
     const context = {
       robot: u.robot, foes: robots.filter((r) => r.alliance !== a), mates: robots.filter((r) => r.alliance === a && r !== u.robot),
       match, fuel,
     };
     if (driver === 'nn') {
       const createTeleop = teleop ? () => new OpponentAI({ ...context, rules, strategy: teleop, skill, brain }) : null;
-      u.ai = new NNDriver({ ...context, policy, createTeleop });
+      u.ai = new NNDriver({ ...context, policy, createTeleop, scriptedAuto });
     } else {
       u.ai = new OpponentAI({ ...context, rules, strategy: driver, skill, brain });
     }
