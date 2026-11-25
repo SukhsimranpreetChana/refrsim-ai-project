@@ -376,6 +376,11 @@ between generations and runs the paired holdout before saving. The output JSON
 records the score, margin, and wins against the starting strategy. A positive
 validation margin gain saves the new strategy in the `brain` field.
 
+Add `--score-weight 1` to value your own TELEOP FUEL twice in training. Each
+point contributes once through match margin and once through the extra FUEL
+term. That run uses the combined objective for validation and also reports
+the raw score, FUEL, margin, and wins.
+
 Use `--brain-b $brain` with `--teleop-b recover-pass` to check the fitted
 strategy on a new seed.
 

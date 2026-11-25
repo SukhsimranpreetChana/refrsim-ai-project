@@ -44,6 +44,7 @@ if (flag('help')) {
   --scenarios N    Training match setups per generation
   --validate N     Fresh match setups for validation (default: 12)
   --workers N      Concurrent simulator workers
+  --score-weight N Add N times our TELEOP FUEL to match margin when ranking (default: 0)
   --hours N        Time before starting a final validation, checked between generations
   --seed N         Random seed
   --out PATH       Save a validated brain (profile runs also save a generation checkpoint)
@@ -69,7 +70,9 @@ const WORKERS = Math.max(1, Math.min(opt('workers', defaultWorkers), (POP + 1) *
 const SEED = opt('seed', Date.now() % 1e9);
 const RESUME = flag('resume');
 const HOURS = opt('hours', Infinity);
+const SCORE_WEIGHT = opt('score-weight', 0);
 if (!(HOURS > 0)) throw new Error('--hours must be positive');
+if (!Number.isFinite(SCORE_WEIGHT) || SCORE_WEIGHT < 0) throw new Error('--score-weight must be a nonnegative number');
 // --out: the result goes to this JSON file ({ brain, info, history }) instead of js/trainedBrain.js
 // (a file an update leaves alone); with --resume it goes on from what's there
 const OUT = sarg('out') ?? (PROFILE ? `runs/${PROFILE}-${SEED}.json` : null);
@@ -247,6 +250,8 @@ function rankFitness(margins) {
 
 const avg = (a) => a.reduce((s, v) => s + v, 0) / a.length;
 const fmtBrain = (b) => KEYS.map((k) => `${k}=${b[k]}`).join(' ');
+const teleopFuel = ({ a }) => a.fuel - a.autoFuel;
+const objective = (result) => result.margin + SCORE_WEIGHT * teleopFuel(result);
 
 function writeResult(path, data) {
   mkdirSync(dirname(path), { recursive: true });
@@ -277,6 +282,7 @@ const history = [];
 let matches = 0;
 console.log(`Self-play training (${TEAMS.map((k) => `${k}v${k}`).join(" + ")}): ${GENS} generations x (${POP} candidates + mean) x ${SCEN} scenarios, ${WORKERS} workers, seed ${SEED}`);
 if (PROFILE) console.log(`Scorer profile ${PROFILE}, roster ${PROFILE_ROBOTS.join(', ')}, built-in AUTO`);
+if (SCORE_WEIGHT) console.log(`Ranking by match margin + ${SCORE_WEIGHT} × own TELEOP FUEL`);
 if (CHECKPOINT) console.log(`Saving a checkpoint after each generation to ${CHECKPOINT}`);
 console.log(`start: ${fmtBrain(toBrain(mean))}`);
 
@@ -289,9 +295,9 @@ for (let g = 1; g <= GENS; g++) {
   xs.push(mean.slice()); // the current mean, for progress reporting
   const brains = xs.map(toBrain);
   const scen = scenarios(SCEN, league, g * SCEN);
-  const { margins } = await evaluate(pool, brains, scen);
+  const { margins, detail } = await evaluate(pool, brains, scen);
   matches += brains.length * scen.length;
-  const fit = rankFitness(margins);
+  const fit = rankFitness(SCORE_WEIGHT ? detail.map((games) => games.map(objective)) : margins);
   // recombine the best half with log-rank weights
   const order = [...fit.keys()].sort((p, q) => fit[q] - fit[p]);
   const mu = Math.max(1, Math.floor(xs.length / 2));
@@ -345,6 +351,13 @@ if (PROFILE) {
   }));
   console.log(`Held-out score ${validation.baselineScore} -> ${validation.trainedScore}, wins ${validation.baselineWins}/${VALID} -> ${validation.trainedWins}/${VALID}`);
 }
+const objectiveGain = SCORE_WEIGHT ? avg(detail[0].map(objective)) - avg(detail[1].map(objective)) : validation.avgGain;
+if (SCORE_WEIGHT) {
+  validation.baselineTeleopFuel = +avg(detail[1].map(teleopFuel)).toFixed(1);
+  validation.trainedTeleopFuel = +avg(detail[0].map(teleopFuel)).toFixed(1);
+  validation.objectiveGain = +objectiveGain.toFixed(1);
+  console.log(`Held-out TELEOP FUEL ${validation.baselineTeleopFuel} -> ${validation.trainedTeleopFuel}, objective change ${validation.objectiveGain}`);
+}
 console.log(`average gain over the ${PROFILE ? 'starting' : 'hand-tuned'} brain: ${validation.avgGain > 0 ? '+' : ''}${validation.avgGain} points per match (better in ${validation.better}/${VALID}, worse in ${validation.worse})`);
 console.log(`by strategy: ${JSON.stringify(validation.byStrategy)} · foul points given: trained ${validation.trainedFoulPts}, hand-tuned ${validation.handTunedFoulPts}`);
 pool?.close();
@@ -353,18 +366,19 @@ pool?.close();
 const minutes = Math.round((performance.now() - t0) / 60000);
 const info = { source: 'tools/train.mjs self-play', teams: TEAMS, from: FROM || (RESUME ? 'shipped trained brain' : 'hand-tuned brain'), date: new Date().toISOString().slice(0, 10), generations: history.length, population: POP, scenariosPerGen: SCEN, matches, minutes, seed: SEED, resumed: RESUME, validation };
 if (PROFILE) Object.assign(info, { profile: PROFILE, robots: PROFILE_ROBOTS });
+if (SCORE_WEIGHT) info.scoreWeight = SCORE_WEIGHT;
 if (NO_SAVE || QUICK) {
   console.log(`\n(not saved: ${QUICK ? '--quick' : '--no-save'}) ${matches} matches in ${minutes} min`);
 } else if (OUT) {
   // (always written, so a pipeline doesn't evolve it again: the hand-tuned brain if the evolved one
   // didn't beat it on validation, or what was there before)
   const old = existsSync(OUT) ? JSON.parse(readFileSync(OUT, 'utf8')) : {};
-  const better = validation.avgGain > 0 || flag('force');
+  const better = objectiveGain > 0 || flag('force');
   const brain = better ? trained : old.brain || baseline;
   writeResult(OUT, { brain, evolved: better || !!old.evolved, info, history: [...(old.history || []), { ...info, history, trained }] });
   console.log(better ? `\nSaved the evolved brain to ${OUT} (${matches} matches in ${minutes} min)`
     : `\nThe evolved brain did not beat the ${PROFILE ? 'starting' : 'hand-tuned'} one on validation: ${OUT} keeps ${old.brain ? 'the brain it had' : 'the baseline brain'}.`);
-} else if (validation.avgGain <= 0 && !flag('force')) {
+} else if (objectiveGain <= 0 && !flag('force')) {
   console.log(`\nNot saved: the trained brain did not beat the hand-tuned one on validation (use --force to save anyway).`);
 } else {
   writeFileSync(new URL('../js/trainedBrain.js', import.meta.url), brainFileText(trained, info));
