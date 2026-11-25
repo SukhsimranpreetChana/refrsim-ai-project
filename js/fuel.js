@@ -140,6 +140,7 @@ export class FuelManager {
 
   _disable(b, state) {
     b.state = state;
+    if (state !== 'robot') b.teamPass = null;
     b.body.setLinvel({ x: 0, y: 0, z: 0 }, false);
     b.body.setEnabled(false);
     b.inFlight = false;
@@ -147,10 +148,30 @@ export class FuelManager {
     if (b.inHub) { b.inHub = null; b.col.setFriction(FUEL.friction); }
   }
 
-  toRobot(b) {
+  toRobot(b, robot = null) {
     this._disable(b, 'robot');
     b.hubFresh = false;
     b.launch = null;
+    if (robot) this.receivePass(b, robot);
+    else b.teamPass = null;
+  }
+
+  receivePass(b, robot) {
+    const pass = b.teamPass;
+    if (!pass || pass.receiver === robot) return;
+    if (pass.receiver || pass.sender === robot || pass.sender.alliance !== robot.alliance) {
+      b.teamPass = null;
+      return;
+    }
+    pass.receiver = robot;
+    robot.stats.receivedPasses++;
+  }
+
+  _setLaunch(b, info) {
+    const receiver = b.teamPass?.receiver;
+    const passReceiver = receiver && receiver === info.robot && info.mode === 'hub' ? receiver : null;
+    b.launch = info.by ? { by: info.by, alliance: info.alliance, legal: info.legal, t: info.t, passReceiver } : null;
+    b.teamPass = info.mode === 'pass' && info.robot ? { sender: info.robot, receiver: null } : null;
   }
 
   // Put a ball into play at pos with velocity vel
@@ -167,7 +188,7 @@ export class FuelManager {
     b.hubFresh = !!info.hubFresh;
     b.inCorral = null;
     if (b.inHub) { b.inHub = null; b.col.setFriction(FUEL.friction); }
-    b.launch = info.by ? { by: info.by, alliance: info.alliance, legal: info.legal, t: info.t } : null;
+    this._setLaunch(b, info);
     // thrown in from the OUTPOST AREA (behind the ALLIANCE WALL): not "out" until it has entered
     b.fromOutside = info.fromOutside ? (info.t ?? 0) : null;
     if (info.ignoreRobot) {
@@ -211,7 +232,7 @@ export class FuelManager {
     const v = b.body.linvel();
     b.prevVel = { x: v.x, y: v.y, z: v.z };
     b.inFlight = true;
-    b.launch = { by: info.by, alliance: info.alliance, legal: info.legal, t: info.t };
+    this._setLaunch(b, info);
     b.ignoreUntil = (info.t ?? 0) + (info.ignoreRobot ?? 0.35);
   }
 
@@ -385,6 +406,7 @@ export class FuelManager {
 
   _enterHub(b, alliance, t) {
     if (this.match) this.match.fuelEnteredHub(alliance, b, t);
+    b.teamPass = null;
     b.inHub = alliance;
     b.hubT = t;
     // tumbling through the slick inside, it barely grips the FUEL round it, so the load slides

@@ -484,7 +484,7 @@ export class Robot {
     // (a climber a person works by hand: up or down as they last asked, how far out it is (0-1),
     // its hooks over the RUNG: _manualClimb)
     this.climberUp = false; this.climberExt = 0; this.hooked = false; this._manual = false;
-    this.stats = { shots: 0, intaked: 0, passes: 0, dropped: 0 };
+    this.stats = { shots: 0, intaked: 0, passes: 0, dropped: 0, receivedPasses: 0, assistedFuel: 0 };
     this.lastInZone = false;
     this.preview = null;
   }
@@ -1141,7 +1141,7 @@ export class Robot {
         const v = b.body.linvel();
         const pv = this.velocityAt(b.pos);
         const lv = this.worldToLocalVec(v.x - pv.x, v.z - pv.z);
-        this.fuel.toRobot(b);
+        this.fuel.toRobot(b, this);
         b.captor = null;
         this.stored.push(b);
         this.stats.intaked++;
@@ -1680,7 +1680,10 @@ export class Robot {
       y: Math.sin(th) * v,
       z: -Math.sin(psi) * Math.cos(th) * v + lv.z,
     };
-    this.fuel.launch(b, exit, vel, { by: 'robot', alliance: this.alliance, legal: this.lastInZone, t: this.lastT, ignoreRobot: 0.35, spin: true });
+    this.fuel.launch(b, exit, vel, {
+      by: 'robot', robot: this, mode, alliance: this.alliance, legal: this.lastInZone,
+      t: this.lastT, ignoreRobot: 0.35, spin: true,
+    });
     if (w) w.fly *= 1 - sh.shotDrop; else this.flywheel *= 1 - sh.shotDrop;
     this.stats.shots++;
     if (mode === 'pass') this.stats.passes++;

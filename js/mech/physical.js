@@ -305,7 +305,10 @@ export class PhysicalRobot {
     // intaked: once a FUEL's in, however it jostles in and out of the frame's line on its way
     const around = new Set(this.near);
     for (const b of this.counted) if (!around.has(b)) this.counted.delete(b);
-    for (const b of r.stored) if (!this.counted.has(b)) { this.counted.add(b); r.stats.intaked++; }
+    for (const b of r.stored) {
+      if (b.teamPass) r.fuel.receivePass(b, r);
+      if (!this.counted.has(b)) { this.counted.add(b); r.stats.intaked++; }
+    }
     // shot: through the shooter's wheels and out
     for (const [b, ts] of this.shot) if (t - ts > 0.35) this.shot.delete(b);
     if (!this.shooter) return;
@@ -332,7 +335,7 @@ export class PhysicalRobot {
       this.counted.delete(b);
       this.owned.delete(b);
       this.shot.set(b, t);
-      r.fuel.release(b, { by: 'robot', alliance: r.alliance, legal: r.lastInZone, t, ignoreRobot: 0.35 });
+      r.fuel.release(b, { by: 'robot', robot: r, mode, alliance: r.alliance, legal: r.lastInZone, t, ignoreRobot: 0.35 });
       r.stats.shots++;
       if (mode === 'pass') r.stats.passes++;
     }

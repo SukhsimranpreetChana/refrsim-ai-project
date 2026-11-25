@@ -330,6 +330,20 @@ same AUTO on both sides to measure the TELEOP change.
 node --import ./tools/node-env.mjs tools/nn/eval-paired.mjs --auto-a best --auto-b best --teleop-a scorer --teleop-b recover --robots 4414 --teams 1 --opponents 'scorer,hybrid' --rounds 5 --seed 33001 --out runs/tactical-4414-recovery-33001.jsonl
 ```
 
+### Compare 2v2 roles
+
+Keep one controller fixed and change its teammate's role. The list of TELEOP
+controllers is in alliance slot order. The lineup rotates the chassis between
+rounds so each chassis can try both roles.
+
+```powershell
+node --import ./tools/node-env.mjs tools/nn/eval-paired.mjs --auto-a best --auto-b best --teleop-a recover,scorer --teleop-b recover,hybrid --robots 4414,4946 --teams 2 --opponents 'scorer,hybrid' --rounds 3 --seed 37001 --out runs/tactical-2v2-roles-37001.jsonl
+```
+
+`Pass FUEL A/B` shows the average points scored from FUEL passed to a teammate
+who picked up and scored that same ball. Each robot's `receivedPasses` and
+`assistedFuel` counts are also in the JSONL.
+
 ### Opponent curriculum
 It starts alone on the field and moves up a level once it wins at least 55% of matches against everything in the level before it:
 

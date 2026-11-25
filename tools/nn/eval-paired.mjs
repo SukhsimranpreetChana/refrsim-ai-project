@@ -135,6 +135,10 @@ function summarize(pairs, tactical) {
       result['B-A AUTO FUEL'] = mean(({ a, b, alliance }) => b[alliance].autoFuel - a[alliance].autoFuel);
     }
   }
+  if (pairs.some(({ teams }) => teams > 1)) {
+    const passFuel = (arm) => mean((pair) => pair[arm].robots.reduce((n, r) => n + (r.alliance === pair.alliance ? r.assistedFuel : 0), 0));
+    result['Pass FUEL A/B'] = `${passFuel('a')}/${passFuel('b')}`;
+  }
   return result;
 }
 

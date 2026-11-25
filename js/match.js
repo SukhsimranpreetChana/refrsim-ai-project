@@ -193,6 +193,8 @@ export class Match {
     if (counts) {
       if (autoPeriod) s.autoFuel += POINTS.fuel;
       else s.teleFuel += POINTS.fuel;
+      const receiver = ball.launch?.passReceiver;
+      if (receiver?.alliance === a && ball.launch.legal) receiver.stats.assistedFuel += POINTS.fuel;
       this.onEvent('score', { alliance: a, pts: POINTS.fuel });
     } else {
       s.inactiveFuel++;
