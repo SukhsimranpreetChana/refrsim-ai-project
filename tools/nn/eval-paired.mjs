@@ -13,7 +13,11 @@ import { ROBOT_ORDER } from '../../js/robotConfigs.js';
 const DEFAULT_TEAM_SIZES = [1, 3];
 const TEAM_SIZES = [1, 2, 3];
 const OPPONENTS = ['scorer', 'defense', 'hybrid'];
-const TELEOP = ['nn', ...OPPONENTS, 'route'];
+const TELEOP = ['nn', ...OPPONENTS, 'route', 'recover'];
+const SCORER_VARIANTS = {
+  route: { __routeFuel: true },
+  recover: { __wallRecovery: true },
+};
 const AUTO = ['nn', 'best'];
 const POLICY_A = 'runs/desktop-gpu-v2/policy/current.json';
 const POLICY_B = 'runs/desktop-from-ai-v1/policy/current.json';
@@ -83,8 +87,9 @@ async function play({ alliance, slots, seed }, policy, auto, teleop) {
   const lineup = auto === 'nn' && teleop === 'nn' ? slots : slots.map((slot, index) => {
     if (slot.driver !== 'nn') return slot;
     const role = roles[index % 3] ?? roles[0];
-    const driver = role === 'route' ? 'scorer' : role;
-    const brain = role === 'route' ? { ...slot.brain, __routeFuel: true } : slot.brain;
+    const variant = SCORER_VARIANTS[role];
+    const driver = variant ? 'scorer' : role;
+    const brain = variant ? { ...slot.brain, ...variant } : slot.brain;
     if (auto === 'best') return { ...slot, auto, driver, brain, scriptedAuto: driver === 'nn' };
     return driver === 'nn' ? slot : { ...slot, teleop: driver, brain };
   });
@@ -161,6 +166,7 @@ async function main() {
   --teleop-a MODES   TELEOP controller for A: ${TELEOP.join(', ')} (default: nn)
   --teleop-b MODES   TELEOP controller for B (default: nn)
                      route uses Scorer with route-aware FUEL selection
+                     recover uses Scorer with wall-stall recovery
                      assign one mode per robot with --teams 2 --teleop-b route,hybrid
   --rounds N         Pairs per team size and opponent (default: 1)
   --robots LIST      Comma-separated robot pool or all (default: ${DEFAULT_ROBOTS})

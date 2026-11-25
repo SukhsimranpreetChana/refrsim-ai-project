@@ -124,6 +124,7 @@ export class OpponentAI {
     this.stuckT = 0;
     this.unstick = 0;
     this.unstickDir = null;
+    this.wallExit = null;
     this.backoff = false;
     this.cooldown = 0;
     this.t = 0;
@@ -189,6 +190,13 @@ export class OpponentAI {
     // stuck on something: back out for a moment
     if (this.unstick > 0) {
       this.unstick -= dt;
+      if (this.wallExit) {
+        const { x, z } = this.wallExit;
+        if (this._drive(x, z, { speed: 0.65, face: null }) < 0.3) this.unstick = 0;
+        if (this.unstick <= 0) this.wallExit = null;
+        this.label = 'Escaping wall';
+        return;
+      }
       const sp = r.cfg.drive.maxSpeed * 0.5;
       cmd.vx = this.unstickDir.x * sp; cmd.vz = this.unstickDir.z * sp;
       this.label = 'Unsticking';
@@ -219,12 +227,20 @@ export class OpponentAI {
     // stuck detection (pushing against another robot isn't being stuck)
     const want = Math.hypot(cmd.vx, cmd.vz), have = Math.hypot(r.vel.x, r.vel.z);
     const pushing = this.others.some((o) => (this.foes.includes(o) ? this.rules.inContact(r, o) : Math.hypot(o.pos.x - r.pos.x, o.pos.z - r.pos.z) < r.halfL + o.halfL + 0.15));
-    if (want > 1.0 && have < 0.15 && !pushing) this.stuckT += dt; else this.stuckT = Math.max(0, this.stuckT - dt);
+    // A scorer can stall at the wall even while it is in contact or sliding sideways.
+    const wallStall = this.brain.__wallRecovery === true && this.mode === 'score' && want > 1
+      && Math.min(HALF_L - Math.abs(r.pos.x), HALF_W - Math.abs(r.pos.z)) < Math.hypot(r.halfL, r.halfW) + 0.25
+      && (cmd.vx * r.vel.x + cmd.vz * r.vel.z) / want < 0.2;
+    if (wallStall || (want > 1.0 && have < 0.15 && !pushing)) this.stuckT += dt;
+    else this.stuckT = Math.max(0, this.stuckT - dt);
     if (this.stuckT > 1.2 && !this.shadow) {
       this.stuckT = 0;
-      this.unstick = 0.7;
-      const a = Math.atan2(-cmd.vz, -cmd.vx) + rand(-1, 1);
-      this.unstickDir = { x: Math.cos(a), z: Math.sin(a) };
+      this.wallExit = wallStall ? this._wallExit() : null;
+      this.unstick = this.wallExit ? 1.2 : 0.7;
+      if (!this.wallExit) {
+        const a = Math.atan2(-cmd.vz, -cmd.vx) + rand(-1, 1);
+        this.unstickDir = { x: Math.cos(a), z: Math.sin(a) };
+      }
       if (this.ball) this.blacklist.set(this.ball, this.t + 8);
       this.ball = null;
       this.path = null;
@@ -302,6 +318,34 @@ export class OpponentAI {
   }
 
   // ------------------------------------------------------------------ driving
+  _wallExit() {
+    const r = this.robot, { x, z } = r.pos;
+    const endWall = HALF_L - Math.abs(x) <= HALF_W - Math.abs(z);
+    const inwardX = endWall ? -Math.sign(x) : 0;
+    const inwardZ = endWall ? 0 : -Math.sign(z);
+    const pad = Math.hypot(r.halfL, r.halfW) + 0.08;
+    const nav = r.fitsTrenchLowered() ? this.navFit : this.navTall;
+    let best = null, bestCost = Infinity;
+    // Try an inward move and exits in both directions along the wall. Near a blocker,
+    // favor the gap alongside it and hold the chassis heading while leaving the wall.
+    for (const [inward, along] of [[1.75, 0], [0.55, 1.75], [0.55, -1.75], [1.2, 1.25], [1.2, -1.25]]) {
+      const tx = clamp(x + inwardX * inward + inwardZ * along, -HALF_L + pad, HALF_L - pad);
+      const tz = clamp(z + inwardZ * inward + inwardX * along, -HALF_W + pad, HALF_W - pad);
+      const dx = tx - x, dz = tz - z, span = Math.hypot(dx, dz);
+      if (span < 0.7 || !nav.free(tx, tz)) continue;
+      let cost = nav.distance(x, z, tx, tz);
+      for (const o of this.others) {
+        const dot = (o.pos.x - x) * dx + (o.pos.z - z) * dz;
+        const t = clamp(dot / (span * span), 0.25, 1);
+        const separation = Math.hypot(x + dx * t - o.pos.x, z + dz * t - o.pos.z);
+        const bumperGap = separation - Math.max(o.halfL, o.halfW) - Math.max(r.halfL, r.halfW);
+        cost += 3 * Math.max(0, 0.45 - bumperGap);
+      }
+      if (cost < bestCost) { best = { x: tx, z: tz }; bestCost = cost; }
+    }
+    return best;
+  }
+
   _drive(x, z, { speed = 1, face = 'travel', arrive = 0.08, avoid = false } = {}) {
     const r = this.robot, cmd = r.cmd, d = r.cfg.drive;
     this.replanT -= this.dt;

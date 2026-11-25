@@ -320,6 +320,16 @@ $base = 'runs/frsim-all-robots-v1/baseline.json'
 node --import ./tools/node-env.mjs tools/nn/eval-paired.mjs --policy-a $base --teleop-a scorer --teleop-b scorer --auto-b best --robots 4414 --teams 1 --opponents 'scorer,hybrid' --rounds 5 --seed 32001 --out runs/tactical-4414-auto-32001.jsonl
 ```
 
+### Compare wall recovery
+
+The `recover` variant steers toward an exit when Scorer is stalled against a
+wall. It chooses a waypoint using field clearance and nearby robots. Use the
+same AUTO on both sides to measure the TELEOP change.
+
+```powershell
+node --import ./tools/node-env.mjs tools/nn/eval-paired.mjs --auto-a best --auto-b best --teleop-a scorer --teleop-b recover --robots 4414 --teams 1 --opponents 'scorer,hybrid' --rounds 5 --seed 33001 --out runs/tactical-4414-recovery-33001.jsonl
+```
+
 ### Opponent curriculum
 It starts alone on the field and moves up a level once it wins at least 55% of matches against everything in the level before it:
 
