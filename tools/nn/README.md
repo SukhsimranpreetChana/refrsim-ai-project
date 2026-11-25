@@ -284,6 +284,36 @@ For transfer, compare against FRSim replays of the same match format. Each
 additional chassis needs a simulator configuration and checks that its intake,
 shooter, autonomous behavior, and drive limits match FRSim.
 
+### Check transfer to FRSim
+
+In [FRSim REBUILT](https://rebuilt.frsim.com/), open Singleplayer, choose 4946,
+then select Rules → Free play. At 100% drive speed, record a straight drive
+from rest, a fill until the hopper stops accepting FUEL, and a stationary shot
+from inside your alliance zone. Keep the HUD visible. Repeat with 4414 using
+the same landmarks. Note the game version, control settings, and FUEL count.
+
+The FRSim v42.1 robot picker lists about 115 FUEL for 4414 and 100 for 4946.
+The local full-physics models report maximum capacities of 62 and 96,
+respectively. The local controllers read pose, FUEL, and shooter state from
+our simulator. A live trial needs those observations and a way to send inputs
+in FRSim.
+
+For a timed match, export a completed `.frcreplay` from the results or Replays.
+The report also accepts a local `eval-paired.mjs --trace-shifts` JSONL and
+matches the robot numbers on both sides. For example, for a 2910 mirror replay:
+
+```powershell
+$replay = 'frsim-replays/2910-mirror.frcreplay'
+$local = 'runs/frsim-transfer-53001.jsonl'
+node --import ./tools/node-env.mjs tools/nn/eval-paired.mjs --auto-a best --auto-b best --teleop-a scorer --teleop-b recover-pass --robots 2910 --teams 1 --opponents scorer --rounds 3 --seed 53001 --trace-shifts --out $local
+python tools/nn/replay-benchmark.py $replay --side blue --paired $local --arm b
+```
+
+Choose the replay alliance with `--side`. Omit `--paired` to inspect a replay
+on its own. The local and FRSim runs can have different starting poses, HUB
+schedules, and opponents' decisions, so use differences by shift to decide
+what to measure next.
+
 ### Compare tactical TELEOP
 
 Keep the same neural AUTO checkpoint in both arms and try the simulator's
