@@ -297,6 +297,12 @@ A full 4414 hopper pushes its net above the TRENCH clearance. Use a BUMP for
 the full-hopper return and save TRENCH routes for loads whose net clears the
 arm. Record outbound and loaded return times separately when calibrating trips.
 
+In a recorded FRSim solo AUTO, 4414 drove out under a TRENCH, collected from the
+center pile, and returned over a BUMP about six seconds after the start. The
+scoreboard added 117 points over roughly 8.5 seconds in the main scoring burst
+and showed 119 at the end of the clip. Use this run as a reference for the
+return and unload timing.
+
 The FRSim v42.1 robot picker lists about 115 FUEL for 4414 and 100 for 4946.
 The local controllers use capacity estimates of 62 and 96, respectively.
 The 4414 physical hopper can hold more than its planning estimate. Measure

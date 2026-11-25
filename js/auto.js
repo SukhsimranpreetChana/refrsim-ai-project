@@ -308,12 +308,11 @@ export class AutoRunner {
   _planSteps(plan) {
     const r = this.robot;
     const small = r.maxCapacity() < 20;
-    const bps = r.cfg.shooter.bps;
     const maxFx = HALF_L + r.halfW - 0.08; // BUMPERS past the CENTER LINE but not fully across
     const steps = [];
     // a robot too tall for the TRENCH goes over the BUMP instead
     const lane = (kind, fy) => { const k = fitsTrench(r.cfg) ? kind : 'bump'; return fy > FIELD_W / 2 ? FIELD_W - ROUTE_FY[k] : ROUTE_FY[k]; };
-    const shootAll = () => steps.push({ type: 'shoot', timeout: r.maxCapacity() / bps + 1.2 });
+    const shootAll = () => steps.push({ type: 'shoot', unload: true });
     if (plan.preload === 'stand') steps.push({ type: 'shoot', timeout: 1.5 });
     let first = plan.preload !== 'stand';
     for (const trip of plan.trips) {
@@ -408,6 +407,11 @@ export class AutoRunner {
       return;
     }
     if (s.type === 'shoot') {
+      // A collected load can exceed the nominal hopper capacity. Size a planned unload
+      // to the load on arrival so the robot can finish it before the next trip.
+      if (s.unload && s.timeout === undefined) {
+        s.timeout = Math.max(r.maxCapacity(), r.stored.length) / r.cfg.shooter.bps + 1.2;
+      }
       // (a team auto whose flywheel runs only where its code runs it: up for its shot here)
       if (s.spinPts) cmd.spin = cmd.prespin = true;
       // aiming first (1114's timedShoot): turned to the HUB and stopped, not shooting, until the
