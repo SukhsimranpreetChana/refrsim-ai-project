@@ -150,6 +150,8 @@ export class OpponentAI {
     this.flow = cap < 20 && robot.cfg.shooter.type === 'turret';
     this.lastGainT = 0; this.intakedSeen = 0;
     this.shotsSeen = 0; this.lastOutT = 0; this.wasShooting = false;
+    this.passAimUntil = 0;
+    this.teammateDrop = null;
   }
 
   // room for more: under the load it stops at (and, for one that fills until its intake can't
@@ -616,7 +618,42 @@ export class OpponentAI {
   _dropPoint() {
     const r = this.robot, s = this.own === BLUE ? 1 : -1;
     const side = Math.sign(r.pos.z) || 1;
-    return { x: s * (-HALF_L + this.brain.dropFx), z: side * clamp(Math.abs(r.pos.z), 1.4, 2.6) };
+    const usual = { x: s * (-HALF_L + this.brain.dropFx), z: side * clamp(Math.abs(r.pos.z), 1.4, 2.6) };
+    if (this.brain.__teamPass !== true || !this.mates.length || r.phys?.passTarget) return usual;
+    // Give the shooter time to settle on a target even while the receiver moves.
+    if (this.t >= this.passAimUntil) {
+      this.teammateDrop = this._teammateDrop(s);
+      this.passAimUntil = this.t + 0.9;
+    }
+    const point = this.teammateDrop;
+    return point && this._passClear(r.pos, point) ? point : usual;
+  }
+
+  _teammateDrop(s) {
+    const { pos } = this.robot;
+    const lineX = Field.allianceLineX(this.own);
+    let best = null, bestCost = Infinity;
+    for (const mate of this.mates) {
+      const capacity = mate.capacity();
+      const room = capacity - mate.stored.length;
+      if (mate.full || room < Math.min(6, capacity * 0.45)) continue;
+      const distance = Math.hypot(mate.pos.x - pos.x, mate.pos.z - pos.z);
+      const flight = clamp(distance / 10, 0.35, 0.9);
+      const x = mate.pos.x + mate.vel.x * flight, z = mate.pos.z + mate.vel.z * flight;
+      if (!Field.inAllianceZone(this.own, x)) continue;
+      const f = mate.forward();
+      const ahead = mate.halfL + (mate.cfg.intake.reach || 0) + 0.45;
+      const dropX = x + f.x * ahead, dropZ = z + f.z * ahead;
+      const fromWall = clamp(HALF_L + s * dropX, 1.4, HALF_L + s * lineX - 0.65);
+      const drop = { x: s * (fromWall - HALF_L), z: clamp(dropZ, -HALF_W + 1.4, HALF_W - 1.4) };
+      const offset = Math.hypot(drop.x - dropX, drop.z - dropZ);
+      if (offset > 1 || obstacleAt(drop.x, drop.z, 0.35) || !this._passClear(pos, drop)) continue;
+      const contested = this.foes.some((foe) => Math.hypot(foe.pos.x - drop.x, foe.pos.z - drop.z) < 1.4);
+      if (contested) continue;
+      const cost = offset + 0.15 * Math.hypot(drop.x - pos.x, drop.z - pos.z);
+      if (cost < bestCost) { best = drop; bestCost = cost; }
+    }
+    return best;
   }
 
   // a pass from p to q must not fly over our HUB (FUEL landing in it from outside the zone

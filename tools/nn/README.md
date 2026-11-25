@@ -344,6 +344,20 @@ node --import ./tools/node-env.mjs tools/nn/eval-paired.mjs --auto-a best --auto
 who picked up and scored that same ball. Each robot's `receivedPasses` and
 `assistedFuel` counts are also in the JSONL.
 
+### Compare teammate-aware passing
+
+The `pass` controller uses Scorer with a landing point ahead of a teammate
+who has room for more FUEL. It prefers a clear lane and falls back to the usual
+landing point when no teammate can receive. `recover-pass` adds the same
+passing to the wall recovery controller.
+
+```powershell
+node --import ./tools/node-env.mjs tools/nn/eval-paired.mjs --auto-a best --auto-b best --teleop-a recover,scorer --teleop-b recover-pass,pass --robots 4414,4946 --teams 2 --opponents 'scorer,hybrid' --rounds 3 --seed 39001 --out runs/tactical-2v2-passing-39001.jsonl
+```
+
+Read `Pass FUEL A/B` alongside team points, margin, and wins. The test keeps
+the same opening routines and the same Scorer roles on both sides.
+
 ### Opponent curriculum
 It starts alone on the field and moves up a level once it wins at least 55% of matches against everything in the level before it:
 
