@@ -298,10 +298,11 @@ the full-hopper return and save TRENCH routes for loads whose net clears the
 arm. Record outbound and loaded return times separately when calibrating trips.
 
 The FRSim v42.1 robot picker lists about 115 FUEL for 4414 and 100 for 4946.
-The local full-physics models report maximum capacities of 62 and 96,
-respectively. The local controllers read pose, FUEL, and shooter state from
-our simulator. A live trial needs those observations and a way to send inputs
-in FRSim.
+The local controllers use capacity estimates of 62 and 96, respectively.
+The 4414 physical hopper can hold more than its planning estimate. Measure
+actual hopper fill and net clearance when comparing the games. The local
+controllers read pose, FUEL, and shooter state from our simulator. A live
+trial needs those observations and a way to send inputs in FRSim.
 
 For a timed match, export a completed `.frcreplay` from the results or Replays.
 The report also accepts a local `eval-paired.mjs --trace-shifts` JSONL and
