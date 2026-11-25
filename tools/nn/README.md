@@ -310,6 +310,27 @@ actual hopper fill and net clearance when comparing the games. The local
 controllers read pose, FUEL, and shooter state from our simulator. A live
 trial needs those observations and a way to send inputs in FRSim.
 
+### Port the driver to FRSim
+
+Train locally and use FRSim practice runs to check timing and control.
+FRSim accepts keyboard and gamepad input. The current policy expects a
+field-relative pose, hopper load, shooter state, and the locations of other
+robots and FUEL. For the first 4414 practice cycle, collect, return over a BUMP,
+and shoot using live pose, load, and HUB observations.
+
+`frsim-hud.py` samples recordings for displayed time, phase, and HUB lights.
+It uses FFmpeg and Tesseract on PATH. Give it the scoreboard crop in source
+pixels. For the 2560 × 1384 desktop clips used here:
+
+```powershell
+$clip = 'frsim-recordings/4414-auto.mp4'
+python tools/nn/frsim-hud.py $clip --crop '1075,118,410,83'
+```
+
+The output is one JSON observation per sampled frame. An unreadable field
+is `null`. The two HUB flags describe the scoreboard lights. Use the phase
+and robot position to decide when a shot is appropriate.
+
 For a timed match, export a completed `.frcreplay` from the results or Replays.
 The report also accepts a local `eval-paired.mjs --trace-shifts` JSONL and
 matches the robot numbers on both sides. For example, for a 2910 mirror replay:
