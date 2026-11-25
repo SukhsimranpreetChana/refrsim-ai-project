@@ -27,6 +27,13 @@ export const OPP_STRATEGIES = {
 };
 export const OPP_ORDER = ['off', 'scorer', 'defense', 'hybrid', 'nn'];
 
+export const SCORER_VARIANTS = {
+  route: { __routeFuel: true },
+  recover: { __wallRecovery: true },
+  pass: { __teamPass: true },
+  'recover-pass': { __wallRecovery: true, __teamPass: true },
+};
+
 // Trainable strategy parameters: range searched by the trainer and the hand-tuned default
 export const BRAIN_SPEC = {
   fill: { min: 0.25, max: 1.0, def: 0.85, group: 'Scoring', label: 'Cycle fill', unit: '%', desc: 'fraction of the hopper collected before a cycle, at the handicapped skills (Rookie, Regional); full-skill robots fill all the way unless time runs short' },

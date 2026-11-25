@@ -1,10 +1,10 @@
 // Training worker: plays the matches it is sent (each in a fresh physics world).
 //   1v1: { a, b, allianceA, seed }            -> runMatch's result
-//   3v3: { game: 3v3 settings, allianceA, seed } -> { margin, a: { total, foulPtsGiven, ... }, b }
-import { parentPort } from 'node:worker_threads';
-import { runMatch, runGame, BLUE, RED } from './headless.mjs';
+//   teams: { game: slot settings, allianceA, seed } -> { margin, a: { total, foulPtsGiven, ... }, b }
+import { parentPort, workerData } from 'node:worker_threads';
+import { runMatch, runGame, RED } from './headless.mjs';
 
-parentPort.on('message', async ({ id, a, b, game, allianceA, seed }) => {
+async function play({ id, a, b, game, allianceA, seed }) {
   try {
     let result;
     if (game) {
@@ -16,6 +16,10 @@ parentPort.on('message', async ({ id, a, b, game, allianceA, seed }) => {
   } catch (e) {
     parentPort.postMessage({ id, error: String((e && e.stack) || e) });
   }
-});
-parentPort.postMessage({ ready: true });
-void BLUE;
+}
+
+if (workerData) await play(workerData);
+else {
+  parentPort.on('message', play);
+  parentPort.postMessage({ ready: true });
+}

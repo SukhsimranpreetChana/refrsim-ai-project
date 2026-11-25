@@ -358,6 +358,31 @@ node --import ./tools/node-env.mjs tools/nn/eval-paired.mjs --auto-a best --auto
 Read `Pass FUEL A/B` alongside team points, margin, and wins. The test keeps
 the same opening routines and the same Scorer roles on both sides.
 
+### Train the 2v2 scoring strategy
+
+The strategy tuner starts from Recover with teammate passing for both robots.
+It searches collection, scoring, and passing settings with built-in AUTO and
+full physics. The 4414 and 4946 face Champs Scorer and Hybrid lineups.
+
+```powershell
+$brain = 'runs/tactical-2v2-overnight-43001.json'
+npm run train -- --profile recover-pass --teams 2 --robots '4414,4946' --gens 16 --pop 6 --scenarios 6 --validate 12 --workers 12 --hours 6 --seed 43001 --out $brain
+```
+
+The trainer saves `runs/tactical-2v2-overnight-43001.checkpoint.json` after each
+generation. If a run is interrupted, use `--from` with that file to start from
+the last completed generation's strategy. The trainer checks the time limit
+between generations and runs the paired holdout before saving. The output JSON
+records the score, margin, and wins against the starting strategy. A positive
+validation margin gain saves the new strategy in the `brain` field.
+
+Use `--brain-b $brain` with `--teleop-b recover-pass` to check the fitted
+strategy on a new seed.
+
+```powershell
+node --import ./tools/node-env.mjs tools/nn/eval-paired.mjs --auto-a best --auto-b best --teleop-a recover-pass --teleop-b recover-pass --brain-b $brain --robots 4414,4946 --teams 2 --opponents 'scorer,hybrid' --rounds 4 --seed 44001 --out runs/tactical-2v2-overnight-holdout-44001.jsonl
+```
+
 ### Opponent curriculum
 It starts alone on the field and moves up a level once it wins at least 55% of matches against everything in the level before it:
 

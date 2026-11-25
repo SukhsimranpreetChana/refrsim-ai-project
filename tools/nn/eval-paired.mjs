@@ -9,16 +9,12 @@ import { START_ORDER } from '../../js/auto.js';
 import { BLUE, RED, other } from '../../js/constants.js';
 import { Policy } from '../../js/nn/policy.js';
 import { ROBOT_ORDER } from '../../js/robotConfigs.js';
+import { SCORER_VARIANTS } from '../../js/opponent.js';
+import { parseBrainText } from '../../js/brainFile.js';
 
 const DEFAULT_TEAM_SIZES = [1, 3];
 const TEAM_SIZES = [1, 2, 3];
 const OPPONENTS = ['scorer', 'defense', 'hybrid'];
-const SCORER_VARIANTS = {
-  route: { __routeFuel: true },
-  recover: { __wallRecovery: true },
-  pass: { __teamPass: true },
-  'recover-pass': { __wallRecovery: true, __teamPass: true },
-};
 const TELEOP = ['nn', ...OPPONENTS, ...Object.keys(SCORER_VARIANTS)];
 const AUTO = ['nn', 'best'];
 const POLICY_A = 'runs/desktop-gpu-v2/policy/current.json';
@@ -59,6 +55,14 @@ function loadPolicy(path) {
   }
 }
 
+function loadBrain(path) {
+  if (!path) return null;
+  const bytes = fs.readFileSync(path);
+  const values = parseBrainText(bytes.toString('utf8'));
+  if (!values) throw new Error(`Cannot load strategy values from ${path}`);
+  return { values, identity: { path, sha256: createHash('sha256').update(bytes).digest('hex') } };
+}
+
 function scenarioFor(round, teams, opp, robots, baseSeed) {
   const teamIndex = teams === 2 ? 2 : DEFAULT_TEAM_SIZES.indexOf(teams);
   const oppIndex = OPPONENTS.indexOf(opp);
@@ -83,7 +87,7 @@ function scenarioFor(round, teams, opp, robots, baseSeed) {
   return { round: round + 1, teams, opp, seed, alliance, slots };
 }
 
-async function play({ alliance, slots, seed }, policy, auto, teleop) {
+async function play({ alliance, slots, seed }, policy, auto, teleop, override) {
   // Use explicit slots for both team sizes so every robot has a recorded start and model.
   const roles = teleop.split(',');
   const lineup = auto === 'nn' && teleop === 'nn' ? slots : slots.map((slot, index) => {
@@ -91,7 +95,7 @@ async function play({ alliance, slots, seed }, policy, auto, teleop) {
     const role = roles[index % 3] ?? roles[0];
     const variant = SCORER_VARIANTS[role];
     const driver = variant ? 'scorer' : role;
-    const brain = variant ? { ...slot.brain, ...variant } : slot.brain;
+    const brain = variant || override ? { ...slot.brain, ...override, ...variant } : slot.brain;
     if (auto === 'best') return { ...slot, auto, driver, brain, scriptedAuto: driver === 'nn' };
     return driver === 'nn' ? slot : { ...slot, teleop: driver, brain };
   });
@@ -101,11 +105,11 @@ async function play({ alliance, slots, seed }, policy, auto, teleop) {
   return { nn, them, margin: nn - them, result: nn > them ? 'win' : nn < them ? 'loss' : 'tie', ...game };
 }
 
-function playInWorker(scenario, checkpoint, auto, teleop) {
+function playInWorker(scenario, checkpoint, auto, teleop, override) {
   // Cold and warm game setup consume different numbers of random draws from the
   // seeded stream. A fresh worker gives both policies the same initial caches.
   return new Promise((resolve, reject) => {
-    const worker = new Worker(new URL(import.meta.url), { workerData: { scenario, checkpoint, auto, teleop } });
+    const worker = new Worker(new URL(import.meta.url), { workerData: { scenario, checkpoint, auto, teleop, override } });
     let result;
     worker.once('message', (value) => { result = value; });
     worker.once('error', reject);
@@ -150,6 +154,8 @@ async function main() {
       help: { type: 'boolean', short: 'h' },
       'policy-a': { type: 'string', default: POLICY_A },
       'policy-b': { type: 'string' },
+      'brain-a': { type: 'string' },
+      'brain-b': { type: 'string' },
       'auto-a': { type: 'string', default: 'nn' },
       'auto-b': { type: 'string', default: 'nn' },
       'teleop-a': { type: 'string', default: 'nn' },
@@ -166,6 +172,8 @@ async function main() {
     console.log(`node --import ./tools/node-env.mjs tools/nn/eval-paired.mjs [options]
   --policy-a PATH    First policy JSON (default: ${POLICY_A})
   --policy-b PATH    Second policy JSON (defaults to policy A in a tactical comparison, ${POLICY_B} otherwise)
+  --brain-a PATH     Override scripted TELEOP strategy values for A
+  --brain-b PATH     Override scripted TELEOP strategy values for B
   --auto-a MODE     AUTO routine for A: ${AUTO.join(', ')} (default: nn)
   --auto-b MODE     AUTO routine for B: ${AUTO.join(', ')} (default: nn)
                      best uses the chassis's built-in routine and can choose a different start
@@ -203,6 +211,8 @@ async function main() {
     teleop[side] = roles.join(',');
   }
   const tactical = auto.a !== 'nn' || auto.b !== 'nn' || teleop.a !== 'nn' || teleop.b !== 'nn';
+  const overrides = { a: loadBrain(values['brain-a']), b: loadBrain(values['brain-b']) };
+  const brains = { a: overrides.a?.identity ?? null, b: overrides.b?.identity ?? null };
   const needsPolicy = (side) => auto[side] === 'nn' || teleop[side].split(',').includes('nn');
   const pathA = values['policy-a'];
   const pathB = values['policy-b'] ?? (tactical ? pathA : POLICY_B);
@@ -218,6 +228,7 @@ async function main() {
     for (const side of ['a', 'b']) {
       const policy = policies[side]?.path ?? 'Scripted';
       console.log(`${side.toUpperCase()}: ${policy} (AUTO: ${auto[side]}, TELEOP: ${teleop[side]})`);
+      if (brains[side]) console.log(`   strategy values from ${brains[side].path}`);
     }
     console.log(`Writing ${total} pairs to ${out}`);
     for (let round = 0; round < rounds; round++) {
@@ -226,10 +237,11 @@ async function main() {
           const scenario = scenarioFor(round, teams, opp, robots, baseSeed);
           console.log(`[${pairs.length + 1}/${total}] ${teams}v${teams} ${opp}, seed ${scenario.seed}`);
           const [first, second] = await Promise.all([
-            playInWorker(scenario, a?.checkpoint, auto.a, teleop.a),
-            playInWorker(scenario, b?.checkpoint, auto.b, teleop.b),
+            playInWorker(scenario, a?.checkpoint, auto.a, teleop.a, overrides.a?.values),
+            playInWorker(scenario, b?.checkpoint, auto.b, teleop.b, overrides.b?.values),
           ]);
           const pair = { ...scenario, policies, auto, teleop, a: first, b: second };
+          if (brains.a || brains.b) pair.brains = brains;
           fs.appendFileSync(file, JSON.stringify(pair) + '\n');
           pairs.push(pair);
         }
@@ -253,6 +265,6 @@ if (isMainThread) {
     process.exitCode = 1;
   }
 } else {
-  const { scenario, checkpoint, auto, teleop } = workerData;
-  parentPort.postMessage(await play(scenario, checkpoint ? new Policy(checkpoint) : null, auto, teleop));
+  const { scenario, checkpoint, auto, teleop, override } = workerData;
+  parentPort.postMessage(await play(scenario, checkpoint ? new Policy(checkpoint) : null, auto, teleop, override));
 }
