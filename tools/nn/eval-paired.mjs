@@ -11,6 +11,7 @@ import { Policy } from '../../js/nn/policy.js';
 import { ROBOT_ORDER } from '../../js/robotConfigs.js';
 import { SCORER_VARIANTS } from '../../js/opponent.js';
 import { parseBrainText } from '../../js/brainFile.js';
+import { createShiftTrace } from './shift-trace.mjs';
 
 const DEFAULT_TEAM_SIZES = [1, 3];
 const TEAM_SIZES = [1, 2, 3];
@@ -63,6 +64,31 @@ function loadBrain(path) {
   return { values, identity: { path, sha256: createHash('sha256').update(bytes).digest('hex') } };
 }
 
+function validTrip(trip) {
+  if (!trip || typeof trip !== 'object') return false;
+  if (trip.depot === true) return trip.speed == null || Number.isFinite(trip.speed);
+  return ['bump', 'trench'].includes(trip.out) && ['bump', 'trench'].includes(trip.home)
+    && [trip.fx, trip.a, trip.b, trip.speed].every(Number.isFinite)
+    && Array.isArray(trip.shootAt) && trip.shootAt.length === 2 && trip.shootAt.every(Number.isFinite);
+}
+
+function loadAutoPlans(path) {
+  if (!path) return null;
+  const bytes = fs.readFileSync(path);
+  const plans = JSON.parse(bytes);
+  if (!plans || typeof plans !== 'object' || Array.isArray(plans) || Object.keys(plans).length === 0) {
+    throw new Error(`${path} must contain AUTO plans keyed by robot ID`);
+  }
+  for (const [robot, plan] of Object.entries(plans)) {
+    if (!ROBOT_ORDER.includes(robot) || !plan || !START_ORDER.includes(plan.start)
+        || (plan.preload != null && !['move', 'stand'].includes(plan.preload))
+        || !Array.isArray(plan.trips) || !plan.trips.every(validTrip)) {
+      throw new Error(`Invalid AUTO plan for ${robot} in ${path}`);
+    }
+  }
+  return { plans, identity: { path, sha256: createHash('sha256').update(bytes).digest('hex') } };
+}
+
 function scenarioFor(round, teams, opp, robots, baseSeed) {
   const teamIndex = teams === 2 ? 2 : DEFAULT_TEAM_SIZES.indexOf(teams);
   const oppIndex = OPPONENTS.indexOf(opp);
@@ -87,7 +113,8 @@ function scenarioFor(round, teams, opp, robots, baseSeed) {
   return { round: round + 1, teams, opp, seed, alliance, slots };
 }
 
-async function play({ alliance, slots, seed }, policy, auto, teleop, override) {
+async function play({ alliance, slots, seed }, { checkpoint, auto, teleop, brainOverride, plans, traceShifts }) {
+  const policy = checkpoint ? new Policy(checkpoint) : null;
   // Use explicit slots for both team sizes so every robot has a recorded start and model.
   const roles = teleop.split(',');
   const lineup = auto === 'nn' && teleop === 'nn' ? slots : slots.map((slot, index) => {
@@ -95,21 +122,25 @@ async function play({ alliance, slots, seed }, policy, auto, teleop, override) {
     const role = roles[index % 3] ?? roles[0];
     const variant = SCORER_VARIANTS[role];
     const driver = variant ? 'scorer' : role;
-    const brain = variant || override ? { ...slot.brain, ...override, ...variant } : slot.brain;
-    if (auto === 'best') return { ...slot, auto, driver, brain, scriptedAuto: driver === 'nn' };
+    const brain = variant || brainOverride ? { ...slot.brain, ...brainOverride, ...variant } : slot.brain;
+    if (auto === 'best') return { ...slot, auto, driver, brain, scriptedAuto: driver === 'nn', plan: plans?.[slot.robot] };
     return driver === 'nn' ? slot : { ...slot, teleop: driver, brain };
   });
-  const game = await runGame({ matchMode: '3v3', alliance, slots: lineup, slotPolicy: policy }, { seed });
+  const shiftTrace = traceShifts ? createShiftTrace() : null;
+  const game = await runGame({ matchMode: '3v3', alliance, slots: lineup, slotPolicy: policy }, {
+    seed, trace: shiftTrace?.trace, onEvent: shiftTrace?.onEvent,
+  });
+  if (shiftTrace) game.shifts = shiftTrace.result();
   const nn = game[alliance].total;
   const them = game[other(alliance)].total;
   return { nn, them, margin: nn - them, result: nn > them ? 'win' : nn < them ? 'loss' : 'tie', ...game };
 }
 
-function playInWorker(scenario, checkpoint, auto, teleop, override) {
+function playInWorker(scenario, arm) {
   // Cold and warm game setup consume different numbers of random draws from the
   // seeded stream. A fresh worker gives both policies the same initial caches.
   return new Promise((resolve, reject) => {
-    const worker = new Worker(new URL(import.meta.url), { workerData: { scenario, checkpoint, auto, teleop, override } });
+    const worker = new Worker(new URL(import.meta.url), { workerData: { scenario, arm } });
     let result;
     worker.once('message', (value) => { result = value; });
     worker.once('error', reject);
@@ -137,7 +168,7 @@ function summarize(pairs, tactical) {
     result['B-A opp pts'] = mean(({ a, b }) => b.them - a.them);
     result['B-A TELEOP FUEL'] = mean(({ a, b, alliance }) => teleopFuel(b[alliance]) - teleopFuel(a[alliance]));
     result['B-A pickups'] = mean(({ a, b, alliance }) => pickups(b, alliance) - pickups(a, alliance));
-    if (pairs[0].auto.a !== pairs[0].auto.b) {
+    if (pairs[0].auto.a !== pairs[0].auto.b || pairs[0].autoPlans) {
       result['B-A AUTO FUEL'] = mean(({ a, b, alliance }) => b[alliance].autoFuel - a[alliance].autoFuel);
     }
   }
@@ -146,6 +177,17 @@ function summarize(pairs, tactical) {
     result['Pass FUEL A/B'] = `${passFuel('a')}/${passFuel('b')}`;
   }
   return result;
+}
+
+function summarizeShifts(pairs) {
+  const fuel = (read) => {
+    const avg = (arm) => +(pairs.reduce((n, p) => n + read(p[arm], p.alliance), 0) / pairs.length).toFixed(1);
+    return { 'Avg A FUEL': avg('a'), 'Avg B FUEL': avg('b') };
+  };
+  return Object.fromEntries([
+    ['AUTO', fuel((game, side) => game[side].autoFuel)],
+    ...pairs[0].a.shifts.map(({ name }, i) => [name, fuel((game, side) => game.shifts[i][side].fuel)]),
+  ]);
 }
 
 async function main() {
@@ -158,6 +200,8 @@ async function main() {
       'brain-b': { type: 'string' },
       'auto-a': { type: 'string', default: 'nn' },
       'auto-b': { type: 'string', default: 'nn' },
+      'auto-plan-a': { type: 'string' },
+      'auto-plan-b': { type: 'string' },
       'teleop-a': { type: 'string', default: 'nn' },
       'teleop-b': { type: 'string', default: 'nn' },
       rounds: { type: 'string', default: '1' },
@@ -166,6 +210,7 @@ async function main() {
       opponents: { type: 'string', default: OPPONENTS.join(',') },
       seed: { type: 'string', default: String(DEFAULT_SEED) },
       out: { type: 'string' },
+      'trace-shifts': { type: 'boolean' },
     },
   });
   if (values.help) {
@@ -177,6 +222,8 @@ async function main() {
   --auto-a MODE     AUTO routine for A: ${AUTO.join(', ')} (default: nn)
   --auto-b MODE     AUTO routine for B: ${AUTO.join(', ')} (default: nn)
                      best uses the chassis's built-in routine and can choose a different start
+  --auto-plan-a PATH Override A's built-in AUTO plans with a JSON object keyed by robot ID
+  --auto-plan-b PATH Override B's built-in AUTO plans with a JSON object keyed by robot ID
   --teleop-a MODES   TELEOP controller for A: ${TELEOP.join(', ')} (default: nn)
   --teleop-b MODES   TELEOP controller for B (default: nn)
                      route uses Scorer with route-aware FUEL selection
@@ -188,6 +235,7 @@ async function main() {
   --teams LIST       Team sizes from 1,2,3 (default: ${DEFAULT_TEAM_SIZES.join(',')})
   --opponents LIST   Champs strategies (default: ${OPPONENTS.join(',')})
   --seed N           Base seed (default: ${DEFAULT_SEED})
+  --trace-shifts     Show FUEL by shift and log each robot's activity
   --out PATH         New JSONL file (default: runs/paired-compare-<timestamp>.jsonl)`);
     return;
   }
@@ -213,12 +261,25 @@ async function main() {
   const tactical = auto.a !== 'nn' || auto.b !== 'nn' || teleop.a !== 'nn' || teleop.b !== 'nn';
   const overrides = { a: loadBrain(values['brain-a']), b: loadBrain(values['brain-b']) };
   const brains = { a: overrides.a?.identity ?? null, b: overrides.b?.identity ?? null };
+  const plans = { a: loadAutoPlans(values['auto-plan-a']), b: loadAutoPlans(values['auto-plan-b']) };
+  for (const side of ['a', 'b']) {
+    if (plans[side] && auto[side] !== 'best') throw new Error(`--auto-plan-${side} requires --auto-${side} best`);
+  }
+  const autoPlans = { a: plans.a?.identity ?? null, b: plans.b?.identity ?? null };
   const needsPolicy = (side) => auto[side] === 'nn' || teleop[side].split(',').includes('nn');
   const pathA = values['policy-a'];
   const pathB = values['policy-b'] ?? (tactical ? pathA : POLICY_B);
   const a = needsPolicy('a') ? loadPolicy(pathA) : null;
   const b = needsPolicy('b') ? (a && pathB === pathA ? a : loadPolicy(pathB)) : null;
   const policies = { a: a?.identity ?? null, b: b?.identity ?? null };
+  const traceShifts = values['trace-shifts'] ?? false;
+  const arm = (side, policy) => ({
+    checkpoint: policy?.checkpoint, auto: auto[side], teleop: teleop[side],
+    brainOverride: overrides[side]?.values, plans: plans[side]?.plans, traceShifts,
+  });
+  const armA = arm('a', a), armB = arm('b', b);
+  const sameScriptedLineup = traceShifts && !a && !b && !overrides.a && !overrides.b
+    && !plans.a && !plans.b && auto.a === auto.b && teleop.a === teleop.b;
   const out = values.out ?? `runs/paired-compare-${Date.now()}.jsonl`;
   fs.mkdirSync(dirname(out), { recursive: true });
   const file = fs.openSync(out, 'wx');
@@ -229,6 +290,7 @@ async function main() {
       const policy = policies[side]?.path ?? 'Scripted';
       console.log(`${side.toUpperCase()}: ${policy} (AUTO: ${auto[side]}, TELEOP: ${teleop[side]})`);
       if (brains[side]) console.log(`   strategy values from ${brains[side].path}`);
+      if (autoPlans[side]) console.log(`   AUTO plans from ${autoPlans[side].path}`);
     }
     console.log(`Writing ${total} pairs to ${out}`);
     for (let round = 0; round < rounds; round++) {
@@ -236,12 +298,12 @@ async function main() {
         for (const opp of opponents) {
           const scenario = scenarioFor(round, teams, opp, robots, baseSeed);
           console.log(`[${pairs.length + 1}/${total}] ${teams}v${teams} ${opp}, seed ${scenario.seed}`);
-          const [first, second] = await Promise.all([
-            playInWorker(scenario, a?.checkpoint, auto.a, teleop.a, overrides.a?.values),
-            playInWorker(scenario, b?.checkpoint, auto.b, teleop.b, overrides.b?.values),
-          ]);
+          const firstRun = playInWorker(scenario, armA);
+          const secondRun = sameScriptedLineup ? firstRun : playInWorker(scenario, armB);
+          const [first, second] = await Promise.all([firstRun, secondRun]);
           const pair = { ...scenario, policies, auto, teleop, a: first, b: second };
           if (brains.a || brains.b) pair.brains = brains;
+          if (autoPlans.a || autoPlans.b) pair.autoPlans = autoPlans;
           fs.appendFileSync(file, JSON.stringify(pair) + '\n');
           pairs.push(pair);
         }
@@ -250,11 +312,15 @@ async function main() {
   } finally {
     fs.closeSync(file);
   }
-  const breakdown = sizes.flatMap((teams) => opponents.map((opp) => [
+  const groups = sizes.flatMap((teams) => opponents.map((opp) => [
     `${teams}v${teams} ${opp}`,
-    summarize(pairs.filter((pair) => pair.teams === teams && pair.opp === opp), tactical),
+    pairs.filter((pair) => pair.teams === teams && pair.opp === opp),
   ]));
-  console.table(Object.fromEntries([...breakdown, ['ALL', summarize(pairs, tactical)]]));
+  console.table(Object.fromEntries([...groups, ['ALL', pairs]].map(([label, rows]) => [label, summarize(rows, tactical)])));
+  if (traceShifts) for (const [label, rows] of groups) {
+    console.log(`${label} FUEL by shift`);
+    console.table(summarizeShifts(rows));
+  }
 }
 
 if (isMainThread) {
@@ -265,6 +331,6 @@ if (isMainThread) {
     process.exitCode = 1;
   }
 } else {
-  const { scenario, checkpoint, auto, teleop, override } = workerData;
-  parentPort.postMessage(await play(scenario, checkpoint ? new Policy(checkpoint) : null, auto, teleop, override));
+  const { scenario, arm } = workerData;
+  parentPort.postMessage(await play(scenario, arm));
 }

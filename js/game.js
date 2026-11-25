@@ -44,7 +44,7 @@ export function matchEntries(s) {
     return (s.slots || DEFAULT_SLOTS).map((sl, i) => ({ sl, i })).filter(({ sl }) => sl.driver !== 'empty').map(({ sl, i }) => ({
       alliance: slotAlliance(i), station: i % 3, robot: sl.robot, auto: sl.auto, start: sl.start, customSide: 'drawn',
       driver: sl.driver === 'you' ? 'human' : sl.driver, skill: sl.skill, brain: sl.brain || (sl.skill === 'mine' ? s.mineBrain : null),
-      preload, you: sl.driver === 'you' || sl.driver === 'external', policy: sl.policy || s.slotPolicy,
+      preload, plan: sl.plan, you: sl.driver === 'you' || sl.driver === 'external', policy: sl.policy || s.slotPolicy,
       teleop: sl.teleop, scriptedAuto: sl.scriptedAuto,
     }));
   }

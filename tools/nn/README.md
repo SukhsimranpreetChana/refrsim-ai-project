@@ -308,6 +308,21 @@ example `--teams 2 --teleop-a scorer --teleop-b scorer,hybrid`. The opponent,
 start, robot model, and seed stay paired when comparing TELEOP controllers
 with the same AUTO mode.
 
+### Measure FUEL by shift
+
+Add `--trace-shifts` to a paired benchmark to see AUTO FUEL and all six
+TELEOP scoring periods for each opponent. The JSONL records each robot's
+pickups, passes, shots excluding passes, and time spent requesting a shot
+or carrying FUEL outside its alliance zone while its HUB is active. FUEL
+credited during the final scoring settle is included in END GAME.
+
+```powershell
+node --import ./tools/node-env.mjs tools/nn/eval-paired.mjs --auto-a best --auto-b best --teleop-a recover-pass --teleop-b recover-pass --robots 4414,4946 --teams 2 --opponents scorer --rounds 6 --seed 46001 --trace-shifts --out runs/tactical-2v2-shifts-46001.jsonl
+```
+
+Identical scripted arms with no override files share one simulation per seed
+when this option is enabled.
+
 ### Compare AUTO routines
 
 With both arms driving Scorer in TELEOP, use `--auto-b best` to test the
@@ -319,6 +334,20 @@ starting positions, and read AUTO FUEL together with wins and final margin.
 $base = 'runs/frsim-all-robots-v1/baseline.json'
 node --import ./tools/node-env.mjs tools/nn/eval-paired.mjs --policy-a $base --teleop-a scorer --teleop-b scorer --auto-b best --robots 4414 --teams 1 --opponents 'scorer,hybrid' --rounds 5 --seed 32001 --out runs/tactical-4414-auto-32001.jsonl
 ```
+
+### Compare AUTO plans in a 2v2 lineup
+
+Use `--auto-plan-a` or `--auto-plan-b` with that arm's `best` AUTO. Each
+file maps robot IDs to plans in the `BEST_AUTOS` format (see `js/auto.js`).
+Robots absent from the file use their usual `best` routine. The depot-first
+plan starts 4946 on the left while 4414 runs its usual opening.
+
+```powershell
+node --import ./tools/node-env.mjs tools/nn/eval-paired.mjs --auto-a best --auto-b best --auto-plan-b tools/nn/auto-plans/4946-depot-first.json --teleop-a recover-pass --teleop-b recover-pass --robots 4414,4946 --teams 2 --opponents scorer --rounds 6 --seed 51001 --trace-shifts --out runs/tactical-2v2-depot-51001.jsonl
+```
+
+Compare AUTO FUEL with final score, margin, and wins. AUTO also determines
+which HUB is active first in TELEOP.
 
 ### Compare wall recovery
 

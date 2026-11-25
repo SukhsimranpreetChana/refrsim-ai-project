@@ -76,13 +76,13 @@ export async function runMatch(a, b, { allianceA = BLUE, seed = 1, trace = null 
 
 // Any match the menu can set up (settings as in ui.js, e.g. matchMode '3v3' with slots), played
 // headless. Returns both alliances' totals and every robot's stats.
-export async function runGame(settings, { seed = 1, trace = null } = {}) {
+export async function runGame(settings, { seed = 1, trace = null, onEvent } = {}) {
   const realRandom = Math.random;
   const world = await createWorld();
   Math.random = mulberry32(seed);
   globalThis.SIM_SEED = seed; // (js/localize.js: each robot's own draws)
   try {
-    const game = createGame(world, { climber: 'none', preload: 8, hp: 'auto', ...settings });
+    const game = createGame(world, { climber: 'none', preload: 8, hp: 'auto', ...settings }, { onEvent });
     const m = game.match;
     let step = 0;
     while (!m.over && step < 30000) {
