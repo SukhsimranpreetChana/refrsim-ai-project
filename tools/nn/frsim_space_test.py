@@ -1,6 +1,7 @@
-"""Send one Space press during an explicitly armed Windows practice capture."""
+"""Hold Space once during an explicitly armed Windows practice capture."""
 
 import ctypes
+import threading
 import time
 
 
@@ -9,6 +10,7 @@ INPUT_KEYBOARD = 1
 KEY_UP, SCAN_CODE = 0x0002, 0x0008
 PULSE_SECONDS = .35
 MAX_FRAME_AGE = .5
+MAX_CONFIRMATION_GAP = .75
 
 
 class KeyboardInput(ctypes.Structure):
@@ -66,22 +68,91 @@ class WindowsKeyboard:
         if self.user32.SendInput(1, ctypes.byref(event), ctypes.sizeof(event)) != 1:
             raise OSError(f'Windows could not send Space (Win32 error {ctypes.get_last_error()})')
 
-    def pulse_space(self):
+
+class SpaceHold:
+    def __init__(self, keyboard, window, seconds, captured):
+        self.keyboard = keyboard
+        self.window = window
+        self.stop_requested = threading.Event()
+        self.stop_reason = 'capture_ended'
+        self.result = None
+        self.error = None
+        self.confirm(captured)
+        self.worker = threading.Thread(target=self.release_when_due, daemon=True)
         try:
-            self.space_event(0)
-            time.sleep(PULSE_SECONDS)
+            self.keyboard.space_event(0)
+            self.started = time.monotonic()
+            self.deadline = self.started + seconds
+            self.worker.start()
+        except BaseException:
+            self.stop_requested.set()
+            self.keyboard.space_event(KEY_UP)
+            raise
+
+    def confirm(self, captured):
+        self.fresh_until = captured + MAX_CONFIRMATION_GAP
+
+    def wait_for_release(self):
+        while not self.stop_requested.is_set():
+            now = time.monotonic()
+            remaining = self.deadline - now
+            freshness = self.fresh_until - now
+            if remaining <= 0:
+                return 'duration'
+            if freshness <= 0:
+                return 'stale_tracking'
+            if self.keyboard.foreground() != self.window:
+                return 'focus_lost'
+            self.stop_requested.wait(min(.025, remaining, freshness))
+        return self.stop_reason
+
+    def release_when_due(self):
+        reason = 'input_error'
+        try:
+            reason = self.wait_for_release()
+        except OSError as error:
+            self.error = error
         finally:
-            self.space_event(KEY_UP)
+            try:
+                self.keyboard.space_event(KEY_UP)
+            except OSError as error:
+                self.error = error
+            self.result = (time.monotonic() - self.started, reason)
+
+    def stop(self, reason):
+        self.stop_reason = reason
+        self.stop_requested.set()
+        self.worker.join()
+        if self.error is not None:
+            raise self.error
 
 
 class SpaceTest:
-    def __init__(self, keyboard, window_title):
+    def __init__(self, keyboard, window_title, hold_seconds=PULSE_SECONDS):
         self.keyboard = keyboard
         self.window_title = window_title.strip().casefold()
+        self.hold_seconds = hold_seconds
         self.captured = 0.
         self.arm_key_was_down = False
-        self.sent = False
+        self.hold = None
+        self.hold_phase = None
         self.disarm()
+
+    @property
+    def sent(self):
+        return self.hold is not None
+
+    @property
+    def holding(self):
+        return self.hold is not None and self.hold.result is None
+
+    @property
+    def release_result(self):
+        return self.hold.result if self.hold is not None else None
+
+    def close(self):
+        if self.hold is not None:
+            self.hold.stop('capture_ended')
 
     def disarm(self):
         self.armed_window = None
@@ -89,21 +160,40 @@ class SpaceTest:
         self.previous_fresh = False
 
     def before_capture(self, captured):
-        if self.sent:
+        if self.sent and not self.holding:
             return
         window = self.keyboard.foreground()
         self.captured = captured
         arm_pressed = self.keyboard.key_down(VK_F8)
+        toggled = arm_pressed and not self.arm_key_was_down
+        self.arm_key_was_down = arm_pressed
+        if self.hold is not None:
+            if window != self.hold.window:
+                self.hold.stop('focus_lost')
+            elif toggled:
+                self.hold.stop('disarmed')
+            return
         if self.armed_window is not None and window != self.armed_window:
             self.disarm()
-        if arm_pressed and not self.arm_key_was_down:
+        if toggled:
             if self.armed_window is not None:
                 self.disarm()
             elif window and self.window_title in window[1].casefold():
                 self.armed_window = window
-        self.arm_key_was_down = arm_pressed
 
     def observe(self, row):
+        if self.hold is not None:
+            if self.hold.error is not None:
+                raise self.hold.error
+            if self.holding:
+                if time.monotonic() - self.captured > MAX_FRAME_AGE:
+                    self.hold.stop('stale_tracking')
+                elif (row['position_source'] != 'multiple_tags' or row['inside_red_zone'] is not True
+                      or row['red_hub_lit'] is not True or row['phase'] != self.hold_phase):
+                    self.hold.stop('scoring_window_closed')
+                else:
+                    self.hold.confirm(self.captured)
+            return False
         if self.armed_window is None:
             return False
         if self.keyboard.foreground() != self.armed_window:
@@ -120,7 +210,7 @@ class SpaceTest:
         self.previous_fresh = fresh
         if not should_press or self.keyboard.key_down(VK_SPACE):
             return False
-        self.keyboard.pulse_space()
-        self.sent = True
+        self.hold = SpaceHold(self.keyboard, self.armed_window, self.hold_seconds, self.captured)
+        self.hold_phase = row['phase']
         self.disarm()
         return True

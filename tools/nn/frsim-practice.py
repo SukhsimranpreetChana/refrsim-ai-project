@@ -6,6 +6,7 @@ import math
 import subprocess
 import sys
 import time
+from contextlib import closing, nullcontext
 from pathlib import Path
 
 import numpy as np
@@ -21,7 +22,7 @@ from frsim_hud import (
     read_score,
     tesseract_executable,
 )
-from frsim_space_test import SpaceTest, WindowsKeyboard
+from frsim_space_test import PULSE_SECONDS, SpaceTest, WindowsKeyboard
 from frsim_video import crop_arg, video_frames
 
 
@@ -152,7 +153,7 @@ def screen_images(rect, fps, seconds, *, space_test=None):
 def observe_frames(frames, fps, *, space_test=None):
     tracker = ZoneTracker()
     previous_phase, previous_candidate = None, -math.inf
-    pulse_time = None
+    release_time = None
     for timestamp, frame in frames:
         field = frame.convert('L').resize(FIELD_SIZE, Image.Resampling.BICUBIC)
         inside, x, source, tags = tracker.observe(np.asarray(field), timestamp)
@@ -176,12 +177,18 @@ def observe_frames(frames, fps, *, space_test=None):
         if space_test is not None:
             row['space_pulse'] = space_test.observe(row)
             row['space_test_armed'] = space_test.armed_window is not None
+            row['space_held'] = space_test.holding
             row['red_score'] = None
-            if row['space_pulse']:
-                pulse_time = timestamp
-            if pulse_time is not None and timestamp - pulse_time <= SCORE_READBACK_SECONDS and red_lit is True:
-                # The pulse's frame was captured before Space was sent. Run
-                # score OCR after the input so it cannot delay the keypress.
+            release = space_test.release_result
+            if release is not None and release_time is None:
+                release_time = timestamp
+                duration, reason = release
+                row['space_hold_s'] = round(duration, 3)
+                row['space_release_reason'] = reason
+            reading_after = release_time is not None and timestamp - release_time <= SCORE_READBACK_SECONDS
+            if red_lit is True and (row['space_pulse'] or reading_after):
+                # The pulse frame was captured before Space was sent. Skip
+                # score OCR during the hold so pose and HUB checks stay fresh.
                 try:
                     row['red_score'] = read_score(hud, 'red')
                 except (OSError, subprocess.CalledProcessError):
@@ -199,9 +206,13 @@ def main():
     parser.add_argument('--seconds', type=float, help='maximum capture or playback duration')
     parser.add_argument('--space-test', nargs='?', const='Rebuilt Sim', metavar='WINDOW_TITLE',
                         help='arm one Space press with F8 during a Windows screen capture')
+    parser.add_argument('--hold-seconds', type=float, help='maximum time to hold Space in the input test')
     args = parser.parse_args()
-    if any(not math.isfinite(value) or value <= 0 for value in (args.fps, args.seconds) if value is not None):
-        parser.error('--fps and --seconds must be positive and finite')
+    timing = (args.fps, args.seconds, args.hold_seconds)
+    if any(not math.isfinite(value) or value <= 0 for value in timing if value is not None):
+        parser.error('--fps, --seconds, and --hold-seconds must be positive and finite')
+    if args.hold_seconds is not None and args.space_test is None:
+        parser.error('--hold-seconds requires --space-test')
     if args.space_test is not None:
         if sys.platform != 'win32' or args.screen is None:
             parser.error('--space-test requires a Windows --screen capture')
@@ -213,14 +224,16 @@ def main():
     total = windows = 0
     try:
         if args.space_test is not None:
-            space_test = SpaceTest(WindowsKeyboard(), args.space_test)
+            hold_seconds = args.hold_seconds if args.hold_seconds is not None else PULSE_SECONDS
+            space_test = SpaceTest(WindowsKeyboard(), args.space_test, hold_seconds)
             print('Focus FRSim and hold F8 for about one second to arm the Space test.', file=sys.stderr)
         frames = (video_images(args.video, args.fps, args.seconds) if args.video is not None
                   else screen_images(args.screen, args.fps, args.seconds, space_test=space_test))
-        for row in observe_frames(frames, args.fps, space_test=space_test):
-            print(json.dumps(row), flush=True)
-            total += 1
-            windows += row['shoot_window']
+        with (closing(space_test) if space_test is not None else nullcontext()):
+            for row in observe_frames(frames, args.fps, space_test=space_test):
+                print(json.dumps(row), flush=True)
+                total += 1
+                windows += row['shoot_window']
     except KeyboardInterrupt:
         pass
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
@@ -228,6 +241,9 @@ def main():
     summary = f'{total} samples, {windows} scoring window samples'
     if space_test is not None:
         summary += ', 1 Space pulse' if space_test.sent else ', 0 Space pulses'
+        if space_test.release_result is not None:
+            duration, reason = space_test.release_result
+            summary += f', held for {duration:.2f}s ({reason})'
     print(summary, file=sys.stderr)
 
 

@@ -393,21 +393,22 @@ observer on a recording. The scoring window measures the zone and HUB timing.
 For the first input test, keep steering and collecting with the controller
 in Singleplayer. Launch the logger with `--space-test`, focus the game, and
 hold F8 for about one second to arm it. Drive out of Red, fill the hopper,
-and return over a BUMP while the Red HUB is active. The test uses Space for
-shooting during this return. It sends one 0.35-second press after it sees
-the robot outside Red and then confirms the scoring window with multiple
-field tags in two consecutive samples. F8 toggles arming and losing game
-focus disarms the test.
+and return over a BUMP while the Red HUB is active. The test holds Space
+once after it sees the robot outside Red and confirms the scoring window
+with multiple field tags in two consecutive samples. The default hold is
+0.35 seconds. Use `--hold-seconds 3` for a longer test. The test releases
+Space early if the scoring window closes, tracking is lost, the game loses
+focus, or you press F8 again.
 
 ```powershell
-python tools/nn/frsim-practice.py --screen '0,0,2560,1384' --seconds 45 --space-test > runs/frsim-space-score-4414.jsonl
+python tools/nn/frsim-practice.py --screen '0,0,2560,1384' --seconds 45 --space-test --hold-seconds 3 > runs/frsim-space-hold-4414.jsonl
 ```
 
-The log marks the accepted press with `space_pulse`. It reads `red_score`
-from the frame captured just before the press and from lit badges for the
-next three seconds. Pause inside Red after the return and let the Space
-pulse handle the shot so the score readings can be compared. When the
-browser tab has a different title, give that title after `--space-test`.
+The log marks the accepted press with `space_pulse` and records the actual
+hold time in `space_hold_s` with `space_release_reason`. It reads `red_score`
+just before pressing Space and for three seconds after release. Pause inside
+Red for the hold and the score readback. When the browser tab has a different
+title, give that title after `--space-test`.
 
 For a timed match, export a completed `.frcreplay` from the results or Replays.
 The report also accepts a local `eval-paired.mjs --trace-shifts` JSONL and
