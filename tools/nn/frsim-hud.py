@@ -8,35 +8,12 @@ import statistics
 import subprocess
 from pathlib import Path
 
+from frsim_video import crop_arg, video_frames
+
 
 # The REBUILT scoreboard crop is normalized to twice these dimensions for OCR.
 WIDTH, HEIGHT = 820, 166
-FRAME_BYTES = WIDTH * HEIGHT * 3
 OCR_ENV = {**os.environ, 'OMP_THREAD_LIMIT': '1'}
-
-
-def crop_arg(value):
-    try:
-        x, y, width, height = map(int, value.split(','))
-    except ValueError as error:
-        raise argparse.ArgumentTypeError('provide left,top,width,height as four integers') from error
-    if min(x, y) < 0 or min(width, height) < 1:
-        raise argparse.ArgumentTypeError('the crop needs a nonnegative origin and positive size')
-    return x, y, width, height
-
-
-def video_frames(video, crop, fps):
-    x, y, width, height = crop
-    filters = f'fps={fps}:start_time=0:round=up,crop={width}:{height}:{x}:{y},scale={WIDTH}:{HEIGHT}'
-    cmd = ['ffmpeg', '-nostdin', '-v', 'error', '-i', str(video), '-map', '0:v:0',
-           '-vf', filters, '-pix_fmt', 'rgb24', '-f', 'rawvideo', 'pipe:1']
-    with subprocess.Popen(cmd, stdout=subprocess.PIPE) as process:
-        while frame := process.stdout.read(FRAME_BYTES):
-            if len(frame) != FRAME_BYTES:
-                raise ValueError('FFmpeg returned an incomplete video frame')
-            yield frame
-        if process.wait():
-            raise ValueError('FFmpeg could not decode the recording with this crop')
 
 
 def badge_light(frame, x, y, side):
@@ -112,7 +89,8 @@ def main():
     if not math.isfinite(args.fps) or args.fps <= 0:
         parser.error('--fps must be positive and finite')
     try:
-        for index, frame in enumerate(video_frames(args.video, args.crop, args.fps)):
+        frames = video_frames(args.video, args.fps, (WIDTH, HEIGHT), crop=args.crop)
+        for index, frame in enumerate(frames):
             print(json.dumps(read_hud(frame, index / args.fps)))
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.error(str(error))

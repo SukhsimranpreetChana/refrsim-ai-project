@@ -331,6 +331,21 @@ The output is one JSON observation per sampled frame. An unreadable field
 is `null`. The two HUB flags describe the scoreboard lights. Use the phase
 and robot position to decide when a shot is appropriate.
 
+`frsim-chassis.py` tracks blue 4414 by its green rail and blue bumpers in a
+fixed view with one blue robot. It reports the colored footprint and whether
+it is inside the calibrated blue alliance line. It uses FFmpeg, NumPy and
+SciPy. Run this command with the expert overhead recording.
+
+```powershell
+python tools/nn/frsim-chassis.py 'frsim-recordings/4414-overhead.mp4' --blue-line '276,144,256,360' --seconds 166
+```
+
+The field rectangle and line use the 960 × 520 frame. If the blue zone is on
+the left of a vertical line, give the top point first. If it is below a
+horizontal line, give the left point first. Use `--seconds` to exclude results
+or camera changes. An obscured robot or a footprint at the line can leave
+the zone reading `null`.
+
 For a timed match, export a completed `.frcreplay` from the results or Replays.
 The report also accepts a local `eval-paired.mjs --trace-shifts` JSONL and
 matches the robot numbers on both sides. For example, for a 2910 mirror replay:
