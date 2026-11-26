@@ -150,9 +150,10 @@ class KeyHold:
 
 
 class BumpReturn:
-    """Back straight through a BUMP from a stationary neutral-zone staging pose."""
+    """Back straight through a BUMP, or score from a stationary home position."""
 
-    def __init__(self):
+    def __init__(self, side_sign):
+        self.side_sign = side_sign
         self.state = 'staging'
         self.previous = None
         self.drive = None
@@ -169,7 +170,7 @@ class BumpReturn:
         if self.state in ('staging', 'returning'):
             self.state, self.reason = 'stopped', self.drive.result[1] if self.drive is not None else reason
 
-    def observe(self, keyboard, window, captured, row):
+    def observe(self, keyboard, window, captured, row, inside, hub_lit):
         if self.state == 'stopped':
             return False
         if self.state == 'returning' and not self.driving:
@@ -181,14 +182,20 @@ class BumpReturn:
             self.previous = None
             return False  # The drive's watchdog releases if fresh fixes stop arriving.
 
-        x, z = row['position_x_m'], row['position_z_m']
+        x, z = self.side_sign * row['position_x_m'], row['position_z_m']
         previous, self.previous = self.previous, (captured, x, z)
         still = (previous is not None and captured - previous[0] <= DRIVE_CONFIRMATION_GAP
                  and abs(x - previous[1]) <= .13 and abs(z - previous[2]) <= .13)
-        hub_ready = row['red_hub_lit'] is True and row['phase'] in PLAYING_PHASES
+        hub_ready = hub_lit is True and row['phase'] in PLAYING_PHASES
+        ready_to_score = still and inside is True and 5.04 <= x <= 7.2
 
         if self.state == 'staging':
-            if (still and hub_ready and row['chassis_visible'] and 1.75 <= x <= 2.95 and 1.18 <= abs(z) <= 1.90
+            if not still or not row['chassis_visible']:
+                return False
+            if ready_to_score:
+                self.state = 'parked'
+                return hub_ready and row['shoot_window']
+            if (hub_ready and 1.75 <= x <= 2.95 and 1.18 <= abs(z) <= 1.90
                     and not any(keyboard.key_down(key) for key in RETURN_KEYS)):
                 self.start = (captured, x, z)
                 self.drive = KeyHold(keyboard, window, keyboard.return_event, 4.5, captured,
@@ -202,23 +209,26 @@ class BumpReturn:
                 self.stop('left_bump_lane')
             elif x < start_x - .24 or (captured - start_time >= 1.35 and x < start_x + .23):
                 self.stop('return_not_advancing')
-            elif x >= 5.15 and row['inside_red_zone'] is True:
-                self.drive.stop('reached_red')
+            elif x >= 5.15 and inside is True:
+                self.drive.stop('reached_alliance_zone')
                 self.state = 'parked'
                 self.previous = None
             else:
                 self.drive.confirm(captured)
             return False
 
-        return still and 5.04 <= x <= 7.2 and row['shoot_window'] and hub_ready
+        return ready_to_score and hub_ready and row['shoot_window']
 
 
 class SpaceTest:
-    def __init__(self, keyboard, window_title, hold_seconds=PULSE_SECONDS, *, auto_return=False):
+    def __init__(self, keyboard, window_title, hold_seconds=PULSE_SECONDS, *, auto_return=False, alliance='red'):
         self.keyboard = keyboard
         self.window_title = window_title.strip().casefold()
         self.hold_seconds = hold_seconds
         self.auto_return = auto_return
+        self.alliance = alliance
+        self.zone_key = f'inside_{alliance}_zone'
+        self.hub_key = f'{alliance}_hub_lit'
         self.route = None
         self.captured = 0.
         self.arm_key_was_down = False
@@ -275,19 +285,21 @@ class SpaceTest:
             elif window and self.window_title in window[1].casefold():
                 self.armed_window = window
                 if self.auto_return:
-                    self.route = BumpReturn()
+                    self.route = BumpReturn(1 if self.alliance == 'red' else -1)
                 return True
         return False
 
     def observe(self, row):
+        inside = row[self.zone_key]
+        hub_lit = row[self.hub_key]
         if self.hold is not None:
             if self.hold.error is not None:
                 raise self.hold.error
             if self.holding:
                 if time.monotonic() - self.captured > MAX_FRAME_AGE:
                     self.hold.stop('stale_tracking')
-                elif (row['position_source'] not in CAMERA_FIXES or row['inside_red_zone'] is not True
-                      or row['red_hub_lit'] is not True or row['phase'] != self.hold_phase):
+                elif (row['position_source'] not in CAMERA_FIXES or inside is not True
+                      or hub_lit is not True or row['phase'] != self.hold_phase):
                     self.hold.stop('scoring_window_closed')
                 else:
                     self.hold.confirm(self.captured)
@@ -302,12 +314,13 @@ class SpaceTest:
             return False
 
         fresh = row['position_source'] in CAMERA_FIXES
-        if fresh and row['inside_red_zone'] is False:
+        if fresh and inside is False:
             self.seen_outside = True
-        should_press = self.seen_outside and self.previous_fresh and fresh and row['shoot_window']
-        if self.route is not None:
-            parked = self.route.observe(self.keyboard, self.armed_window, self.captured, row)
-            should_press = should_press and parked
+        if self.route is None:
+            ready = self.seen_outside
+        else:
+            ready = self.route.observe(self.keyboard, self.armed_window, self.captured, row, inside, hub_lit)
+        should_press = ready and self.previous_fresh and fresh and row['shoot_window']
         self.previous_fresh = fresh
         if not should_press or self.keyboard.score_key_down():
             return False

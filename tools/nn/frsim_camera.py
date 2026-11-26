@@ -1,4 +1,4 @@
-"""Localize Red 4414 from the field tags in its third-person view."""
+"""Localize 4414 from the field tags in its third-person view."""
 
 import math
 
@@ -14,7 +14,7 @@ OPTICAL_CENTER = np.array([639.5, 375.5])
 FOCAL_LENGTH_PX = 553.59
 YAW, PITCH = np.deg2rad([180.062, -29.009])
 FOLLOW_OFFSET = np.array([3.7444, 2.5263, -.0672])
-RED_CLEAR_X_M = 4.742  # Alliance line plus 0.5 m for the bumper footprint.
+HOME_CLEAR_X_M = 4.742  # Alliance line plus 0.5 m for the bumper footprint.
 
 
 def camera_basis(yaw, pitch):
@@ -23,8 +23,10 @@ def camera_basis(yaw, pitch):
     return np.stack((right, -np.cross(right, forward), forward))
 
 
-def image_and_field_points(landmarks):
+def image_and_field_points(landmarks, side_sign=1):
     world = np.concatenate([WORLD_CORNERS[tag] for tag in landmarks])
+    # Rotate Blue's field coordinates into the calibrated camera convention.
+    world *= (side_sign, 1, side_sign)
     pixels = np.array(list(landmarks.values()), dtype=float)
     pixels += .4 * np.sign(pixels - pixels.mean(axis=1, keepdims=True))
     return pixels.reshape(-1, 2), world
@@ -45,8 +47,8 @@ def project(world, center, basis, focal):
     return OPTICAL_CENTER + focal * camera[:, :2] / np.maximum(camera[:, 2:3], .1), camera[:, 2]
 
 
-def fit_camera(landmarks):
-    pixels, world = image_and_field_points(landmarks)
+def fit_camera(landmarks, side_sign=1):
+    pixels, world = image_and_field_points(landmarks, side_sign)
     basis = camera_basis(YAW, PITCH)
     center = locate_camera(pixels, world, basis, FOCAL_LENGTH_PX)
     predicted, depths = project(world, center, basis, FOCAL_LENGTH_PX)
@@ -55,22 +57,22 @@ def fit_camera(landmarks):
     return center, np.linalg.norm(predicted - pixels, axis=1).reshape(-1, 4).mean(axis=1)
 
 
-def fit_calibrated(landmarks):
+def fit_calibrated(landmarks, side_sign=1):
     if not landmarks:
         return None, 0
     if len(landmarks) == 1:
         points = next(iter(landmarks.values()))
         if np.linalg.norm(points - np.roll(points, 1, axis=0), axis=1).min() >= 10:
-            center, errors = fit_camera(landmarks)
+            center, errors = fit_camera(landmarks, side_sign)
             if 2.12 <= center[1] <= 2.87 and errors[0] <= 1.2:
                 return center - FOLLOW_OFFSET, 1
         return None, 1
 
     working = landmarks.copy()
-    center, errors = fit_camera(working)
+    center, errors = fit_camera(working, side_sign)
     while len(working) > 2 and errors.max() > 2.5:
         del working[list(working)[int(np.argmax(errors))]]
-        center, errors = fit_camera(working)
+        center, errors = fit_camera(working, side_sign)
     if 2.15 <= center[1] <= 2.85 and errors.max() <= 2.5:
         return center - FOLLOW_OFFSET, len(working)
     return None, len(working)
@@ -90,8 +92,8 @@ def rail_pixel(rgb):
     return middle + (left, top)
 
 
-def adjusted_camera(landmarks, previous):
-    pixels, world = image_and_field_points(landmarks)
+def adjusted_camera(landmarks, previous, side_sign):
+    pixels, world = image_and_field_points(landmarks, side_sign)
     centers = pixels.reshape(-1, 4, 2).mean(axis=1)
     if np.ptp(centers, axis=0).max() < 33:
         return None, None, None
@@ -122,10 +124,10 @@ def adjusted_camera(landmarks, previous):
     return center, result.x, errors
 
 
-def fit_adjusted(landmarks, pixel, previous):
+def fit_adjusted(landmarks, pixel, previous, side_sign=1):
     working = landmarks.copy()
     while len(working) >= 2:
-        center, params, errors = adjusted_camera(working, previous)
+        center, params, errors = adjusted_camera(working, previous, side_sign)
         if errors is None:
             return None, None
         if errors.max() <= 2.2:
@@ -147,16 +149,17 @@ def fit_adjusted(landmarks, pixel, previous):
     return robot, params
 
 
-def classify_zone(x, margin):
-    if x >= RED_CLEAR_X_M + margin:
+def classify_zone(home_x, margin):
+    if home_x >= HOME_CLEAR_X_M + margin:
         return True
-    if x <= RED_CLEAR_X_M - margin:
+    if home_x <= HOME_CLEAR_X_M - margin:
         return False
     return None
 
 
 class ZoneTracker:
-    def __init__(self):
+    def __init__(self, side_sign=1):
+        self.side_sign = side_sign
         self.last_multi_tag = None
         self.adjusted_params = (YAW, PITCH, FOCAL_LENGTH_PX)
 
@@ -165,7 +168,7 @@ class ZoneTracker:
         if rail is None:
             return None, len(landmarks)
         if len(landmarks) >= 2:
-            robot, params = fit_adjusted(landmarks, rail, self.adjusted_params)
+            robot, params = fit_adjusted(landmarks, rail, self.adjusted_params, self.side_sign)
             if robot is not None:
                 self.adjusted_params = params
                 return robot, len(landmarks)
@@ -176,7 +179,7 @@ class ZoneTracker:
         detected = detect_tags(np.asarray(enlarged))
         landmarks = {**{tag: corners / scale for tag, corners in detected.items()}, **landmarks}
         if len(landmarks) >= 2:
-            robot, params = fit_adjusted(landmarks, rail, self.adjusted_params)
+            robot, params = fit_adjusted(landmarks, rail, self.adjusted_params, self.side_sign)
             if robot is not None:
                 self.adjusted_params = params
                 return robot, len(landmarks)
@@ -184,19 +187,19 @@ class ZoneTracker:
 
     def observe(self, gray, timestamp, *, rgb=None):
         landmarks = detect_tags(gray)
-        robot, count = fit_calibrated(landmarks)
+        robot, count = fit_calibrated(landmarks, self.side_sign)
         if robot is not None:
             x, _, z = robot
             if count >= 2:
                 self.last_multi_tag = (timestamp, x)
-                return classify_zone(x, .30), x, z, 'multiple_tags', count
-            return classify_zone(x, .50), x, z, 'one_tag', count
+                return classify_zone(x, .30), x * self.side_sign, z * self.side_sign, 'multiple_tags', count
+            return classify_zone(x, .50), x * self.side_sign, z * self.side_sign, 'one_tag', count
 
         if rgb is not None:
             robot, count = self.recover_camera(landmarks, gray, rgb)
             if robot is not None:
                 x, _, z = robot
-                return classify_zone(x, .75), x, z, 'adjusted_camera', count
+                return classify_zone(x, .75), x * self.side_sign, z * self.side_sign, 'adjusted_camera', count
 
         if self.last_multi_tag is not None:
             old_time, old_x = self.last_multi_tag

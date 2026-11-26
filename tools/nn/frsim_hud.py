@@ -18,6 +18,7 @@ from frsim_video import crop_arg, video_frames
 WIDTH, HEIGHT = 820, 166
 OCR_ENV = {**os.environ, 'OMP_THREAD_LIMIT': '1'}
 PHASE_BOX = (295, 89, 532, 127)
+HUB_BADGE_X = {'red': 132, 'blue': 664}
 SCORE_BOXES = {'red': (130, 40, 279, 117), 'blue': (553, 40, 711, 117)}
 TESSERACT_MISSING = 'Tesseract was not found. Install it or add its installation folder to PATH.'
 
@@ -110,15 +111,30 @@ def read_score(frame, side):
     return int(text) if re.fullmatch(r'\d+', text) else None
 
 
-def read_hud(frame, time, *, include_scores=False):
+def read_clock(frame):
     clock = read_text(frame, (316, 38, 508, 89), whitelist='0123456789:')
     clock_match = re.fullmatch(r'(\d{1,2}):([0-5]\d)', clock)
+    return int(clock_match[1]) * 60 + int(clock_match[2]) if clock_match else None
+
+
+def phase_from_teleop_clock(clock):
+    # Below 0:31, the main clock could be displaying AUTO or End game.
+    # Leave the boundary seconds to the phase label.
+    if clock is not None:
+        for high, low, phase in ((140, 132, 'transition'), (129, 107, 'shift1'),
+                                 (104, 82, 'shift2'), (79, 57, 'shift3'), (54, 32, 'shift4')):
+            if low <= clock <= high:
+                return phase
+    return None
+
+
+def read_hud(frame, time, *, include_scores=False):
+    clock = read_clock(frame)
     observation = {
         'time_s': round(time, 3),
-        'phase': read_phase(frame, retry=clock_match is not None),
-        'clock_s': int(clock_match[1]) * 60 + int(clock_match[2]) if clock_match else None,
-        'hub_lights': {'red': badge_light(frame, 132, 101, 'red'),
-                       'blue': badge_light(frame, 664, 101, 'blue')},
+        'phase': read_phase(frame, retry=clock is not None),
+        'clock_s': clock,
+        'hub_lights': {side: badge_light(frame, x, 101, side) for side, x in HUB_BADGE_X.items()},
     }
     if include_scores:
         observation['scores'] = {

@@ -1,4 +1,4 @@
-"""Log the available scoring windows in Red 4414's third-person FRSim view."""
+"""Log scoring windows or drive a staged BUMP return for 4414 in FRSim."""
 
 import argparse
 import json
@@ -15,9 +15,12 @@ from PIL import Image
 from frsim_camera import FIELD_SIZE, ZoneTracker, rail_pixel
 from frsim_hud import (
     HEIGHT as HUD_HEIGHT,
+    HUB_BADGE_X,
     TESSERACT_MISSING,
     WIDTH as HUD_WIDTH,
     badge_light,
+    phase_from_teleop_clock,
+    read_clock,
     read_phase,
     read_score,
     tesseract_executable,
@@ -26,7 +29,7 @@ from frsim_space_test import PLAYING_PHASES, PULSE_SECONDS, SCORE_KEYS, SpaceTes
 from frsim_video import crop_arg, video_frames
 
 
-# Calibration for the 2560 x 1384 Red 4414 third-person recording. The game
+# Calibration for the 2560 x 1384 4414 third-person recording. The game
 # viewport starts below the browser toolbar, so its center is below frame center.
 CAPTURE_SIZE = (2560, 1384)
 HUD_CROP = (1074, 118, 1484, 200)
@@ -38,10 +41,11 @@ def video_images(path, fps, seconds):
         yield index / fps, Image.frombytes('RGB', CAPTURE_SIZE, pixels)
 
 
-def announce_armed(timestamp, auto_return):
-    action = ('Stop before a Red BUMP on the neutral side and release the sticks.' if auto_return
-              else 'Drive out of Red and return while the HUB is active.')
-    print(f'Armed at {timestamp:.2f}s. {action}', file=sys.stderr, flush=True)
+def announce_armed(timestamp, space_test):
+    side = space_test.alliance.title()
+    action = ('Stage before a BUMP or park inside your alliance zone.' if space_test.auto_return
+              else 'Drive out and return while your HUB is active.')
+    print(f'Armed for {side} at {timestamp:.2f}s. {action}', file=sys.stderr, flush=True)
     try:
         import winsound
         winsound.MessageBeep()
@@ -64,14 +68,14 @@ def screen_images(rect, fps, seconds, *, space_test=None):
         if seconds is not None and timestamp >= seconds:
             return
         if space_test is not None and space_test.before_capture(captured):
-            announce_armed(timestamp, space_test.auto_return)
+            announce_armed(timestamp, space_test)
         image = ImageGrab.grab(bbox=(left, top, left + width, top + height))
         yield timestamp, image.convert('RGB').resize(CAPTURE_SIZE, Image.Resampling.BICUBIC)
         next_frame = captured + 1 / fps
 
 
-def observe_frames(frames, fps, *, space_test=None, diagnostic_frame=None):
-    tracker = ZoneTracker()
+def observe_frames(frames, fps, *, alliance='red', space_test=None, diagnostic_frame=None):
+    tracker = ZoneTracker(1 if alliance == 'red' else -1)
     previous_phase, previous_candidate = None, -math.inf
     release_time = None
     reported_route = None
@@ -82,20 +86,23 @@ def observe_frames(frames, fps, *, space_test=None, diagnostic_frame=None):
         rgb = np.asarray(field)
         inside, x, z, source, tags = tracker.observe(np.asarray(field.convert('L')), timestamp, rgb=rgb)
         hud = frame.crop(HUD_CROP).resize((HUD_WIDTH, HUD_HEIGHT), Image.Resampling.BICUBIC).tobytes()
-        red_lit = badge_light(hud, 132, 101, 'red')
+        hub_lit = badge_light(hud, HUB_BADGE_X[alliance], 101, alliance)
         armed_return = space_test is not None and space_test.auto_return and space_test.armed_window is not None
         phase = None
-        if red_lit is not None and (armed_return or (inside is True and red_lit is True)):
+        if hub_lit is not None and (armed_return or inside is True):
             phase = read_phase(hud, retry=True)
-        candidate = inside is True and red_lit is True and phase in PLAYING_PHASES
+            if phase is None:
+                phase = phase_from_teleop_clock(read_clock(hud))
+        candidate = inside is True and hub_lit is True and phase in PLAYING_PHASES
         window = candidate and phase == previous_phase and timestamp - previous_candidate <= 2 / fps
         previous_phase = phase if candidate else None
         previous_candidate = timestamp if candidate else -math.inf
         row = {
             'time_s': round(timestamp, 3),
-            'red_hub_lit': red_lit,
+            'alliance': alliance,
+            f'{alliance}_hub_lit': hub_lit,
             'phase': phase,
-            'inside_red_zone': inside,
+            f'inside_{alliance}_zone': inside,
             'position_x_m': round(x, 3) if x is not None else None,
             'position_z_m': round(z, 3) if z is not None else None,
             'position_source': source,
@@ -109,7 +116,8 @@ def observe_frames(frames, fps, *, space_test=None, diagnostic_frame=None):
             row['space_pulse'] = space_test.observe(row)
             row['space_test_armed'] = space_test.armed_window is not None
             row['space_held'] = space_test.holding
-            row['red_score'] = None
+            score_key = f'{alliance}_score'
+            row[score_key] = None
             release = space_test.release_result
             if release is not None and release_time is None:
                 release_time = timestamp
@@ -117,11 +125,11 @@ def observe_frames(frames, fps, *, space_test=None, diagnostic_frame=None):
                 row['space_hold_s'] = round(duration, 3)
                 row['space_release_reason'] = reason
             reading_after = release_time is not None and timestamp - release_time <= SCORE_READBACK_SECONDS
-            if red_lit is True and (row['space_pulse'] or reading_after):
+            if hub_lit is True and (row['space_pulse'] or reading_after):
                 # The pulse frame was captured before the input was sent. Skip
                 # score OCR during the hold so pose and HUB checks stay fresh.
                 try:
-                    row['red_score'] = read_score(hud, 'red')
+                    row[score_key] = read_score(hud, alliance)
                 except (OSError, subprocess.CalledProcessError):
                     pass  # Preserve the pulse in the log if score OCR fails.
             if route := space_test.route:
@@ -131,11 +139,11 @@ def observe_frames(frames, fps, *, space_test=None, diagnostic_frame=None):
                     if route.state == 'returning':
                         print('Returning over the BUMP.', file=sys.stderr, flush=True)
                     elif route.state == 'parked':
-                        print('Drive keys released in Red. Waiting for the robot to settle.', file=sys.stderr, flush=True)
+                        print(f'Parked in {alliance.title()}. Waiting for a scoring window.', file=sys.stderr, flush=True)
                     elif route.reason:
                         print(f'Return stopped ({route.reason}).', file=sys.stderr, flush=True)
                     reported_route = route.state
-        if source == 'unknown' and red_lit is True:
+        if source == 'unknown' and hub_lit is not None:
             if lost_since is None:
                 lost_since = timestamp
             if not reported_loss and timestamp - lost_since >= 2.0:
@@ -161,6 +169,7 @@ def main():
                         help='arm one Score press with F8 during a Windows screen capture')
     parser.add_argument('--hold-seconds', type=float, help='maximum time to hold the Score key')
     parser.add_argument('--score-key', choices=SCORE_KEYS, type=str.lower, help='Score key (default: Space)')
+    parser.add_argument('--alliance', choices=HUB_BADGE_X, default='red', help='4414 alliance in the match')
     parser.add_argument('--auto-return', action='store_true', help='drive and score one staged BUMP return')
     parser.add_argument('--diagnostic-frame', type=Path, help='save a game frame on persistent camera-fit failure')
     args = parser.parse_args()
@@ -188,14 +197,17 @@ def main():
             if hold_seconds is None:
                 hold_seconds = 6.0 if args.auto_return else PULSE_SECONDS
             keyboard = WindowsKeyboard(args.score_key or 'space')
-            space_test = SpaceTest(keyboard, args.space_test, hold_seconds, auto_return=args.auto_return)
+            space_test = SpaceTest(keyboard, args.space_test, hold_seconds, auto_return=args.auto_return,
+                                   alliance=args.alliance)
             label = 'BUMP return' if args.auto_return else f'{keyboard.score_key.title()} test'
             print(f'Focus FRSim and hold F8 for about one second to arm the {label}.',
                   file=sys.stderr)
         frames = (video_images(args.video, args.fps, args.seconds) if args.video is not None
                   else screen_images(args.screen, args.fps, args.seconds, space_test=space_test))
         with (closing(space_test) if space_test is not None else nullcontext()):
-            for row in observe_frames(frames, args.fps, space_test=space_test, diagnostic_frame=args.diagnostic_frame):
+            observations = observe_frames(frames, args.fps, alliance=args.alliance, space_test=space_test,
+                                          diagnostic_frame=args.diagnostic_frame)
+            for row in observations:
                 print(json.dumps(row), flush=True)
                 total += 1
                 windows += row['shoot_window']
