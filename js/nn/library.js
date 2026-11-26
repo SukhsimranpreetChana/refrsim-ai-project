@@ -1,11 +1,11 @@
-// The neural networks a player can pick: your own latest training on this computer
-// (js/nn/driver.json, written by the trainers) and the ones shared to the project
+// The neural networks a player can pick: your locally published network (js/nn/driver.json),
+// checkpoints from local training runs, and the ones shared to the project
 // (js/nn/shared/*.json, uploaded with nn-share.bat). The published site lists the shared ones
 // in js/nn/shared/index.json (made when it's deployed); a local server shows the folder.
 export const NN_LOCAL = 'js/nn/driver.json';
 export const NN_SHARED = 'js/nn/shared/';
 
-// [{ key, name, note }] — key: 'local' or a file in js/nn/shared/
+// [{ key, name, note, url? }] — a local checkpoint can provide its own URL.
 export const nnLibrary = { list: [], ready: false };
 
 const titleOf = (file) => file.replace(/\.json$/, '').replace(/[-_]+/g, ' ');
@@ -16,6 +16,17 @@ export async function refreshLibrary() {
     const r = await fetch(NN_LOCAL, { method: 'HEAD', cache: 'no-store' });
     if (r.ok) out.push({ key: 'local', name: 'Your training (this computer)', note: 'The network your trainer last saved on this computer.' });
   } catch { /* not served */ }
+  const runs = [];
+  try {
+    const r = await fetch('nn-api/runs', { cache: 'no-store' });
+    if (r.ok) {
+      for (const name of (await r.json()).policies || []) {
+        if (typeof name !== 'string' || !name || name.startsWith('.') || /[\\/]/.test(name)) continue;
+        runs.push({ key: `run:${name}`, name: `Run: ${name}`, note: 'Latest checkpoint saved by this training run.',
+          url: `runs/${encodeURIComponent(name)}/policy/current.json` });
+      }
+    }
+  } catch { /* a static deployment has no local runs API */ }
   let shared = [];
   try {
     const r = await fetch(NN_SHARED + 'index.json', { cache: 'no-store' });
@@ -31,7 +42,7 @@ export async function refreshLibrary() {
       }
     } catch { /* none */ }
   }
-  nnLibrary.list = [...out, ...shared];
+  nnLibrary.list = [...out, ...shared, ...runs];
   nnLibrary.ready = true;
   return nnLibrary.list;
 }
@@ -44,5 +55,5 @@ export function resolveNet(choice) {
 }
 
 export function netUrl(entry) {
-  return entry.key === 'local' ? NN_LOCAL : NN_SHARED + encodeURIComponent(entry.key);
+  return entry.url ?? (entry.key === 'local' ? NN_LOCAL : NN_SHARED + encodeURIComponent(entry.key));
 }

@@ -312,11 +312,34 @@ trial needs those observations and a way to send inputs in FRSim.
 
 ### Port the driver to FRSim
 
-Train locally and use FRSim practice runs to check timing and control.
-FRSim accepts keyboard and gamepad input. The current policy expects a
-field-relative pose, hopper load, shooter state, and the locations of other
-robots and FUEL. For the first 4414 practice cycle, collect, return over a BUMP,
-and shoot using live pose, load, and HUB observations.
+To run a trained checkpoint through a full match, start this repository's
+browser game with `python serve.py --open`. Restart the local server if it
+was already running when you updated. In **1 v 1 → More options**, set
+**Your robot driven by** to **Neural net (watch)**. Set **Neural net** to the
+entry for the local run you trained. The menu lists each run that has
+`runs/<name>/policy/current.json`. Start a match and the checkpoint drives
+AUTO and TELEOP using the game's pose, hopper, FUEL, and robot observations.
+
+Use a saved FRSim match to inspect the same checkpoint's decisions on actual
+FRSim positions, hopper counts, field FUEL, and HUB states. The replay runner
+uses the project's observation builder and produces world-frame velocity,
+rotation, and button decisions at each recorded keyframe.
+
+```powershell
+$policy = 'runs/desktop-from-ai-v1/policy/current.json'
+$replay = 'frsim-replays/rebuilt-2026-11-25-2021-4414.frcreplay'
+node --import ./tools/node-env.mjs tools/nn/frsim-policy.mjs --replay $replay --policy $policy > runs/frsim-4414-policy.jsonl
+```
+
+For a multiplayer replay, run once without `--slot` to see the roster, then
+pass the 1-based slot you want to evaluate. Keyframes are about 1.33 seconds
+apart. The replay runner takes MLP checkpoints and uses their training means
+for mechanism state and turn rate when those measurements are unavailable.
+The scores in the output belong to the recorded match.
+
+FRSim practice runs check live timing and control through keyboard input.
+Live use of a trained checkpoint depends on a state feed with field-relative
+pose, hopper load, and the locations of FUEL and other robots.
 
 `frsim-hud.py` samples recordings for displayed time, phase, and HUB lights.
 It uses FFmpeg on PATH and finds Tesseract on PATH or in its standard

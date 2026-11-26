@@ -38,6 +38,7 @@ os.chdir(ROOT)
 
 def runs_info():
     out = []
+    policies = []
     base = os.path.join(ROOT, "runs")
     if os.path.isdir(base):
         for name in os.listdir(base):
@@ -45,6 +46,8 @@ def runs_info():
             if not os.path.isdir(d) or name.startswith("."):
                 continue
             files = {f: os.path.join(d, f) for f in ("progress.jsonl", "eval.jsonl", "live.json", "ckpt.pt")}
+            if os.path.isfile(os.path.join(d, "policy", "current.json")):
+                policies.append(name)
             have = {f: os.path.isfile(p) for f, p in files.items()}
             if not any(have.values()):
                 continue
@@ -56,7 +59,7 @@ def runs_info():
                 "liveUpdated": round(os.path.getmtime(files["live.json"])) if have["live.json"] else 0,
             })
     out.sort(key=lambda r: -r["updated"])
-    return {"folder": ROOT, "now": round(time.time()), "runs": out}
+    return {"folder": ROOT, "now": round(time.time()), "runs": out, "policies": sorted(policies, key=str.casefold)}
 
 
 def import_map():
