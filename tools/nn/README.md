@@ -416,17 +416,18 @@ keyboard bindings, with Speed 2 at 50%. Set `--alliance blue` or
 `--alliance red` to match your robot. Start the capture before the match.
 
 ```powershell
-python tools/nn/frsim-practice.py --screen '0,0,2560,1384' --seconds 90 --alliance blue --auto-return --diagnostic-frame runs/frsim-blue-camera.png > runs/frsim-blue-return-4414.jsonl
+python tools/nn/frsim-practice.py --screen '0,0,2560,1384' --seconds 90 --alliance blue --auto-return --require-return --hold-seconds 10 --diagnostic-frame runs/frsim-blue-camera.png > runs/frsim-blue-full-return-4414.jsonl
 ```
 
-Fill the hopper manually, then stop on the neutral side about one robot
-length before the ramp, centered on your alliance's BUMP. Release the sticks
-and hold F8 for about a second while the game has focus. The test checks that
-4414 is stationary in the lane with a usable position and an active HUB. It
-backs across the ramp, stops in your zone, and waits for 4414 to settle.
-You can also arm while parked well within your zone to test shooting alone.
-In either case it holds the Score key for up to six seconds when your HUB is
-active. Press F8 again or leave the game window to stop the test.
+Fill the hopper manually and stop on the neutral side, centered on your
+alliance's BUMP. Release the sticks near the start of an active HUB window
+and hold F8 for about a second while the game has focus. The test waits for a
+stationary pose in the BUMP lane. When it starts driving, the terminal prints
+`Returning over the BUMP.` It stops in your zone and waits for 4414 to settle
+before holding the Score key for up to ten seconds. The hold ends early if the
+scoring window closes, tracking is lost, focus changes, or you press F8.
+For a shooting-only check, omit `--require-return` and arm while parked well
+within your zone.
 
 The JSONL records the selected `alliance`, `position_z_m`, `return_state`,
 and `return_stop_reason`. `adjusted_camera` indicates a pose recovered using

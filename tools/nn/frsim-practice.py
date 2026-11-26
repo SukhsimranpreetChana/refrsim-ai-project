@@ -43,8 +43,12 @@ def video_images(path, fps, seconds):
 
 def announce_armed(timestamp, space_test):
     side = space_test.alliance.title()
-    action = ('Stage before a BUMP or park inside your alliance zone.' if space_test.auto_return
-              else 'Drive out and return while your HUB is active.')
+    if space_test.require_return:
+        action = 'Stop on the neutral side, in line with a BUMP, while your HUB is active.'
+    elif space_test.auto_return:
+        action = 'Stage before a BUMP or park inside your alliance zone.'
+    else:
+        action = 'Drive out and return while your HUB is active.'
     print(f'Armed for {side} at {timestamp:.2f}s. {action}', file=sys.stderr, flush=True)
     try:
         import winsound
@@ -171,8 +175,11 @@ def main():
     parser.add_argument('--score-key', choices=SCORE_KEYS, type=str.lower, help='Score key (default: Space)')
     parser.add_argument('--alliance', choices=HUB_BADGE_X, default='red', help='4414 alliance in the match')
     parser.add_argument('--auto-return', action='store_true', help='drive and score one staged BUMP return')
+    parser.add_argument('--require-return', action='store_true', help='only score after an automatic BUMP return')
     parser.add_argument('--diagnostic-frame', type=Path, help='save a game frame on persistent camera-fit failure')
     args = parser.parse_args()
+    if args.require_return and not args.auto_return:
+        parser.error('--require-return requires --auto-return')
     if args.auto_return and args.space_test is None:
         args.space_test = 'Rebuilt Sim'
     if args.fps is None:
@@ -195,10 +202,10 @@ def main():
         if args.space_test is not None:
             hold_seconds = args.hold_seconds
             if hold_seconds is None:
-                hold_seconds = 6.0 if args.auto_return else PULSE_SECONDS
+                hold_seconds = 10.0 if args.auto_return else PULSE_SECONDS
             keyboard = WindowsKeyboard(args.score_key or 'space')
             space_test = SpaceTest(keyboard, args.space_test, hold_seconds, auto_return=args.auto_return,
-                                   alliance=args.alliance)
+                                   alliance=args.alliance, require_return=args.require_return)
             label = 'BUMP return' if args.auto_return else f'{keyboard.score_key.title()} test'
             print(f'Focus FRSim and hold F8 for about one second to arm the {label}.',
                   file=sys.stderr)

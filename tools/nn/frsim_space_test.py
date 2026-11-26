@@ -152,8 +152,9 @@ class KeyHold:
 class BumpReturn:
     """Back straight through a BUMP, or score from a stationary home position."""
 
-    def __init__(self, side_sign):
+    def __init__(self, side_sign, *, require_return=False):
         self.side_sign = side_sign
+        self.require_return = require_return
         self.state = 'staging'
         self.previous = None
         self.drive = None
@@ -192,10 +193,10 @@ class BumpReturn:
         if self.state == 'staging':
             if not still or not row['chassis_visible']:
                 return False
-            if ready_to_score:
+            if ready_to_score and not self.require_return:
                 self.state = 'parked'
                 return hub_ready and row['shoot_window']
-            if (hub_ready and 1.75 <= x <= 2.95 and 1.18 <= abs(z) <= 1.90
+            if (hub_ready and 1.30 <= x <= 2.95 and 1.18 <= abs(z) <= 1.90
                     and not any(keyboard.key_down(key) for key in RETURN_KEYS)):
                 self.start = (captured, x, z)
                 self.drive = KeyHold(keyboard, window, keyboard.return_event, 4.5, captured,
@@ -221,11 +222,13 @@ class BumpReturn:
 
 
 class SpaceTest:
-    def __init__(self, keyboard, window_title, hold_seconds=PULSE_SECONDS, *, auto_return=False, alliance='red'):
+    def __init__(self, keyboard, window_title, hold_seconds=PULSE_SECONDS, *, auto_return=False,
+                 alliance='red', require_return=False):
         self.keyboard = keyboard
         self.window_title = window_title.strip().casefold()
         self.hold_seconds = hold_seconds
         self.auto_return = auto_return
+        self.require_return = require_return
         self.alliance = alliance
         self.zone_key = f'inside_{alliance}_zone'
         self.hub_key = f'{alliance}_hub_lit'
@@ -285,7 +288,7 @@ class SpaceTest:
             elif window and self.window_title in window[1].casefold():
                 self.armed_window = window
                 if self.auto_return:
-                    self.route = BumpReturn(1 if self.alliance == 'red' else -1)
+                    self.route = BumpReturn(1 if self.alliance == 'red' else -1, require_return=self.require_return)
                 return True
         return False
 
