@@ -104,7 +104,7 @@ def decode_tag(gray, corners):
 
 
 def detect_tags(gray):
-    top = 91
+    top = round(gray.shape[0] * 91 / 692)
     labels, count = ndimage.label(gray[top:] < 103)
     found = {}
     for label, region in enumerate(ndimage.find_objects(labels, max_label=count), 1):

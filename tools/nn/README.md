@@ -410,6 +410,27 @@ The log includes the selected `score_key`, the accepted press in
 seconds after release so the log can read the score. When the browser tab
 has a different title, give that title after `--space-test`.
 
+For an automatic return, use Red 4414 in a Singleplayer Normal match with
+the usual third-person view. Keep the default S (Drive back) and 2 (Speed 2)
+keyboard bindings, with Speed 2 at 50%. Start the capture before the match.
+
+```powershell
+python tools/nn/frsim-practice.py --screen '0,0,2560,1384' --seconds 90 --auto-return --diagnostic-frame runs/frsim-camera-frame.png > runs/frsim-auto-return-4414.jsonl
+```
+
+Fill the hopper manually, then stop on the neutral side about one robot
+length before the ramp, centered on a Red BUMP. Release the sticks and hold
+F8 for about a second while the game has focus. The test checks that 4414 is
+stationary in the BUMP lane with a usable position and an active HUB. It
+backs across the ramp, stops in Red, waits for 4414 to settle, and holds the
+Score key for up to six seconds. Press F8 again or leave the game window to
+stop the test. Keep this first test to a clear BUMP lane in Singleplayer.
+
+The JSONL records `position_z_m`, `return_state`, and `return_stop_reason`.
+`adjusted_camera` indicates a pose recovered using the visible tags and
+4414's green rail. If tracking stays unavailable while the Red badge is lit,
+the test saves a diagnostic image of the game area at the requested path.
+
 For a timed match, export a completed `.frcreplay` from the results or Replays.
 The report also accepts a local `eval-paired.mjs --trace-shifts` JSONL and
 matches the robot numbers on both sides. For example, for a 2910 mirror replay:

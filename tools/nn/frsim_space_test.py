@@ -7,11 +7,15 @@ import time
 
 VK_F8 = 0x77
 SCORE_KEYS = {'space': 0x20, 'h': 0x48}
+RETURN_KEYS = (ord('2'), ord('S'))
 INPUT_KEYBOARD = 1
 KEY_UP, SCAN_CODE = 0x0002, 0x0008
 PULSE_SECONDS = .35
 MAX_FRAME_AGE = .5
 MAX_CONFIRMATION_GAP = .75
+DRIVE_CONFIRMATION_GAP = .45
+PLAYING_PHASES = {'auto', 'transition', 'shift1', 'shift2', 'shift3', 'shift4', 'endgame'}
+CAMERA_FIXES = {'multiple_tags', 'adjusted_camera'}
 
 
 class KeyboardInput(ctypes.Structure):
@@ -49,9 +53,7 @@ class WindowsKeyboard:
         self.user32.MapVirtualKeyW.restype = ctypes.c_uint
         self.user32.SendInput.argtypes = (ctypes.c_uint, ctypes.POINTER(Input), ctypes.c_int)
         self.user32.SendInput.restype = ctypes.c_uint
-        self.score_scan = self.user32.MapVirtualKeyW(SCORE_KEYS[score_key], 0)
-        if self.score_scan == 0:
-            raise OSError(f'Windows could not map the {score_key.title()} key')
+        self.scans = {}
 
     def foreground(self):
         handle = self.user32.GetForegroundWindow()
@@ -67,17 +69,32 @@ class WindowsKeyboard:
     def score_key_down(self):
         return self.key_down(SCORE_KEYS[self.score_key])
 
+    def key_events(self, keys, flags):
+        events = (Input * len(keys))()
+        for index, key in enumerate(keys):
+            if key not in self.scans:
+                self.scans[key] = self.user32.MapVirtualKeyW(key, 0)
+            scan = self.scans[key]
+            if not scan:
+                raise OSError(f'Windows could not map virtual key {key:#x}')
+            keyboard = KeyboardInput(0, scan, SCAN_CODE | flags, 0, 0)
+            events[index] = Input(INPUT_KEYBOARD, InputEvent(keyboard=keyboard))
+        if self.user32.SendInput(len(events), events, ctypes.sizeof(Input)) != len(events):
+            raise OSError(f'Windows rejected game input (Win32 error {ctypes.get_last_error()})')
+
     def score_event(self, flags):
-        keyboard = KeyboardInput(0, self.score_scan, SCAN_CODE | flags, 0, 0)
-        event = Input(INPUT_KEYBOARD, InputEvent(keyboard=keyboard))
-        if self.user32.SendInput(1, ctypes.byref(event), ctypes.sizeof(event)) != 1:
-            raise OSError(f'Windows could not send {self.score_key.title()} (Win32 error {ctypes.get_last_error()})')
+        self.key_events((SCORE_KEYS[self.score_key],), flags)
+
+    def return_event(self, flags):
+        self.key_events(RETURN_KEYS[::-1] if flags & KEY_UP else RETURN_KEYS, flags)
 
 
-class SpaceHold:
-    def __init__(self, keyboard, window, seconds, captured):
+class KeyHold:
+    def __init__(self, keyboard, window, event, seconds, captured, *, gap=MAX_CONFIRMATION_GAP):
         self.keyboard = keyboard
         self.window = window
+        self.event = event
+        self.gap = gap
         self.stop_requested = threading.Event()
         self.stop_reason = 'capture_ended'
         self.result = None
@@ -85,17 +102,17 @@ class SpaceHold:
         self.confirm(captured)
         self.worker = threading.Thread(target=self.release_when_due, daemon=True)
         try:
-            self.keyboard.score_event(0)
+            self.event(0)
             self.started = time.monotonic()
             self.deadline = self.started + seconds
             self.worker.start()
         except BaseException:
             self.stop_requested.set()
-            self.keyboard.score_event(KEY_UP)
+            self.event(KEY_UP)
             raise
 
     def confirm(self, captured):
-        self.fresh_until = captured + MAX_CONFIRMATION_GAP
+        self.fresh_until = captured + self.gap
 
     def wait_for_release(self):
         while not self.stop_requested.is_set():
@@ -119,7 +136,7 @@ class SpaceHold:
             self.error = error
         finally:
             try:
-                self.keyboard.score_event(KEY_UP)
+                self.event(KEY_UP)
             except OSError as error:
                 self.error = error
             self.result = (time.monotonic() - self.started, reason)
@@ -132,11 +149,77 @@ class SpaceHold:
             raise self.error
 
 
+class BumpReturn:
+    """Back straight through a BUMP from a stationary neutral-zone staging pose."""
+
+    def __init__(self):
+        self.state = 'staging'
+        self.previous = None
+        self.drive = None
+        self.start = None
+        self.reason = None
+
+    @property
+    def driving(self):
+        return self.drive is not None and self.drive.result is None
+
+    def stop(self, reason):
+        if self.drive is not None:
+            self.drive.stop(reason)
+        if self.state in ('staging', 'returning'):
+            self.state, self.reason = 'stopped', self.drive.result[1] if self.drive is not None else reason
+
+    def observe(self, keyboard, window, captured, row):
+        if self.state == 'stopped':
+            return False
+        if self.state == 'returning' and not self.driving:
+            self.drive.stop('capture_ended')  # Surface input errors from the release thread.
+            self.state, self.reason = 'stopped', self.drive.result[1]
+            return False
+
+        if row['position_source'] not in CAMERA_FIXES or row.get('position_z_m') is None:
+            self.previous = None
+            return False  # The drive's watchdog releases if fresh fixes stop arriving.
+
+        x, z = row['position_x_m'], row['position_z_m']
+        previous, self.previous = self.previous, (captured, x, z)
+        still = (previous is not None and captured - previous[0] <= DRIVE_CONFIRMATION_GAP
+                 and abs(x - previous[1]) <= .13 and abs(z - previous[2]) <= .13)
+        hub_ready = row['red_hub_lit'] is True and row['phase'] in PLAYING_PHASES
+
+        if self.state == 'staging':
+            if (still and hub_ready and row['chassis_visible'] and 1.75 <= x <= 2.95 and 1.18 <= abs(z) <= 1.90
+                    and not any(keyboard.key_down(key) for key in RETURN_KEYS)):
+                self.start = (captured, x, z)
+                self.drive = KeyHold(keyboard, window, keyboard.return_event, 4.5, captured,
+                                     gap=DRIVE_CONFIRMATION_GAP)
+                self.state = 'returning'
+            return False
+
+        if self.state == 'returning':
+            start_time, start_x, start_z = self.start
+            if abs(z - start_z) > .45 or not 1.0 <= abs(z) <= 2.13:
+                self.stop('left_bump_lane')
+            elif x < start_x - .24 or (captured - start_time >= 1.35 and x < start_x + .23):
+                self.stop('return_not_advancing')
+            elif x >= 5.15 and row['inside_red_zone'] is True:
+                self.drive.stop('reached_red')
+                self.state = 'parked'
+                self.previous = None
+            else:
+                self.drive.confirm(captured)
+            return False
+
+        return still and 5.04 <= x <= 7.2 and row['shoot_window'] and hub_ready
+
+
 class SpaceTest:
-    def __init__(self, keyboard, window_title, hold_seconds=PULSE_SECONDS):
+    def __init__(self, keyboard, window_title, hold_seconds=PULSE_SECONDS, *, auto_return=False):
         self.keyboard = keyboard
         self.window_title = window_title.strip().casefold()
         self.hold_seconds = hold_seconds
+        self.auto_return = auto_return
+        self.route = None
         self.captured = 0.
         self.arm_key_was_down = False
         self.hold = None
@@ -156,10 +239,16 @@ class SpaceTest:
         return self.hold.result if self.hold is not None else None
 
     def close(self):
-        if self.hold is not None:
-            self.hold.stop('capture_ended')
+        try:
+            if self.hold is not None:
+                self.hold.stop('capture_ended')
+        finally:
+            if self.route is not None and self.route.drive is not None:
+                self.route.stop('capture_ended')
 
-    def disarm(self):
+    def disarm(self, reason='disarmed'):
+        if self.route is not None and self.route.drive is not None:
+            self.route.stop(reason)
         self.armed_window = None
         self.seen_outside = False
         self.previous_fresh = False
@@ -179,12 +268,14 @@ class SpaceTest:
                 self.hold.stop('disarmed')
             return False
         if self.armed_window is not None and window != self.armed_window:
-            self.disarm()
+            self.disarm('focus_lost')
         if toggled:
             if self.armed_window is not None:
                 self.disarm()
             elif window and self.window_title in window[1].casefold():
                 self.armed_window = window
+                if self.auto_return:
+                    self.route = BumpReturn()
                 return True
         return False
 
@@ -195,7 +286,7 @@ class SpaceTest:
             if self.holding:
                 if time.monotonic() - self.captured > MAX_FRAME_AGE:
                     self.hold.stop('stale_tracking')
-                elif (row['position_source'] != 'multiple_tags' or row['inside_red_zone'] is not True
+                elif (row['position_source'] not in CAMERA_FIXES or row['inside_red_zone'] is not True
                       or row['red_hub_lit'] is not True or row['phase'] != self.hold_phase):
                     self.hold.stop('scoring_window_closed')
                 else:
@@ -204,20 +295,24 @@ class SpaceTest:
         if self.armed_window is None:
             return False
         if self.keyboard.foreground() != self.armed_window:
-            self.disarm()
+            self.disarm('focus_lost')
             return False
         if time.monotonic() - self.captured > MAX_FRAME_AGE:
             self.previous_fresh = False
             return False
 
-        fresh = row['position_source'] == 'multiple_tags'
+        fresh = row['position_source'] in CAMERA_FIXES
         if fresh and row['inside_red_zone'] is False:
             self.seen_outside = True
         should_press = self.seen_outside and self.previous_fresh and fresh and row['shoot_window']
+        if self.route is not None:
+            parked = self.route.observe(self.keyboard, self.armed_window, self.captured, row)
+            should_press = should_press and parked
         self.previous_fresh = fresh
         if not should_press or self.keyboard.score_key_down():
             return False
-        self.hold = SpaceHold(self.keyboard, self.armed_window, self.hold_seconds, self.captured)
+        self.hold = KeyHold(self.keyboard, self.armed_window, self.keyboard.score_event,
+                            self.hold_seconds, self.captured)
         self.hold_phase = row['phase']
         self.disarm()
         return True
