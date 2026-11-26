@@ -438,6 +438,24 @@ on frames used for input. Phase OCR resumes after the drive keys release.
 visible, the test saves a diagnostic image of the game area at the requested
 path.
 
+Use `--auto-cycle` for one collect-and-score trip with 4414 in Singleplayer
+Normal. Start a fresh match with FUEL at midfield. Use the calibrated
+third-person camera and the W (Drive forward), S (Drive back), and F (Intake)
+bindings. Keep Speed 2 at 50%.
+
+```powershell
+python tools/nn/frsim-practice.py --screen '0,0,2560,1384' --seconds 120 --alliance blue --auto-cycle --diagnostic-frame runs/frsim-blue-camera.png > runs/frsim-blue-cycle-4414.jsonl
+```
+
+Stop inside Blue about a robot length from the BUMP, centered with it and
+with the intake facing midfield. Arm with F8 while the match is playing and
+leave the sticks released. The route drives forward over the BUMP with the
+intake on, reverses after settling near midfield, and returns over the same
+BUMP. It parks and waits for an active HUB before scoring. Test near the
+start of a full Blue scoring shift to leave time for the trip and unload.
+The route assumes FUEL is available in the lane at midfield. F8 or leaving
+the game window cancels the current trip.
+
 For a timed match, export a completed `.frcreplay` from the results or Replays.
 The report also accepts a local `eval-paired.mjs --trace-shifts` JSONL and
 matches the robot numbers on both sides. For example, for a 2910 mirror replay:

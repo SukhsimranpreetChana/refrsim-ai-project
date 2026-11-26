@@ -1,4 +1,4 @@
-"""Hold the Score key once during an armed Windows practice capture."""
+"""Drive and score one armed 4414 practice route on Windows."""
 
 import ctypes
 import threading
@@ -8,6 +8,8 @@ import time
 VK_F8 = 0x77
 SCORE_KEYS = {'space': 0x20, 'h': 0x48}
 RETURN_KEYS = (ord('2'), ord('S'))
+COLLECT_KEYS = (ord('2'), ord('W'), ord('F'))
+CYCLE_KEYS = RETURN_KEYS + (ord('W'), ord('F'))
 INPUT_KEYBOARD = 1
 KEY_UP, SCAN_CODE = 0x0002, 0x0008
 PULSE_SECONDS = .35
@@ -89,6 +91,9 @@ class WindowsKeyboard:
     def return_event(self, flags):
         self.key_events(RETURN_KEYS[::-1] if flags & KEY_UP else RETURN_KEYS, flags)
 
+    def collect_event(self, flags):
+        self.key_events(COLLECT_KEYS[::-1] if flags & KEY_UP else COLLECT_KEYS, flags)
+
 
 class KeyHold:
     def __init__(self, keyboard, window, event, seconds, captured, *, gap=MAX_CONFIRMATION_GAP):
@@ -151,33 +156,54 @@ class KeyHold:
 
 
 class BumpReturn:
-    """Back straight through a BUMP, or score from a stationary home position."""
+    """Use one BUMP lane for the return and an optional trip to midfield."""
 
-    def __init__(self, side_sign, *, require_return=False):
+    def __init__(self, side_sign, *, require_return=False, collect_first=False):
         self.side_sign = side_sign
         self.require_return = require_return
+        self.collect_first = collect_first
         self.state = 'staging'
         self.previous = None
         self.drive = None
         self.start = None
+        self.turnaround_started = None
         self.reason = None
-
-    @property
-    def driving(self):
-        return self.drive is not None and self.drive.result is None
 
     def stop(self, reason):
         if self.drive is not None:
             self.drive.stop(reason)
-        if self.state in ('staging', 'returning'):
-            self.state, self.reason = 'stopped', self.drive.result[1] if self.drive is not None else reason
+            reason = self.drive.result[1]
+            self.drive = None
+        if self.state not in ('parked', 'stopped'):
+            self.state, self.reason = 'stopped', reason
+
+    def start_drive(self, keyboard, window, captured, x, z, *, outbound=False):
+        manual_keys = CYCLE_KEYS if self.collect_first else RETURN_KEYS
+        if any(keyboard.key_down(key) for key in manual_keys):
+            return
+        event = keyboard.collect_event if outbound else keyboard.return_event
+        seconds = 6.0 if self.collect_first else 4.5
+        self.drive = KeyHold(keyboard, window, event, seconds, captured, gap=DRIVE_CONFIRMATION_GAP)
+        self.start = (captured, x, z)
+        self.state = 'collecting' if outbound else 'returning'
+
+    def finish_drive(self, state, reason):
+        self.drive.stop(reason)
+        self.drive = None
+        self.previous = None
+        self.state = state
+
+    def in_lane(self, z):
+        return abs(z - self.start[2]) <= .45 and 1.0 <= abs(z) <= 2.13
 
     def observe(self, keyboard, window, captured, row, inside, hub_lit):
         if self.state == 'stopped':
             return False
-        if self.state == 'returning' and not self.driving:
-            self.drive.stop('capture_ended')  # Surface input errors from the release thread.
-            self.state, self.reason = 'stopped', self.drive.result[1]
+        if self.drive is not None and self.drive.result is not None:
+            self.stop(self.drive.result[1])
+            return False
+        if self.state == 'turnaround' and captured - self.turnaround_started >= 2.5:
+            self.stop('turnaround_timeout')
             return False
 
         if row['position_source'] not in CAMERA_FIXES or row.get('position_z_m') is None:
@@ -195,27 +221,38 @@ class BumpReturn:
         if self.state == 'staging':
             if not still or not row['chassis_visible']:
                 return False
+            in_start_lane = 1.18 <= abs(z) <= 1.90
+            if self.collect_first:
+                if inside is True and 5.20 <= x <= 7.20 and in_start_lane and row['phase'] in PLAYING_PHASES:
+                    self.start_drive(keyboard, window, captured, x, z, outbound=True)
+                return False
             if ready_to_score and not self.require_return:
                 self.state = 'parked'
                 return hub_ready and row['shoot_window']
-            if (hub_ready and 1.30 <= x <= 2.95 and 1.18 <= abs(z) <= 1.90
-                    and not any(keyboard.key_down(key) for key in RETURN_KEYS)):
-                self.start = (captured, x, z)
-                self.drive = KeyHold(keyboard, window, keyboard.return_event, 4.5, captured,
-                                     gap=DRIVE_CONFIRMATION_GAP)
-                self.state = 'returning'
+            if hub_ready and 1.30 <= x <= 2.95 and in_start_lane:
+                self.start_drive(keyboard, window, captured, x, z)
             return False
 
-        if self.state == 'returning':
-            start_time, start_x, start_z = self.start
-            if abs(z - start_z) > .45 or not 1.0 <= abs(z) <= 2.13:
+        if self.state == 'turnaround':
+            if not self.in_lane(z) or not -1.9 <= x <= .70:
+                self.stop('left_collection_area')
+            elif still:
+                self.start_drive(keyboard, window, captured, x, z)
+            return False
+
+        if self.drive is not None:
+            start_time, start_x, _ = self.start
+            outbound = self.state == 'collecting'
+            progress = start_x - x if outbound else x - start_x
+            if not self.in_lane(z):
                 self.stop('left_bump_lane')
-            elif x < start_x - .24 or (captured - start_time >= 1.35 and x < start_x + .23):
-                self.stop('return_not_advancing')
-            elif x >= 5.15 and inside is True:
-                self.drive.stop('reached_alliance_zone')
-                self.state = 'parked'
-                self.previous = None
+            elif progress < -.24 or (captured - start_time >= 1.35 and progress < .23):
+                self.stop('collection_not_advancing' if outbound else 'return_not_advancing')
+            elif outbound and x <= .20:
+                self.finish_drive('turnaround', 'reached_fuel')
+                self.turnaround_started = captured
+            elif not outbound and x >= 5.15 and inside is True:
+                self.finish_drive('parked', 'reached_alliance_zone')
             else:
                 self.drive.confirm(captured)
             return False
@@ -225,11 +262,12 @@ class BumpReturn:
 
 class SpaceTest:
     def __init__(self, keyboard, window_title, hold_seconds=PULSE_SECONDS, *, auto_return=False,
-                 alliance='red', require_return=False):
+                 alliance='red', require_return=False, auto_cycle=False):
         self.keyboard = keyboard
         self.window_title = window_title.strip().casefold()
         self.hold_seconds = hold_seconds
         self.auto_return = auto_return
+        self.auto_cycle = auto_cycle
         self.require_return = require_return
         self.alliance = alliance
         self.zone_key = f'inside_{alliance}_zone'
@@ -258,11 +296,11 @@ class SpaceTest:
             if self.hold is not None:
                 self.hold.stop('capture_ended')
         finally:
-            if self.route is not None and self.route.drive is not None:
+            if self.route is not None:
                 self.route.stop('capture_ended')
 
     def disarm(self, reason='disarmed'):
-        if self.route is not None and self.route.drive is not None:
+        if self.route is not None:
             self.route.stop(reason)
         self.armed_window = None
         self.seen_outside = False
@@ -289,8 +327,9 @@ class SpaceTest:
                 self.disarm()
             elif window and self.window_title in window[1].casefold():
                 self.armed_window = window
-                if self.auto_return:
-                    self.route = BumpReturn(1 if self.alliance == 'red' else -1, require_return=self.require_return)
+                if self.auto_return or self.auto_cycle:
+                    self.route = BumpReturn(1 if self.alliance == 'red' else -1, require_return=self.require_return,
+                                            collect_first=self.auto_cycle)
                 return True
         return False
 

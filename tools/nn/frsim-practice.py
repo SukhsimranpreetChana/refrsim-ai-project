@@ -1,4 +1,4 @@
-"""Log scoring windows or drive a staged BUMP return for 4414 in FRSim."""
+"""Log scoring windows or drive a staged 4414 BUMP route in FRSim."""
 
 import argparse
 import json
@@ -43,7 +43,9 @@ def video_images(path, fps, seconds):
 
 def announce_armed(timestamp, space_test):
     side = space_test.alliance.title()
-    if space_test.require_return:
+    if space_test.auto_cycle:
+        action = 'Stage on your side of a BUMP with the intake facing midfield.'
+    elif space_test.require_return:
         action = 'Stop on the neutral side, in line with a BUMP, while your HUB is active.'
     elif space_test.auto_return:
         action = 'Stage before a BUMP or park inside your alliance zone.'
@@ -93,10 +95,10 @@ def observe_frames(frames, fps, *, alliance='red', space_test=None, diagnostic_f
         hub_lit = badge_light(hud, HUB_BADGE_X[alliance], 101, alliance)
         route = space_test.route if space_test is not None else None
         armed_return = route is not None and space_test.armed_window is not None
-        returning = route is not None and route.state == 'returning'
+        on_route = route is not None and route.state in ('collecting', 'turnaround', 'returning')
         phase = None
         # Drive confirmation depends on pose. OCR can outlast its watchdog.
-        if not returning and hub_lit is not None and (armed_return or inside is True):
+        if not on_route and hub_lit is not None and (armed_return or inside is True):
             phase = read_phase(hud, retry=True)
             if phase is None:
                 phase = phase_from_teleop_clock(read_clock(hud))
@@ -145,7 +147,11 @@ def observe_frames(frames, fps, *, alliance='red', space_test=None, diagnostic_f
                 row['return_state'] = route.state
                 row['return_stop_reason'] = route.reason
                 if route.state != reported_route:
-                    if route.state == 'returning':
+                    if route.state == 'collecting':
+                        print('Driving to midfield with the intake on.', file=sys.stderr, flush=True)
+                    elif route.state == 'turnaround':
+                        print('Reached midfield. Waiting to reverse.', file=sys.stderr, flush=True)
+                    elif route.state == 'returning':
                         print('Returning over the BUMP.', file=sys.stderr, flush=True)
                     elif route.state == 'parked':
                         print(f'Parked in {alliance.title()}. Waiting for a scoring window.', file=sys.stderr, flush=True)
@@ -172,23 +178,26 @@ def main():
     source.add_argument('--video', type=Path, help='recording of the calibrated view')
     source.add_argument('--screen', type=crop_arg, metavar='LEFT,TOP,WIDTH,HEIGHT',
                         help='screen rectangle containing the browser and match')
-    parser.add_argument('--fps', type=float, help='samples per second (default: 3, or 6 for auto return)')
+    parser.add_argument('--fps', type=float, help='samples per second (default: 3, or 6 for an automatic route)')
     parser.add_argument('--seconds', type=float, help='maximum capture or playback duration')
     parser.add_argument('--space-test', nargs='?', const='Rebuilt Sim', metavar='WINDOW_TITLE',
                         help='arm one Score press with F8 during a Windows screen capture')
     parser.add_argument('--hold-seconds', type=float, help='maximum time to hold the Score key')
     parser.add_argument('--score-key', choices=SCORE_KEYS, type=str.lower, help='Score key (default: Space)')
     parser.add_argument('--alliance', choices=HUB_BADGE_X, default='red', help='4414 alliance in the match')
-    parser.add_argument('--auto-return', action='store_true', help='drive and score one staged BUMP return')
+    route = parser.add_mutually_exclusive_group()
+    route.add_argument('--auto-return', action='store_true', help='drive and score one staged BUMP return')
+    route.add_argument('--auto-cycle', action='store_true', help='drive to midfield, collect, return and score once')
     parser.add_argument('--require-return', action='store_true', help='only score after an automatic BUMP return')
     parser.add_argument('--diagnostic-frame', type=Path, help='save a game frame on persistent camera-fit failure')
     args = parser.parse_args()
+    automatic_route = args.auto_return or args.auto_cycle
     if args.require_return and not args.auto_return:
         parser.error('--require-return requires --auto-return')
-    if args.auto_return and args.space_test is None:
+    if automatic_route and args.space_test is None:
         args.space_test = 'Rebuilt Sim'
     if args.fps is None:
-        args.fps = 6 if args.auto_return else 3
+        args.fps = 6 if automatic_route else 3
     timing = (args.fps, args.seconds, args.hold_seconds)
     if any(not math.isfinite(value) or value <= 0 for value in timing if value is not None):
         parser.error('--fps, --seconds, and --hold-seconds must be positive and finite')
@@ -196,7 +205,7 @@ def main():
         parser.error('--hold-seconds and --score-key require --space-test')
     if args.space_test is not None:
         if sys.platform != 'win32' or args.screen is None:
-            parser.error('--space-test and --auto-return require a Windows --screen capture')
+            parser.error('practice input requires a Windows --screen capture')
         if not args.space_test.strip():
             parser.error('provide a game window title for --space-test')
     if tesseract_executable() is None:
@@ -207,11 +216,16 @@ def main():
         if args.space_test is not None:
             hold_seconds = args.hold_seconds
             if hold_seconds is None:
-                hold_seconds = 10.0 if args.auto_return else PULSE_SECONDS
+                hold_seconds = 10.0 if automatic_route else PULSE_SECONDS
             keyboard = WindowsKeyboard(args.score_key or 'space')
             space_test = SpaceTest(keyboard, args.space_test, hold_seconds, auto_return=args.auto_return,
-                                   alliance=args.alliance, require_return=args.require_return)
-            label = 'BUMP return' if args.auto_return else f'{keyboard.score_key.title()} test'
+                                   alliance=args.alliance, require_return=args.require_return, auto_cycle=args.auto_cycle)
+            if args.auto_cycle:
+                label = 'BUMP cycle'
+            elif args.auto_return:
+                label = 'BUMP return'
+            else:
+                label = f'{keyboard.score_key.title()} test'
             print(f'Focus FRSim and hold F8 for about one second to arm the {label}.',
                   file=sys.stderr)
         frames = (video_images(args.video, args.fps, args.seconds) if args.video is not None
