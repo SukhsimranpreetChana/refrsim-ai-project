@@ -105,6 +105,11 @@ def read_phase(frame, *, retry=False):
     return phase
 
 
+def read_score(frame, side):
+    text = read_text(frame, SCORE_BOXES[side], whitelist='0123456789', threshold=165)
+    return int(text) if re.fullmatch(r'\d+', text) else None
+
+
 def read_hud(frame, time, *, include_scores=False):
     clock = read_text(frame, (316, 38, 508, 89), whitelist='0123456789:')
     clock_match = re.fullmatch(r'(\d{1,2}):([0-5]\d)', clock)
@@ -116,12 +121,10 @@ def read_hud(frame, time, *, include_scores=False):
                        'blue': badge_light(frame, 664, 101, 'blue')},
     }
     if include_scores:
-        observation['scores'] = {}
-        for side, box in SCORE_BOXES.items():
-            value = ''
-            if observation['hub_lights'][side] is True:
-                value = read_text(frame, box, whitelist='0123456789', threshold=165)
-            observation['scores'][side] = int(value) if re.fullmatch(r'\d+', value) else None
+        observation['scores'] = {
+            side: read_score(frame, side) if lit is True else None
+            for side, lit in observation['hub_lights'].items()
+        }
     return observation
 
 

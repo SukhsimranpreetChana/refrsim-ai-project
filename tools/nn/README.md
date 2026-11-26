@@ -400,11 +400,14 @@ field tags in two consecutive samples. F8 toggles arming and losing game
 focus disarms the test.
 
 ```powershell
-python tools/nn/frsim-practice.py --screen '0,0,2560,1384' --seconds 45 --space-test > runs/frsim-space-test-4414.jsonl
+python tools/nn/frsim-practice.py --screen '0,0,2560,1384' --seconds 45 --space-test > runs/frsim-space-score-4414.jsonl
 ```
 
-The log marks the accepted press with `space_pulse`. When the browser tab
-has a different title, give that title after `--space-test`.
+The log marks the accepted press with `space_pulse`. It reads `red_score`
+from the frame captured just before the press and from lit badges for the
+next three seconds. Pause inside Red after the return and let the Space
+pulse handle the shot so the score readings can be compared. When the
+browser tab has a different title, give that title after `--space-test`.
 
 For a timed match, export a completed `.frcreplay` from the results or Replays.
 The report also accepts a local `eval-paired.mjs --trace-shifts` JSONL and

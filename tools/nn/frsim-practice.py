@@ -18,6 +18,7 @@ from frsim_hud import (
     WIDTH as HUD_WIDTH,
     badge_light,
     read_phase,
+    read_score,
     tesseract_executable,
 )
 from frsim_space_test import SpaceTest, WindowsKeyboard
@@ -35,6 +36,7 @@ YAW, PITCH = np.deg2rad([180.062, -29.009])
 FOLLOW_X_M = 3.7444
 RED_CLEAR_X_M = 4.742  # red alliance line plus 0.5 m for the bumper footprint
 PLAYING_PHASES = {'auto', 'transition', 'shift1', 'shift2', 'shift3', 'shift4', 'endgame'}
+SCORE_READBACK_SECONDS = 3.0
 
 
 def camera_basis():
@@ -147,9 +149,10 @@ def screen_images(rect, fps, seconds, *, space_test=None):
         next_frame = captured + 1 / fps
 
 
-def observe_frames(frames, fps):
+def observe_frames(frames, fps, *, space_test=None):
     tracker = ZoneTracker()
     previous_phase, previous_candidate = None, -math.inf
+    pulse_time = None
     for timestamp, frame in frames:
         field = frame.convert('L').resize(FIELD_SIZE, Image.Resampling.BICUBIC)
         inside, x, source, tags = tracker.observe(np.asarray(field), timestamp)
@@ -160,7 +163,7 @@ def observe_frames(frames, fps):
         window = candidate and phase == previous_phase and timestamp - previous_candidate <= 2 / fps
         previous_phase = phase if candidate else None
         previous_candidate = timestamp if candidate else -math.inf
-        yield {
+        row = {
             'time_s': round(timestamp, 3),
             'red_hub_lit': red_lit,
             'phase': phase,
@@ -170,6 +173,20 @@ def observe_frames(frames, fps):
             'tags': tags,
             'shoot_window': window,
         }
+        if space_test is not None:
+            row['space_pulse'] = space_test.observe(row)
+            row['space_test_armed'] = space_test.armed_window is not None
+            row['red_score'] = None
+            if row['space_pulse']:
+                pulse_time = timestamp
+            if pulse_time is not None and timestamp - pulse_time <= SCORE_READBACK_SECONDS and red_lit is True:
+                # The pulse's frame was captured before Space was sent. Run
+                # score OCR after the input so it cannot delay the keypress.
+                try:
+                    row['red_score'] = read_score(hud, 'red')
+                except (OSError, subprocess.CalledProcessError):
+                    pass  # Preserve the pulse in the log if score OCR fails.
+        yield row
 
 
 def main():
@@ -200,10 +217,7 @@ def main():
             print('Focus FRSim and hold F8 for about one second to arm the Space test.', file=sys.stderr)
         frames = (video_images(args.video, args.fps, args.seconds) if args.video is not None
                   else screen_images(args.screen, args.fps, args.seconds, space_test=space_test))
-        for row in observe_frames(frames, args.fps):
-            if space_test is not None:
-                row['space_pulse'] = space_test.observe(row)
-                row['space_test_armed'] = space_test.armed_window is not None
+        for row in observe_frames(frames, args.fps, space_test=space_test):
             print(json.dumps(row), flush=True)
             total += 1
             windows += row['shoot_window']
