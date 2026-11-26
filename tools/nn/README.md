@@ -351,6 +351,23 @@ the zone reading `null`. For third-person calibration, capture the normal
 driving view and export the same match’s `.frcreplay` so the on-screen
 landmarks can be checked against the robot’s route.
 
+`frsim-replay-pose.py` extracts 30 Hz labels from a completed single-robot
+RBRP v2 replay. Each row has field position in meters as `x, y, z` with `y`
+up, yaw around the vertical axis, and hopper FUEL. It can match the replay
+clock to the same match's video by comparing the score changes.
+
+```powershell
+$clip = 'frsim-recordings/4414-third-person.mp4'
+$replay = 'frsim-replays/4414-third-person.frcreplay'
+$hud = 'frsim-recordings/4414-third-person-hud.jsonl'
+python tools/nn/frsim-hud.py $clip --crop '1075,118,410,83' --scores | Set-Content -Encoding utf8 $hud
+python tools/nn/frsim-replay-pose.py $replay --hud-jsonl $hud
+```
+
+Use the scoreboard crop for your recording. The labels use `replay_time_s`
+and add `video_time_s` when aligned. You can supply `--video-offset` (video
+time minus replay time) for a known offset in a short recording.
+
 For a timed match, export a completed `.frcreplay` from the results or Replays.
 The report also accepts a local `eval-paired.mjs --trace-shifts` JSONL and
 matches the robot numbers on both sides. For example, for a 2910 mirror replay:
