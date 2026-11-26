@@ -328,8 +328,11 @@ python tools/nn/frsim-hud.py $clip --crop '1075,118,410,83'
 ```
 
 The output is one JSON observation per sampled frame. An unreadable field
-is `null`. The two HUB flags describe the scoreboard lights. Use the phase
-and robot position to decide when a shot is appropriate.
+is `null`. Add `--scores` to read the points on lit scoreboard badges. A
+dim badge leaves that alliance’s score `null`. The HUB flags describe the
+sampled lights, which can flash around shift changes. The same crop works
+across camera views when the scoreboard stays in place. Use the phase and
+robot position to decide when a shot is appropriate.
 
 `frsim-chassis.py` tracks blue 4414 by its green rail and blue bumpers in a
 fixed view with one blue robot. It reports the colored footprint and whether
@@ -344,7 +347,9 @@ The field rectangle and line use the 960 × 520 frame. If the blue zone is on
 the left of a vertical line, give the top point first. If it is below a
 horizontal line, give the left point first. Use `--seconds` to exclude results
 or camera changes. An obscured robot or a footprint at the line can leave
-the zone reading `null`.
+the zone reading `null`. For third-person calibration, capture the normal
+driving view and export the same match’s `.frcreplay` so the on-screen
+landmarks can be checked against the robot’s route.
 
 For a timed match, export a completed `.frcreplay` from the results or Replays.
 The report also accepts a local `eval-paired.mjs --trace-shifts` JSONL and

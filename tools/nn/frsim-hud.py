@@ -14,6 +14,8 @@ from frsim_video import crop_arg, video_frames
 # The REBUILT scoreboard crop is normalized to twice these dimensions for OCR.
 WIDTH, HEIGHT = 820, 166
 OCR_ENV = {**os.environ, 'OMP_THREAD_LIMIT': '1'}
+PHASE_BOX = (295, 89, 532, 127)
+SCORE_BOXES = {'red': (130, 40, 279, 117), 'blue': (553, 40, 711, 117)}
 
 
 def badge_light(frame, x, y, side):
@@ -33,14 +35,15 @@ def badge_light(frame, x, y, side):
     return None
 
 
-def read_text(frame, box, whitelist=None):
+def read_text(frame, box, whitelist=None, *, threshold=145):
     left, top, right, bottom = box
     width, height = right - left, bottom - top
     mask = bytearray()
     for row in range(top, bottom):
         pixels = frame[(row * WIDTH + left) * 3:(row * WIDTH + right) * 3]
-        mask.extend(0 if min(r, g, b) >= 145 else 255
-                    for r, g, b in zip(pixels[::3], pixels[1::3], pixels[2::3]))
+        # The clock and phase text turn gold in End game.
+        mask.extend(0 if min(r, g) >= threshold else 255
+                    for r, g in zip(pixels[::3], pixels[1::3]))
     cmd = ['tesseract', 'stdin', 'stdout', '--psm', '7']
     if whitelist:
         cmd += ['-c', f'tessedit_char_whitelist={whitelist}']
@@ -61,22 +64,35 @@ def phase_from_label(label):
         return 'transition'
     if label.startswith('end game') or label.startswith('endgame'):
         return 'endgame'
+    if label.startswith('final scoring'):
+        return 'final_scoring'
     if label == 'starting':
         return 'starting'
     return None
 
 
-def read_hud(frame, time):
+def read_hud(frame, time, *, include_scores=False):
     clock = read_text(frame, (316, 38, 508, 89), whitelist='0123456789:')
-    label = read_text(frame, (295, 89, 532, 127))
     clock_match = re.fullmatch(r'(\d{1,2}):([0-5]\d)', clock)
-    return {
+    phase = phase_from_label(read_text(frame, PHASE_BOX))
+    if phase is None and clock_match:
+        # A lower threshold can restore separators in small shift labels.
+        phase = phase_from_label(read_text(frame, PHASE_BOX, threshold=118))
+    observation = {
         'time_s': round(time, 3),
-        'phase': phase_from_label(label),
+        'phase': phase,
         'clock_s': int(clock_match[1]) * 60 + int(clock_match[2]) if clock_match else None,
         'hub_lights': {'red': badge_light(frame, 132, 101, 'red'),
                        'blue': badge_light(frame, 664, 101, 'blue')},
     }
+    if include_scores:
+        observation['scores'] = {}
+        for side, box in SCORE_BOXES.items():
+            value = ''
+            if observation['hub_lights'][side] is True:
+                value = read_text(frame, box, whitelist='0123456789', threshold=165)
+            observation['scores'][side] = int(value) if re.fullmatch(r'\d+', value) else None
+    return observation
 
 
 def main():
@@ -85,13 +101,14 @@ def main():
     parser.add_argument('--crop', type=crop_arg, required=True,
                         help='scoreboard crop as left,top,width,height in source pixels')
     parser.add_argument('--fps', type=float, default=1, help='video samples per second')
+    parser.add_argument('--scores', action='store_true', help='also read points from lit score badges')
     args = parser.parse_args()
     if not math.isfinite(args.fps) or args.fps <= 0:
         parser.error('--fps must be positive and finite')
     try:
         frames = video_frames(args.video, args.fps, (WIDTH, HEIGHT), crop=args.crop)
         for index, frame in enumerate(frames):
-            print(json.dumps(read_hud(frame, index / args.fps)))
+            print(json.dumps(read_hud(frame, index / args.fps, include_scores=args.scores)))
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.error(str(error))
 
