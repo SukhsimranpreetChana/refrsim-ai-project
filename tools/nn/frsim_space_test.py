@@ -16,6 +16,7 @@ MAX_CONFIRMATION_GAP = .75
 DRIVE_CONFIRMATION_GAP = .45
 PLAYING_PHASES = {'auto', 'transition', 'shift1', 'shift2', 'shift3', 'shift4', 'endgame'}
 CAMERA_FIXES = {'multiple_tags', 'adjusted_camera'}
+SCORE_HOLD_FIXES = CAMERA_FIXES | {'one_tag'}
 
 
 class KeyboardInput(ctypes.Structure):
@@ -188,7 +189,8 @@ class BumpReturn:
         still = (previous is not None and captured - previous[0] <= DRIVE_CONFIRMATION_GAP
                  and abs(x - previous[1]) <= .13 and abs(z - previous[2]) <= .13)
         hub_ready = hub_lit is True and row['phase'] in PLAYING_PHASES
-        ready_to_score = still and inside is True and 5.04 <= x <= 7.2
+        # An automatic return can coast deep into the alliance zone before settling.
+        ready_to_score = still and inside is True and 5.04 <= x <= 7.8
 
         if self.state == 'staging':
             if not still or not row['chassis_visible']:
@@ -295,16 +297,18 @@ class SpaceTest:
     def observe(self, row):
         inside = row[self.zone_key]
         hub_lit = row[self.hub_key]
+        phase = row['phase']
         if self.hold is not None:
             if self.hold.error is not None:
                 raise self.hold.error
             if self.holding:
                 if time.monotonic() - self.captured > MAX_FRAME_AGE:
                     self.hold.stop('stale_tracking')
-                elif (row['position_source'] not in CAMERA_FIXES or inside is not True
-                      or hub_lit is not True or row['phase'] != self.hold_phase):
+                elif inside is False or hub_lit is False or (phase is not None and phase != self.hold_phase):
                     self.hold.stop('scoring_window_closed')
-                else:
+                elif (inside is True and hub_lit is True and phase == self.hold_phase
+                      and row['position_source'] in SCORE_HOLD_FIXES):
+                    # A fresh one-tag position can confirm the zone during an existing hold.
                     self.hold.confirm(self.captured)
             return False
         if self.armed_window is None:
@@ -329,6 +333,6 @@ class SpaceTest:
             return False
         self.hold = KeyHold(self.keyboard, self.armed_window, self.keyboard.score_event,
                             self.hold_seconds, self.captured)
-        self.hold_phase = row['phase']
+        self.hold_phase = phase
         self.disarm()
         return True

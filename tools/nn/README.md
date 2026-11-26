@@ -425,15 +425,18 @@ and hold F8 for about a second while the game has focus. The test waits for a
 stationary pose in the BUMP lane. When it starts driving, the terminal prints
 `Returning over the BUMP.` It stops in your zone and waits for 4414 to settle
 before holding the Score key for up to ten seconds. The hold ends early if the
-scoring window closes, tracking is lost, focus changes, or you press F8.
+HUB goes dark, the phase changes, tracking stays unavailable, focus changes,
+or you press F8.
 For a shooting-only check, omit `--require-return` and arm while parked well
 within your zone.
 
 The JSONL records the selected `alliance`, `position_z_m`, `return_state`,
-and `return_stop_reason`. `adjusted_camera` indicates a pose recovered using
-the visible tags and 4414's green rail. If tracking stays unavailable while
-the selected badge is visible, the test saves a diagnostic image of the game
-area at the requested path.
+and `return_stop_reason`. `frame_age_ms` measures capture and processing time
+on frames used for input. Phase OCR resumes after the drive keys release.
+`adjusted_camera` indicates a pose recovered using the visible tags and
+4414's green rail. If tracking stays unavailable while the selected badge is
+visible, the test saves a diagnostic image of the game area at the requested
+path.
 
 For a timed match, export a completed `.frcreplay` from the results or Replays.
 The report also accepts a local `eval-paired.mjs --trace-shifts` JSONL and

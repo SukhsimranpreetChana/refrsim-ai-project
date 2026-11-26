@@ -91,9 +91,12 @@ def observe_frames(frames, fps, *, alliance='red', space_test=None, diagnostic_f
         inside, x, z, source, tags = tracker.observe(np.asarray(field.convert('L')), timestamp, rgb=rgb)
         hud = frame.crop(HUD_CROP).resize((HUD_WIDTH, HUD_HEIGHT), Image.Resampling.BICUBIC).tobytes()
         hub_lit = badge_light(hud, HUB_BADGE_X[alliance], 101, alliance)
-        armed_return = space_test is not None and space_test.auto_return and space_test.armed_window is not None
+        route = space_test.route if space_test is not None else None
+        armed_return = route is not None and space_test.armed_window is not None
+        returning = route is not None and route.state == 'returning'
         phase = None
-        if hub_lit is not None and (armed_return or inside is True):
+        # Drive confirmation depends on pose. OCR can outlast its watchdog.
+        if not returning and hub_lit is not None and (armed_return or inside is True):
             phase = read_phase(hud, retry=True)
             if phase is None:
                 phase = phase_from_teleop_clock(read_clock(hud))
@@ -114,8 +117,10 @@ def observe_frames(frames, fps, *, alliance='red', space_test=None, diagnostic_f
             'shoot_window': window,
         }
         if space_test is not None:
-            if armed_return and space_test.route.state == 'staging':
+            if armed_return and route.state == 'staging':
                 row['chassis_visible'] = rail_pixel(rgb) is not None
+            if space_test.armed_window is not None or space_test.holding:
+                row['frame_age_ms'] = round(1000 * (time.monotonic() - space_test.captured))
             row['score_key'] = space_test.keyboard.score_key
             row['space_pulse'] = space_test.observe(row)
             row['space_test_armed'] = space_test.armed_window is not None
@@ -136,7 +141,7 @@ def observe_frames(frames, fps, *, alliance='red', space_test=None, diagnostic_f
                     row[score_key] = read_score(hud, alliance)
                 except (OSError, subprocess.CalledProcessError):
                     pass  # Preserve the pulse in the log if score OCR fails.
-            if route := space_test.route:
+            if route is not None:
                 row['return_state'] = route.state
                 row['return_stop_reason'] = route.reason
                 if route.state != reported_route:
