@@ -319,8 +319,9 @@ robots and FUEL. For the first 4414 practice cycle, collect, return over a BUMP,
 and shoot using live pose, load, and HUB observations.
 
 `frsim-hud.py` samples recordings for displayed time, phase, and HUB lights.
-It uses FFmpeg and Tesseract on PATH. Give it the scoreboard crop in source
-pixels. For the 2560 × 1384 desktop clips used here:
+It uses FFmpeg on PATH and finds Tesseract on PATH or in its standard
+Windows install folders. Give it the scoreboard crop in source pixels.
+For the 2560 × 1384 desktop clips used here:
 
 ```powershell
 $clip = 'frsim-recordings/4414-auto.mp4'
@@ -374,7 +375,7 @@ and match phase. `shoot_window` marks two consecutive samples with clearance
 and an active scoring window. The log uses `null` for uncertain zone readings.
 Drive and shoot manually during the test.
 
-Install NumPy, SciPy, and Pillow and put Tesseract on PATH. Open 4414 on Red
+Install NumPy, SciPy, Pillow, and Tesseract. Open 4414 on Red
 in a Singleplayer Normal match, with the same third-person camera and browser
 layout as the calibration recording. Run this in PowerShell from the repo,
 then switch back to the game and make one loaded BUMP return and unload.

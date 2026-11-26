@@ -4,8 +4,11 @@ import json
 import math
 import os
 import re
+import shutil
 import statistics
 import subprocess
+import sys
+from functools import lru_cache
 from pathlib import Path
 
 from frsim_video import crop_arg, video_frames
@@ -16,6 +19,26 @@ WIDTH, HEIGHT = 820, 166
 OCR_ENV = {**os.environ, 'OMP_THREAD_LIMIT': '1'}
 PHASE_BOX = (295, 89, 532, 127)
 SCORE_BOXES = {'red': (130, 40, 279, 117), 'blue': (553, 40, 711, 117)}
+TESSERACT_MISSING = 'Tesseract was not found. Install it or add its installation folder to PATH.'
+
+
+@lru_cache(maxsize=1)
+def tesseract_executable():
+    on_path = shutil.which('tesseract')
+    if on_path or sys.platform != 'win32':
+        return on_path
+
+    for variable, folder in (
+        ('ProgramW6432', 'Tesseract-OCR'),
+        ('ProgramFiles', 'Tesseract-OCR'),
+        ('ProgramFiles(x86)', 'Tesseract-OCR'),
+        ('LOCALAPPDATA', 'Programs/Tesseract-OCR'),
+    ):
+        if root := os.environ.get(variable):
+            executable = Path(root) / folder / 'tesseract.exe'
+            if executable.is_file():
+                return str(executable)
+    return None
 
 
 def badge_light(frame, x, y, side):
@@ -36,6 +59,9 @@ def badge_light(frame, x, y, side):
 
 
 def read_text(frame, box, whitelist=None, *, threshold=145):
+    executable = tesseract_executable()
+    if executable is None:
+        raise FileNotFoundError(TESSERACT_MISSING)
     left, top, right, bottom = box
     width, height = right - left, bottom - top
     mask = bytearray()
@@ -44,7 +70,7 @@ def read_text(frame, box, whitelist=None, *, threshold=145):
         # The clock and phase text turn gold in End game.
         mask.extend(0 if min(r, g) >= threshold else 255
                     for r, g in zip(pixels[::3], pixels[1::3]))
-    cmd = ['tesseract', 'stdin', 'stdout', '--psm', '7']
+    cmd = [executable, 'stdin', 'stdout', '--psm', '7']
     if whitelist:
         cmd += ['-c', f'tessedit_char_whitelist={whitelist}']
     result = subprocess.run(cmd, check=True, capture_output=True, env=OCR_ENV,
@@ -109,6 +135,8 @@ def main():
     args = parser.parse_args()
     if not math.isfinite(args.fps) or args.fps <= 0:
         parser.error('--fps must be positive and finite')
+    if tesseract_executable() is None:
+        parser.error(TESSERACT_MISSING)
     try:
         frames = video_frames(args.video, args.fps, (WIDTH, HEIGHT), crop=args.crop)
         for index, frame in enumerate(frames):

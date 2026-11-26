@@ -3,7 +3,6 @@
 import argparse
 import json
 import math
-import shutil
 import subprocess
 import sys
 import time
@@ -13,7 +12,14 @@ import numpy as np
 from PIL import Image
 
 from frsim_field_tags import WORLD_CORNERS, detect_tags
-from frsim_hud import HEIGHT as HUD_HEIGHT, WIDTH as HUD_WIDTH, badge_light, read_phase
+from frsim_hud import (
+    HEIGHT as HUD_HEIGHT,
+    TESSERACT_MISSING,
+    WIDTH as HUD_WIDTH,
+    badge_light,
+    read_phase,
+    tesseract_executable,
+)
 from frsim_video import crop_arg, video_frames
 
 
@@ -174,8 +180,8 @@ def main():
     args = parser.parse_args()
     if any(not math.isfinite(value) or value <= 0 for value in (args.fps, args.seconds) if value is not None):
         parser.error('--fps and --seconds must be positive and finite')
-    if shutil.which('tesseract') is None:
-        parser.error('Tesseract must be on PATH to read the match phase')
+    if tesseract_executable() is None:
+        parser.error(TESSERACT_MISSING)
     frames = (video_images(args.video, args.fps, args.seconds) if args.video is not None
               else screen_images(args.screen, args.fps, args.seconds))
     total = windows = 0
