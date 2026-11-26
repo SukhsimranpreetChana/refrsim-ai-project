@@ -391,24 +391,24 @@ view. Use `--video path/to/clip.mp4` in place of `--screen` to run the same
 observer on a recording. The scoring window measures the zone and HUB timing.
 
 For the first input test, keep steering and collecting with the controller
-in Singleplayer. Launch the logger with `--space-test`, focus the game, and
-hold F8 for about one second to arm it. Drive out of Red, fill the hopper,
-and return over a BUMP while the Red HUB is active. The test holds Space
-once after it sees the robot outside Red and confirms the scoring window
-with multiple field tags in two consecutive samples. The default hold is
-0.35 seconds. Use `--hold-seconds 3` for a longer test. The test releases
-Space early if the scoring window closes, tracking is lost, the game loses
-focus, or you press F8 again.
+in Singleplayer. Launch the logger before starting the match, focus the
+game, and hold F8 for about one second. A chime and terminal message confirm
+arming. Then start the match, drive out of Red to fill the hopper, and
+return over a BUMP while the Red HUB is active. The test holds the Score
+key after it sees the robot outside Red and verifies two fresh scoring
+frames. Space is the default. Use `--score-key h` if H is bound to Score
+in FRSim. The default hold is 0.35 seconds. The hold ends early if the
+scoring window closes, tracking is lost, focus changes, or you press F8.
 
 ```powershell
-python tools/nn/frsim-practice.py --screen '0,0,2560,1384' --seconds 45 --space-test --hold-seconds 3 > runs/frsim-space-hold-4414.jsonl
+python tools/nn/frsim-practice.py --screen '0,0,2560,1384' --seconds 60 --space-test --score-key h --hold-seconds 3 > runs/frsim-h-hold-4414.jsonl
 ```
 
-The log marks the accepted press with `space_pulse` and records the actual
-hold time in `space_hold_s` with `space_release_reason`. It reads `red_score`
-just before pressing Space and for three seconds after release. Pause inside
-Red for the hold and the score readback. When the browser tab has a different
-title, give that title after `--space-test`.
+The log includes the selected `score_key`, the accepted press in
+`space_pulse`, the time it stayed down in `space_hold_s`, and the
+`space_release_reason`. Pause inside Red during the hold and for three
+seconds after release so the log can read the score. When the browser tab
+has a different title, give that title after `--space-test`.
 
 For a timed match, export a completed `.frcreplay` from the results or Replays.
 The report also accepts a local `eval-paired.mjs --trace-shifts` JSONL and

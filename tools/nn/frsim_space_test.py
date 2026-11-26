@@ -1,11 +1,12 @@
-"""Hold Space once during an explicitly armed Windows practice capture."""
+"""Hold the Score key once during an armed Windows practice capture."""
 
 import ctypes
 import threading
 import time
 
 
-VK_SPACE, VK_F8 = 0x20, 0x77
+VK_F8 = 0x77
+SCORE_KEYS = {'space': 0x20, 'h': 0x48}
 INPUT_KEYBOARD = 1
 KEY_UP, SCAN_CODE = 0x0002, 0x0008
 PULSE_SECONDS = .35
@@ -35,7 +36,8 @@ class Input(ctypes.Structure):
 
 
 class WindowsKeyboard:
-    def __init__(self):
+    def __init__(self, score_key='space'):
+        self.score_key = score_key
         self.user32 = ctypes.WinDLL('user32', use_last_error=True)
         self.user32.GetForegroundWindow.argtypes = ()
         self.user32.GetForegroundWindow.restype = ctypes.c_void_p
@@ -47,9 +49,9 @@ class WindowsKeyboard:
         self.user32.MapVirtualKeyW.restype = ctypes.c_uint
         self.user32.SendInput.argtypes = (ctypes.c_uint, ctypes.POINTER(Input), ctypes.c_int)
         self.user32.SendInput.restype = ctypes.c_uint
-        self.space_scan = self.user32.MapVirtualKeyW(VK_SPACE, 0)
-        if self.space_scan == 0:
-            raise OSError('Windows could not map the Space key')
+        self.score_scan = self.user32.MapVirtualKeyW(SCORE_KEYS[score_key], 0)
+        if self.score_scan == 0:
+            raise OSError(f'Windows could not map the {score_key.title()} key')
 
     def foreground(self):
         handle = self.user32.GetForegroundWindow()
@@ -62,11 +64,14 @@ class WindowsKeyboard:
     def key_down(self, key):
         return self.user32.GetAsyncKeyState(key) < 0
 
-    def space_event(self, flags):
-        keyboard = KeyboardInput(0, self.space_scan, SCAN_CODE | flags, 0, 0)
+    def score_key_down(self):
+        return self.key_down(SCORE_KEYS[self.score_key])
+
+    def score_event(self, flags):
+        keyboard = KeyboardInput(0, self.score_scan, SCAN_CODE | flags, 0, 0)
         event = Input(INPUT_KEYBOARD, InputEvent(keyboard=keyboard))
         if self.user32.SendInput(1, ctypes.byref(event), ctypes.sizeof(event)) != 1:
-            raise OSError(f'Windows could not send Space (Win32 error {ctypes.get_last_error()})')
+            raise OSError(f'Windows could not send {self.score_key.title()} (Win32 error {ctypes.get_last_error()})')
 
 
 class SpaceHold:
@@ -80,13 +85,13 @@ class SpaceHold:
         self.confirm(captured)
         self.worker = threading.Thread(target=self.release_when_due, daemon=True)
         try:
-            self.keyboard.space_event(0)
+            self.keyboard.score_event(0)
             self.started = time.monotonic()
             self.deadline = self.started + seconds
             self.worker.start()
         except BaseException:
             self.stop_requested.set()
-            self.keyboard.space_event(KEY_UP)
+            self.keyboard.score_event(KEY_UP)
             raise
 
     def confirm(self, captured):
@@ -114,7 +119,7 @@ class SpaceHold:
             self.error = error
         finally:
             try:
-                self.keyboard.space_event(KEY_UP)
+                self.keyboard.score_event(KEY_UP)
             except OSError as error:
                 self.error = error
             self.result = (time.monotonic() - self.started, reason)
@@ -161,7 +166,7 @@ class SpaceTest:
 
     def before_capture(self, captured):
         if self.sent and not self.holding:
-            return
+            return False
         window = self.keyboard.foreground()
         self.captured = captured
         arm_pressed = self.keyboard.key_down(VK_F8)
@@ -172,7 +177,7 @@ class SpaceTest:
                 self.hold.stop('focus_lost')
             elif toggled:
                 self.hold.stop('disarmed')
-            return
+            return False
         if self.armed_window is not None and window != self.armed_window:
             self.disarm()
         if toggled:
@@ -180,6 +185,8 @@ class SpaceTest:
                 self.disarm()
             elif window and self.window_title in window[1].casefold():
                 self.armed_window = window
+                return True
+        return False
 
     def observe(self, row):
         if self.hold is not None:
@@ -208,7 +215,7 @@ class SpaceTest:
             self.seen_outside = True
         should_press = self.seen_outside and self.previous_fresh and fresh and row['shoot_window']
         self.previous_fresh = fresh
-        if not should_press or self.keyboard.key_down(VK_SPACE):
+        if not should_press or self.keyboard.score_key_down():
             return False
         self.hold = SpaceHold(self.keyboard, self.armed_window, self.hold_seconds, self.captured)
         self.hold_phase = row['phase']
