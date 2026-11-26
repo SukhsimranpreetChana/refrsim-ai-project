@@ -20,6 +20,7 @@ from frsim_hud import (
     read_phase,
     tesseract_executable,
 )
+from frsim_space_test import SpaceTest, WindowsKeyboard
 from frsim_video import crop_arg, video_frames
 
 
@@ -125,7 +126,7 @@ def video_images(path, fps, seconds):
         yield index / fps, Image.frombytes('RGB', CAPTURE_SIZE, pixels)
 
 
-def screen_images(rect, fps, seconds):
+def screen_images(rect, fps, seconds, *, space_test=None):
     from PIL import ImageGrab
 
     left, top, width, height = rect
@@ -139,6 +140,8 @@ def screen_images(rect, fps, seconds):
         timestamp = captured - start
         if seconds is not None and timestamp >= seconds:
             return
+        if space_test is not None:
+            space_test.before_capture(captured)
         image = ImageGrab.grab(bbox=(left, top, left + width, top + height))
         yield timestamp, image.convert('RGB').resize(CAPTURE_SIZE, Image.Resampling.BICUBIC)
         next_frame = captured + 1 / fps
@@ -177,16 +180,30 @@ def main():
                         help='screen rectangle containing the browser and match')
     parser.add_argument('--fps', type=float, default=3, help='target samples per second')
     parser.add_argument('--seconds', type=float, help='maximum capture or playback duration')
+    parser.add_argument('--space-test', nargs='?', const='Rebuilt Sim', metavar='WINDOW_TITLE',
+                        help='arm one Space press with F8 during a Windows screen capture')
     args = parser.parse_args()
     if any(not math.isfinite(value) or value <= 0 for value in (args.fps, args.seconds) if value is not None):
         parser.error('--fps and --seconds must be positive and finite')
+    if args.space_test is not None:
+        if sys.platform != 'win32' or args.screen is None:
+            parser.error('--space-test requires a Windows --screen capture')
+        if not args.space_test.strip():
+            parser.error('provide a game window title for --space-test')
     if tesseract_executable() is None:
         parser.error(TESSERACT_MISSING)
-    frames = (video_images(args.video, args.fps, args.seconds) if args.video is not None
-              else screen_images(args.screen, args.fps, args.seconds))
+    space_test = None
     total = windows = 0
     try:
+        if args.space_test is not None:
+            space_test = SpaceTest(WindowsKeyboard(), args.space_test)
+            print('Focus FRSim and hold F8 for about one second to arm the Space test.', file=sys.stderr)
+        frames = (video_images(args.video, args.fps, args.seconds) if args.video is not None
+                  else screen_images(args.screen, args.fps, args.seconds, space_test=space_test))
         for row in observe_frames(frames, args.fps):
+            if space_test is not None:
+                row['space_pulse'] = space_test.observe(row)
+                row['space_test_armed'] = space_test.armed_window is not None
             print(json.dumps(row), flush=True)
             total += 1
             windows += row['shoot_window']
@@ -194,7 +211,10 @@ def main():
         pass
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.error(str(error))
-    print(f'{total} samples, {windows} scoring window samples', file=sys.stderr)
+    summary = f'{total} samples, {windows} scoring window samples'
+    if space_test is not None:
+        summary += ', 1 Space pulse' if space_test.sent else ', 0 Space pulses'
+    print(summary, file=sys.stderr)
 
 
 if __name__ == '__main__':
