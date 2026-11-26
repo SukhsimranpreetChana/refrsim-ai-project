@@ -368,6 +368,27 @@ Use the scoreboard crop for your recording. The labels use `replay_time_s`
 and add `video_time_s` when aligned. You can supply `--video-offset` (video
 time minus replay time) for a known offset in a short recording.
 
+`frsim-practice.py` logs scoring windows from the calibrated Red 4414
+third-person view. It follows visible field tags and checks the Red HUB badge
+and match phase. `shoot_window` marks two consecutive samples with clearance
+and an active scoring window. The log uses `null` for uncertain zone readings.
+Drive and shoot manually during the test.
+
+Install NumPy, SciPy, and Pillow and put Tesseract on PATH. Open 4414 on Red
+in a Singleplayer Normal match, with the same third-person camera and browser
+layout as the calibration recording. Run this in PowerShell from the repo,
+then switch back to the game and make one loaded BUMP return and unload.
+
+```powershell
+python -m pip install numpy scipy Pillow
+New-Item -ItemType Directory -Force runs | Out-Null
+python tools/nn/frsim-practice.py --screen '0,0,2560,1384' --seconds 45 > runs/frsim-practice-4414.jsonl
+```
+
+The rectangle matches the calibrated recording with the browser toolbar in
+view. Use `--video path/to/clip.mp4` in place of `--screen` to run the same
+observer on a recording. The scoring window measures the zone and HUB timing.
+
 For a timed match, export a completed `.frcreplay` from the results or Replays.
 The report also accepts a local `eval-paired.mjs --trace-shifts` JSONL and
 matches the robot numbers on both sides. For example, for a 2910 mirror replay:

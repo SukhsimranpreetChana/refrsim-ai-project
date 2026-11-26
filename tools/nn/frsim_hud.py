@@ -1,0 +1,121 @@
+"""Read visible match state from a cropped FRSim REBUILT recording."""
+import argparse
+import json
+import math
+import os
+import re
+import statistics
+import subprocess
+from pathlib import Path
+
+from frsim_video import crop_arg, video_frames
+
+
+# The REBUILT scoreboard crop is normalized to twice these dimensions for OCR.
+WIDTH, HEIGHT = 820, 166
+OCR_ENV = {**os.environ, 'OMP_THREAD_LIMIT': '1'}
+PHASE_BOX = (295, 89, 532, 127)
+SCORE_BOXES = {'red': (130, 40, 279, 117), 'blue': (553, 40, 711, 117)}
+
+
+def badge_light(frame, x, y, side):
+    pixels = [frame[(row * WIDTH + col) * 3:(row * WIDTH + col) * 3 + 3]
+              for row in range(y - 3, y + 4) for col in range(x - 3, x + 4)]
+    red, green, blue = map(statistics.median, zip(*pixels))
+    if side == 'red':
+        if red - green >= 80 and red - blue >= 55 and red >= 160:
+            return True
+        if red - green >= 15 and red - blue >= 10 and red <= 130:
+            return False
+    else:
+        if blue - red >= 90 and blue - green >= 45 and blue >= 160:
+            return True
+        if blue - red >= 12 and blue - green >= 9 and blue <= 145:
+            return False
+    return None
+
+
+def read_text(frame, box, whitelist=None, *, threshold=145):
+    left, top, right, bottom = box
+    width, height = right - left, bottom - top
+    mask = bytearray()
+    for row in range(top, bottom):
+        pixels = frame[(row * WIDTH + left) * 3:(row * WIDTH + right) * 3]
+        # The clock and phase text turn gold in End game.
+        mask.extend(0 if min(r, g) >= threshold else 255
+                    for r, g in zip(pixels[::3], pixels[1::3]))
+    cmd = ['tesseract', 'stdin', 'stdout', '--psm', '7']
+    if whitelist:
+        cmd += ['-c', f'tessedit_char_whitelist={whitelist}']
+    result = subprocess.run(cmd, check=True, capture_output=True, env=OCR_ENV,
+                            input=f'P5\n{width} {height}\n255\n'.encode() + mask)
+    return result.stdout.decode('utf-8').strip()
+
+
+def phase_from_label(label):
+    label = label.lower().strip()
+    if shift := re.match(r'shift\s*([1-4])\b', label):
+        return f'shift{shift[1]}'
+    if label == 'auto':
+        return 'auto'
+    if label.startswith('auto scoring'):
+        return 'auto_scoring'
+    if label.startswith('transition'):
+        return 'transition'
+    if label.startswith('end game') or label.startswith('endgame'):
+        return 'endgame'
+    if label.startswith('final scoring'):
+        return 'final_scoring'
+    if label == 'starting':
+        return 'starting'
+    return None
+
+
+def read_phase(frame, *, retry=False):
+    phase = phase_from_label(read_text(frame, PHASE_BOX))
+    if phase is None and retry:
+        # A lower threshold can restore separators in small shift labels.
+        phase = phase_from_label(read_text(frame, PHASE_BOX, threshold=118))
+    return phase
+
+
+def read_hud(frame, time, *, include_scores=False):
+    clock = read_text(frame, (316, 38, 508, 89), whitelist='0123456789:')
+    clock_match = re.fullmatch(r'(\d{1,2}):([0-5]\d)', clock)
+    observation = {
+        'time_s': round(time, 3),
+        'phase': read_phase(frame, retry=clock_match is not None),
+        'clock_s': int(clock_match[1]) * 60 + int(clock_match[2]) if clock_match else None,
+        'hub_lights': {'red': badge_light(frame, 132, 101, 'red'),
+                       'blue': badge_light(frame, 664, 101, 'blue')},
+    }
+    if include_scores:
+        observation['scores'] = {}
+        for side, box in SCORE_BOXES.items():
+            value = ''
+            if observation['hub_lights'][side] is True:
+                value = read_text(frame, box, whitelist='0123456789', threshold=165)
+            observation['scores'][side] = int(value) if re.fullmatch(r'\d+', value) else None
+    return observation
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('video', type=Path)
+    parser.add_argument('--crop', type=crop_arg, required=True,
+                        help='scoreboard crop as left,top,width,height in source pixels')
+    parser.add_argument('--fps', type=float, default=1, help='video samples per second')
+    parser.add_argument('--scores', action='store_true', help='also read points from lit score badges')
+    args = parser.parse_args()
+    if not math.isfinite(args.fps) or args.fps <= 0:
+        parser.error('--fps must be positive and finite')
+    try:
+        frames = video_frames(args.video, args.fps, (WIDTH, HEIGHT), crop=args.crop)
+        for index, frame in enumerate(frames):
+            print(json.dumps(read_hud(frame, index / args.fps, include_scores=args.scores)))
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        parser.error(str(error))
+
+
+if __name__ == '__main__':
+    main()

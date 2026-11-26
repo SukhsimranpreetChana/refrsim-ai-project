@@ -1,0 +1,195 @@
+"""Log the available scoring windows in Red 4414's third-person FRSim view."""
+
+import argparse
+import json
+import math
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+from frsim_field_tags import WORLD_CORNERS, detect_tags
+from frsim_hud import HEIGHT as HUD_HEIGHT, WIDTH as HUD_WIDTH, badge_light, read_phase
+from frsim_video import crop_arg, video_frames
+
+
+# Calibration for the 2560 x 1384 Red 4414 third-person recording. The game
+# viewport starts below the browser toolbar, so its center is below frame center.
+CAPTURE_SIZE = (2560, 1384)
+FIELD_SIZE = (1280, 692)
+HUD_CROP = (1074, 118, 1484, 200)
+OPTICAL_CENTER = np.array([639.5, 375.5])
+FOCAL_LENGTH_PX = 553.59
+YAW, PITCH = np.deg2rad([180.062, -29.009])
+FOLLOW_X_M = 3.7444
+RED_CLEAR_X_M = 4.742  # red alliance line plus 0.5 m for the bumper footprint
+PLAYING_PHASES = {'auto', 'transition', 'shift1', 'shift2', 'shift3', 'shift4', 'endgame'}
+
+
+def camera_basis():
+    forward = np.array([np.cos(PITCH) * np.cos(YAW), np.sin(PITCH), np.cos(PITCH) * np.sin(YAW)])
+    right = np.array([-np.sin(YAW), 0., np.cos(YAW)])
+    return np.stack((right, -np.cross(right, forward), forward))
+
+
+CAMERA_BASIS = camera_basis()
+
+
+def fit_camera(landmarks):
+    world = np.concatenate([WORLD_CORNERS[tag] for tag in landmarks])
+    pixels = np.array(list(landmarks.values()), dtype=float)
+    pixels += .4 * np.sign(pixels - pixels.mean(axis=1, keepdims=True))
+    pixels = pixels.reshape(-1, 2)
+    directions = np.column_stack(((pixels - OPTICAL_CENTER) / FOCAL_LENGTH_PX, np.ones(len(pixels))))
+    rays = directions @ CAMERA_BASIS
+    rays /= np.linalg.norm(rays, axis=1, keepdims=True)
+    # Each known corner must be on a ray from the camera center. Solve for the
+    # camera translation by minimizing distances perpendicular to those rays.
+    rays_cross = np.eye(3) - rays[:, :, None] * rays[:, None, :]
+    rhs = np.einsum('ijk,ik->ij', rays_cross, world)
+    center = np.linalg.lstsq(rays_cross.reshape(-1, 3), rhs.ravel(), rcond=None)[0]
+    camera_corners = (world - center) @ CAMERA_BASIS.T
+    if np.any(camera_corners[:, 2] <= 0):
+        return center, np.full(len(landmarks), np.inf)
+    projected = OPTICAL_CENTER + FOCAL_LENGTH_PX * camera_corners[:, :2] / camera_corners[:, 2:3]
+    errors = np.linalg.norm(projected - pixels, axis=1).reshape(-1, 4).mean(axis=1)
+    return center, errors
+
+
+def measured_position(landmarks):
+    if not landmarks:
+        return None, 0
+    if len(landmarks) == 1:
+        points = next(iter(landmarks.values()))
+        if np.linalg.norm(points - np.roll(points, 1, axis=0), axis=1).min() < 10:
+            return None, 1
+        camera, errors = fit_camera(landmarks)
+        if 1.9 <= camera[1] <= 3.2 and errors[0] <= 1.2:
+            return camera[0] - FOLLOW_X_M, 1
+        return None, 1
+
+    working = landmarks.copy()
+    camera, errors = fit_camera(working)
+    while len(working) > 2 and errors.max() > 2.5:
+        del working[list(working)[int(np.argmax(errors))]]
+        camera, errors = fit_camera(working)
+    if 1.6 <= camera[1] <= 3.5 and errors.max() <= 2.5:
+        return camera[0] - FOLLOW_X_M, len(working)
+    return None, len(working)
+
+
+def classify_zone(x, margin):
+    if x >= RED_CLEAR_X_M + margin:
+        return True
+    if x <= RED_CLEAR_X_M - margin:
+        return False
+    return None
+
+
+class ZoneTracker:
+    def __init__(self):
+        self.last_multi_tag = None
+
+    def observe(self, gray, timestamp):
+        x, count = measured_position(detect_tags(gray))
+        if x is not None:
+            if count >= 2:
+                self.last_multi_tag = (timestamp, x)
+                return classify_zone(x, .30), x, 'multiple_tags', count
+            return classify_zone(x, .50), x, 'one_tag', count
+
+        if self.last_multi_tag is not None:
+            old_time, old_x = self.last_multi_tag
+            elapsed = timestamp - old_time
+            # Only keep the verdict while there is more clearance than the
+            # estimated position error plus the distance 4414 could travel.
+            if 0 < elapsed <= .36:
+                zone = classify_zone(old_x, .65 + 5.5 * elapsed)
+                if zone is not None:
+                    return zone, None, 'recent_tags', count
+        return None, None, 'unknown', count
+
+
+def video_images(path, fps, seconds):
+    for index, pixels in enumerate(video_frames(path, fps, CAPTURE_SIZE, seconds=seconds)):
+        yield index / fps, Image.frombytes('RGB', CAPTURE_SIZE, pixels)
+
+
+def screen_images(rect, fps, seconds):
+    from PIL import ImageGrab
+
+    left, top, width, height = rect
+    start = time.monotonic()
+    next_frame = start
+    while True:
+        delay = next_frame - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
+        captured = time.monotonic()
+        timestamp = captured - start
+        if seconds is not None and timestamp >= seconds:
+            return
+        image = ImageGrab.grab(bbox=(left, top, left + width, top + height))
+        yield timestamp, image.convert('RGB').resize(CAPTURE_SIZE, Image.Resampling.BICUBIC)
+        next_frame = captured + 1 / fps
+
+
+def observe_frames(frames, fps):
+    tracker = ZoneTracker()
+    previous_phase, previous_candidate = None, -math.inf
+    for timestamp, frame in frames:
+        field = frame.convert('L').resize(FIELD_SIZE, Image.Resampling.BICUBIC)
+        inside, x, source, tags = tracker.observe(np.asarray(field), timestamp)
+        hud = frame.crop(HUD_CROP).resize((HUD_WIDTH, HUD_HEIGHT), Image.Resampling.BICUBIC).tobytes()
+        red_lit = badge_light(hud, 132, 101, 'red')
+        phase = read_phase(hud, retry=True) if inside is True and red_lit is True else None
+        candidate = phase in PLAYING_PHASES
+        window = candidate and phase == previous_phase and timestamp - previous_candidate <= 2 / fps
+        previous_phase = phase if candidate else None
+        previous_candidate = timestamp if candidate else -math.inf
+        yield {
+            'time_s': round(timestamp, 3),
+            'red_hub_lit': red_lit,
+            'phase': phase,
+            'inside_red_zone': inside,
+            'position_x_m': round(x, 3) if x is not None else None,
+            'position_source': source,
+            'tags': tags,
+            'shoot_window': window,
+        }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument('--video', type=Path, help='recording of the calibrated view')
+    source.add_argument('--screen', type=crop_arg, metavar='LEFT,TOP,WIDTH,HEIGHT',
+                        help='screen rectangle containing the browser and match')
+    parser.add_argument('--fps', type=float, default=3, help='target samples per second')
+    parser.add_argument('--seconds', type=float, help='maximum capture or playback duration')
+    args = parser.parse_args()
+    if any(not math.isfinite(value) or value <= 0 for value in (args.fps, args.seconds) if value is not None):
+        parser.error('--fps and --seconds must be positive and finite')
+    if shutil.which('tesseract') is None:
+        parser.error('Tesseract must be on PATH to read the match phase')
+    frames = (video_images(args.video, args.fps, args.seconds) if args.video is not None
+              else screen_images(args.screen, args.fps, args.seconds))
+    total = windows = 0
+    try:
+        for row in observe_frames(frames, args.fps):
+            print(json.dumps(row), flush=True)
+            total += 1
+            windows += row['shoot_window']
+    except KeyboardInterrupt:
+        pass
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        parser.error(str(error))
+    print(f'{total} samples, {windows} scoring window samples', file=sys.stderr)
+
+
+if __name__ == '__main__':
+    main()
