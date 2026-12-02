@@ -3,16 +3,14 @@
 
 Usage:  python3 serve.py [port] [--open] [--nn]   (--nn opens the neural-net training dashboard)
 
-If the port is taken by this same folder's server, it just opens that one. If another copy of the
-project (or another program) has it, it uses the next free port and says which copy is in the way,
-so the page always comes from this folder. (On Windows a second server could otherwise start on a
-port that's in use and quietly share it: the browser then gets some files from one copy and some
-from the other, such as an older copy's robot models.)
+If a current server for this folder is already running, it opens that one. If an older server,
+another copy, or another program has the port, it uses the next free port. On Windows, the
+exclusive socket binding prevents two servers from sharing a port and mixing their files.
 
 For the training dashboard (nn.html) it also answers:
   * Range requests (bytes=N-): the dashboard reads only what a training log gained since its
     last look, instead of the whole file every time;
-  * /nn-api/runs: the training runs in runs/, most recently updated first, and this folder.
+  * /nn-api/runs: recent training runs, available policy checkpoints, and this folder.
 
 For the physics thread (Settings -> Physics thread: Separate, js/simWorker.js) it serves w/<file>:
 the file, a script with index.html's import map applied to its imports ("three" -> the URL the map
@@ -26,7 +24,6 @@ import socket
 import sys
 import threading
 import time
-import urllib.error
 import urllib.request
 import webbrowser
 
@@ -196,15 +193,15 @@ class Server(http.server.ThreadingHTTPServer):
         super().server_bind()
 
 
-def who_has(port):
-    """The folder the server on this port serves, if it's a copy of this project new enough to say
-    ('' if something else answers, None if nothing does)."""
+def server_info(port):
+    """Read the run information from the server already on this port."""
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
         with opener.open(f"http://127.0.0.1:{port}/nn-api/runs", timeout=2) as r:
-            return json.loads(r.read().decode()).get("folder", "")
-    except Exception as e:
-        return "" if isinstance(e, urllib.error.HTTPError) else None
+            info = json.load(r)
+            return info if isinstance(info, dict) else {}
+    except (OSError, ValueError):
+        return {}
 
 
 def same(a, b):
@@ -216,10 +213,15 @@ def bind(port):
         try:
             return Server(("127.0.0.1", p), Handler), p
         except OSError:
-            other = who_has(p)
+            info = server_info(p)
+            other = info.get("folder")
             if other and same(other, ROOT):
-                return None, p  # this folder is already being served there
-            if p == port:
+                if isinstance(info.get("policies"), list):
+                    return None, p
+                if p == port:
+                    print(f"Port {port} is running an older server for this folder. "
+                          "Opening the updated server on another port.")
+            elif p == port:
                 print(f"Port {port} is in use by " + (f"another copy of the project ({other})." if other else
                       "another program, or an older copy of the project (an old start.bat or nn-dashboard.bat window?).")
                       + " Its pages are not this folder's: close that window if it's an old copy.")
