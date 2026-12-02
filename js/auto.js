@@ -2,7 +2,7 @@
 // runs one of these pre-programmed routines. Waypoints are in BLUE field coordinates
 // (fx from the blue ALLIANCE WALL, fy from the blue drivers' right) and are mirrored for
 // the red ALLIANCE and for left-side starts.
-import { FIELD_W, ALLIANCE_ZONE_DEPTH, HALF_L, HUB, DEPOT, BUMP, TRENCH, fw } from './constants.js';
+import { FIELD_W, ALLIANCE_ZONE_DEPTH, HALF_L, HUB, DEPOT, BUMP, TRENCH, TIMING, fw } from './constants.js';
 import { clamp, wrapAngle } from './util.js';
 import { getCustom, customSteps } from './customAutos.js';
 import { fitsTrench } from './robotConfigs.js';
@@ -188,13 +188,13 @@ BEST_AUTOS[7769] = { start: 'rightBump', preload: 'stand', trips: [
 // Lanes to and from the NEUTRAL ZONE on the right side (low fy); mirrored for the left.
 const ROUTE_FY = { trench: 0.64, bump: HUB.fy - HUB.size / 2 - BUMP.width / 2 };
 
-// Take the outside of the pile first. The shorter unload near the gate leaves
-// time for the center-facing sweep and a loaded return to the other BUMP.
+// Take the outside of the pile first. After the first volley, pick a sweep
+// from the remaining FUEL and allow time to bring its load back for Transition.
 const TACTICAL_AUTO_4414 = { start: 'rightBump', preload: 'move', guardExit: true, trips: [
   { out: 'bump', fx: 7.36, a: 1.80, b: 6.38, speed: 0.74, home: 'bump', shootAt: [3.55, FIELD_W - ROUTE_FY.bump],
-    approach: 0.56, flow: true, shortReturn: true, reserve: 4 },
+    outGate: 3.68, approach: 0.56, flow: true, shortReturn: true, reserve: 4 },
   { out: 'bump', fx: 8.26, a: 6.39, b: 3.42, speed: 0.68, home: 'bump', shootAt: [3.51, ROUTE_FY.bump],
-    outGate: 3.7, alignSweep: true, flow: true, shortReturn: true, shootOnExit: true },
+    outGate: 3.7, alignSweep: true, flow: true, shortReturn: true, shootOnExit: true, chooseSweep: true, intakeHome: true },
 ] };
 
 // Starting spots for one ALLIANCE's robots, so no two start on top of each other. entries (in
@@ -346,17 +346,68 @@ export class AutoRunner {
       const outY = lane(trip.out, trip.a), homeY = lane(trip.home, trip.b);
       const flow = !!trip.flow;
       const out = [[trip.outGate ?? 3.1, outY], [5.9, outY], [fx - (trip.approach ?? 0.35), trip.a]];
-      steps.push({ type: 'drive', pts: out, intake: true, shoot: first || trip.shootOnExit ? 'hub' : false, speed: 1.0, flow });
+      steps.push({ type: 'drive', pts: out, intake: true, shoot: first || trip.shootOnExit ? 'hub' : false, speed: 1.0,
+        flow, chooseSweep: trip.chooseSweep });
       first = false;
       steps.push({ type: 'drive', pts: [[fx, trip.a], [fx, trip.b]], intake: true, speed: trip.speed,
         face: trip.alignSweep ? Math.sign(trip.b - trip.a) * Math.PI / 2 : undefined, chooseStrip: trip.chooseStrip, flow });
       const back = [[6.0, homeY]];
       if (!trip.shortReturn) back.push([3.2, homeY]);
       back.push(trip.shootAt);
-      steps.push({ type: 'drive', pts: back, intake: small, shoot: 'hub', speed: 1.0, flow });
+      steps.push({ type: 'drive', pts: back, intake: small, intakeOutside: trip.intakeHome, shoot: 'hub', speed: 1.0, flow });
       shootAll(trip.reserve);
     }
     return steps;
+  }
+
+  // Estimate the shots each sweep can deliver in the AUTO time left and how
+  // much of its hopper will still be available when Transition starts.
+  _chooseSweep() {
+    const r = this.robot;
+    const side = this.alliance === 'blue' ? 1 : -1;
+    const fx0 = HALF_L + side * r.pos.x, fy0 = FIELD_W / 2 - side * r.pos.z;
+    const near = ROUTE_FY.bump, far = FIELD_W - near;
+    const fromLeft = fy0 > FIELD_W / 2;
+    const lane = fromLeft ? far : near;
+    const fyOf = fy => fromLeft ? FIELD_W - fy : fy;
+    const balls = r.fuel.balls.filter(b => b.state === 'field' && !b.held && !b.hubFresh && !b.inFlight && b.pos.y < 0.28)
+      .map(b => [HALF_L + side * b.pos.x, fyOf(FIELD_W / 2 - side * b.pos.z)]);
+    const remaining = TIMING.auto - this.elapsed;
+    let best = null, value = -Infinity;
+    for (const x of [6.84, 7.15, 7.45, 7.73, 8.02, 8.27]) {
+      for (const a of [1.72, 2.18, 2.64, 3.07, 3.54]) {
+        for (const delta of [-2.75, -1.95, -1.22, 1.22, 1.95, 2.75, 3.45]) {
+          const b = a + delta;
+          if (b < 1.31 || b > 6.72) continue;
+          const min = Math.min(a, b), max = Math.max(a, b);
+          let count = 0;
+          for (const [fx, fy] of balls) {
+            const width = Math.abs(x - fx);
+            if (width < 0.47 && fy > min - 0.17 && fy < max + 0.22) count += width < 0.32 ? 1 : 0.65;
+          }
+          const homeY = fyOf(b < FIELD_W / 2 ? near : far);
+          const out = [[5.79, lane], [x - 0.54, fyOf(a)]];
+          const sweep = [[x, fyOf(a)], [x, fyOf(b)]];
+          const back = [[5.87, homeY], [3.83, homeY]];
+          let distance = 0, px = fx0, py = fy0;
+          for (const [fx, fy] of [...out, ...sweep, ...back]) {
+            distance += Math.hypot(fx - px, fy - py);
+            px = fx; py = fy;
+          }
+          const drive = 0.92 + distance / (0.87 * r.cfg.drive.maxSpeed);
+          const load = Math.min(r.cfg.storage.capacity, Math.max(0, r.stored.length - 3) + 0.83 * count);
+          const shots = Math.min(load, Math.max(0, remaining - drive) * 12.5);
+          const points = shots + 0.88 * (load - shots) - 1.45 * drive - 3 * Math.max(0, x - 7.8);
+          if (points > value) { value = points; best = { out, sweep, back }; }
+        }
+      }
+    }
+    if (!best) return;
+    const [out, sweep, back] = this.steps.slice(this.i, this.i + 3);
+    out.pts = best.out;
+    sweep.pts = best.sweep;
+    sweep.face = Math.sign(best.sweep[1][1] - best.sweep[0][1]) * Math.PI / 2;
+    back.pts = best.back;
   }
 
   // The first trip has already moved the pile. Take a nearby strip on our side
@@ -415,6 +466,10 @@ export class AutoRunner {
       return;
     }
     const s = this.steps[this.i];
+    if (s.chooseSweep) {
+      this._chooseSweep();
+      s.chooseSweep = false;
+    }
     if (s.chooseStrip) {
       s.pts = this._chooseStrip(s.pts);
       s.chooseStrip = false;
@@ -562,7 +617,7 @@ export class AutoRunner {
       const aimAhead = s.face === undefined && r.cfg.shooter.type === 'fixed' && this.steps[after]?.type === 'shoot' && remain < 2.5;
       if (aimAhead) { const h = fw(HUB.fx, HUB.fy, this.alliance); face = Math.atan2(-(h.z - r.pos.z), h.x - r.pos.x) - (r.aimOffset || 0); }
       if (d > 0.15 || s.face !== undefined || aimAhead) cmd.omega = clamp(5 * wrapAngle(face - r.yaw), -r.cfg.drive.maxOmega, r.cfg.drive.maxOmega);
-      cmd.intake = !!s.intake;
+      cmd.intake = !!s.intake || (s.intakeOutside && !r.lastInZone);
       // Under a TRENCH later on this route: stop taking FUEL in once the load is nearly up to the
       // arm (it would bulge the net or hold the lid up too high to get under), and if it's still
       // too tall right before the arm, stop and spit FUEL out until it fits.

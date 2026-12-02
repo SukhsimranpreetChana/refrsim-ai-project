@@ -10,12 +10,12 @@
 //            numbers tools/train.mjs tunes by self-play; the result is js/trainedBrain.js.
 import { BLUE, HALF_L, HALF_W, HUB, TIMING, TRENCH, other } from './constants.js';
 import { Field } from './field.js';
-import { NavGrid, obstacleAt, underTrench, towerRect } from './nav.js';
+import { NavGrid, obstacleAt, underTrench, towerRect, TRENCH_OPENINGS } from './nav.js';
 import { towerProtected, PIN_RESET } from './rules.js';
 import { clamp, wrapAngle, rand } from './util.js';
 import { TRAINED_BRAIN } from './trainedBrain.js';
 import { fitsTrench } from './robotConfigs.js';
-import { fuelBite, returnLane, towerPickup, wallPickup, trenchLeg, leavingShotZone } from './tactical4414.js';
+import { fuelBite, fuelPush, returnLane, towerPickup, wallPickup, trenchLeg, leavingShotZone } from './tactical4414.js';
 
 const ROUTE_CANDIDATES = 8;
 
@@ -221,7 +221,7 @@ export class OpponentAI {
         const shift = m.shiftIndex();
         if (this.defenseShift !== shift) { this.defenseShift = shift; this.defenseTime = 0; }
         // Take a nearby block, then get on with preparing the next scoring cycle.
-        if (this.defenseTime >= 2.8) this.mode = 'score';
+        if (this.defenseTime >= 2.8 || this.pushRun || this.stockpileRun) this.mode = 'score';
         else this.defenseTime += dt;
       }
     }
@@ -364,7 +364,9 @@ export class OpponentAI {
 
   // ------------------------------------------------------------------ driving
   _canTrench() {
-    return this.robot.fitsTrenchLowered() && !(this.tactical4414 && this.robot.loadNearTrench());
+    const r = this.robot;
+    return r.fitsTrenchLowered() && (!this.tactical4414
+      || (r.stored.length <= 36 && !r.loadNearTrench()));
   }
 
   _wallExit() {
@@ -407,14 +409,16 @@ export class OpponentAI {
     if (!this.path || !this.goal || this.replanT <= 0 || Math.hypot(this.goal.x - x, this.goal.z - z) > 0.3) {
       const near = avoid ? this.others.filter((P) => Math.hypot(P.pos.x - r.pos.x, P.pos.z - r.pos.z) < 5) : [];
       const circles = near.length ? near.map((P) => ({ x: P.pos.x, z: P.pos.z, r: Math.max(P.halfL, P.halfW) + 0.1 })) : null;
-      if (!this.trench && this.tactical4414 && nav === this.navFit && r.stored.length < 30) {
-        this.trench = trenchLeg(r, nav, this.navTall, { x, z }, this.others);
+      if (!this.trench && this.tactical4414 && nav === this.navFit) {
+        const blocked = this.blockedLane?.until > this.t ? this.blockedLane.z : null;
+        this.trench = trenchLeg(r, nav, this.navTall, { x, z }, this.others, blocked);
       }
       if (this.trench) {
         const t = this.trench, heading = Math.round(r.yaw / Math.PI) * Math.PI;
         const passed = Math.sign(t.farX - t.nearX) * (r.pos.x - t.nearX) > 0;
         const linedUp = Math.abs(r.pos.z - t.z) < 0.14 && Math.abs(wrapAngle(heading - r.yaw)) < 0.24;
-        const first = passed || linedUp ? [] : this.nav.plan(r.pos.x, r.pos.z, t.nearX, t.z, circles);
+        t.entered ||= linedUp || (passed && Math.abs(r.pos.z - t.z) < 0.18);
+        const first = t.entered ? [] : this.nav.plan(r.pos.x, r.pos.z, t.nearX, t.z, circles);
         if (first.length) first.at(-1).trench = 'entry';
         this.path = [...first, { x: t.farX, z: t.z, trench: 'exit' }, ...this.nav.plan(t.farX, t.z, x, z, circles)];
       } else this.path = this.nav.plan(r.pos.x, r.pos.z, x, z, circles);
@@ -449,15 +453,24 @@ export class OpponentAI {
     if (next.trench && (next.trench === 'exit' || Math.hypot(dx, dz) < 0.85)) {
       const heading = Math.round(r.yaw / Math.PI) * Math.PI;
       cmd.omega = clamp(5 * wrapAngle(heading - r.yaw), -d.maxOmega, d.maxOmega);
-      cmd.vz = clamp(5 * dz, -1.0, 1.0);
-      if (next.trench === 'entry') { cmd.vx = clamp(5 * dx, -1.1, 1.1); this.replanT = 0; }
+      cmd.vz = clamp(5 * dz - 0.6 * r.vel.z, -1.0, 1.0);
+      if (next.trench === 'entry') {
+        cmd.vx = clamp(5 * dx, -1.1, 1.1);
+        if (Math.abs(dz) < 0.14 && Math.abs(wrapAngle(heading - r.yaw)) < 0.24) this.replanT = 0;
+      }
       return remain;
     }
     let heading = null;
-    if (face === 'travel') { if (sp > 0.3) heading = Math.atan2(-vz, vx); }
+    if (face === 'travel' || face === 'axial') {
+      if (sp > 0.3) heading = Math.atan2(-vz, vx);
+      if (face === 'axial' && heading !== null && Math.abs(wrapAngle(heading - r.yaw)) > 1.95) heading += Math.PI;
+    }
     else if (typeof face === 'number') heading = face;
     if (heading !== null) heading = this._laneHeading(heading);
-    if (heading !== null) cmd.omega = clamp(5 * wrapAngle(heading - r.yaw), -d.maxOmega, d.maxOmega);
+    if (heading !== null) {
+      const gain = this.tactical4414 && face !== 'travel' ? 6 : 5;
+      cmd.omega = clamp(gain * wrapAngle(heading - r.yaw), -d.maxOmega, d.maxOmega);
+    }
     return remain;
   }
 
@@ -518,12 +531,35 @@ export class OpponentAI {
     const r = this.robot, home = this._home();
     if (!this.tactical4414 || r.lastInZone) { this.returnRoute = null; return home; }
     const canTrench = this._canTrench();
+    const blocked = this.blockedLane?.until > this.t ? this.blockedLane.z : null;
     const prev = this.returnRoute;
-    if (prev && prev.canTrench === canTrench && Math.hypot(r.pos.x - prev.x, r.pos.z - prev.z) < 0.65) return prev.home;
-    const lane = returnLane(r, canTrench ? this.navFit : this.navTall, home, canTrench);
+    if (prev && prev.canTrench === canTrench && prev.blocked === blocked
+        && (this.trench?.entered || Math.hypot(r.pos.x - prev.x, r.pos.z - prev.z) < 0.65)) return prev.home;
+    const lane = returnLane(r, canTrench ? this.navFit : this.navTall, home, canTrench, blocked === null ? [] : this.others, blocked);
     const route = lane || home;
-    this.returnRoute = { home: route, x: r.pos.x, z: r.pos.z, canTrench };
+    this.returnRoute = { home: route, x: r.pos.x, z: r.pos.z, canTrench, blocked };
     return route;
+  }
+
+  _escapeReturnBlock(home) {
+    const r = this.robot, old = this.returnStep;
+    if (!old || this.t - old.seen > 0.15 || Math.hypot(r.pos.x - old.x, r.pos.z - old.z) > 0.48) {
+      this.returnStep = { x: r.pos.x, z: r.pos.z, t: this.t, seen: this.t };
+      return false;
+    }
+    old.seen = this.t;
+    if (r.lastInZone || this.t - old.t < 0.9) return false;
+    this.blockedLane = { z: this.trench?.z ?? home.z, until: this.t + 4.5 };
+    const mouth = TRENCH_OPENINGS.find(o => Math.abs(r.pos.x - o.x) < o.hx + r.halfL + 0.28
+      && Math.abs(r.pos.z - o.z) < o.hz + 0.13);
+    if (mouth) {
+      // Clear the skirt longitudinally before the next route asks for a turn.
+      const side = Math.sign(r.pos.x - mouth.x) || Math.sign(home.x - mouth.x);
+      this.trenchBackout = { x: mouth.x + side * (mouth.hx + r.halfL + r.cfg.intake.reach + 0.22), until: this.t + 1.35 };
+    }
+    this.returnStep = null;
+    this.returnRoute = this.path = this.trench = this.progress = null;
+    return true;
   }
 
   _openingShot(untilActive, stored) {
@@ -588,18 +624,21 @@ export class OpponentAI {
     const active = m.hubActive(this.own);
     const nc = m.hubNextChange(this.own);
     const untilActive = active ? 0 : nc ?? Infinity;
-    const home = this._returnHome();
-    const driveDist = home.cost ?? Math.hypot(home.x - r.pos.x, home.z - r.pos.z);
+    let home = this._returnHome();
+    const driveDist = home.distance ?? Math.hypot(home.x - r.pos.x, home.z - r.pos.z);
     const travel = driveDist / (r.cfg.drive.maxSpeed * this.skill.speed * 0.7) + (this.tactical4414 ? 0.55 : 1);
     const left = TIMING.teleop - m.phaseTime;
     const openingShot = !active && this._openingShot(untilActive, stored);
     const closingShot = !active && this._closingShot(stored);
     const canShoot = active || openingShot || closingShot || this._inGrace();
-    if (this.tactical4414 && B.shuttle < 0.5 && this._stockpile4414(canShoot, untilActive, stored)) return;
+    if (this.tactical4414 && B.shuttle < 0.5) {
+      if (this._push4414(canShoot, untilActive, stored)) return;
+      if (this._stockpile4414(canShoot, untilActive, stored)) return;
+    }
     // off shift: feed our zone until it's time to load the hopper and head in
 /* FRSIM_V6_EXPERIMENT_A */
     let stageSlack = B.stageMargin;
-    if (this.tactical4414) stageSlack = 1.45;
+    if (this.tactical4414) stageSlack = 0.65;
     else if (this.tactical) stageSlack = Math.max(stageSlack, 3);
     else if (B.__v6 === true) {
       stageSlack = Math.min(B.stageMargin, 0.35 + 0.8 * Math.min(1, stored / Math.max(1, cap)) + (this.foes.length ? 0.25 : 0));
@@ -609,7 +648,7 @@ export class OpponentAI {
 
     this.thinkT -= dt;
     if (this.thinkT <= 0) {
-      this.thinkT = this.skill.think;
+      this.thinkT = this.tactical4414 && m.shiftIndex() === 0 ? Math.min(0.13, this.skill.think) : this.skill.think;
       this.rethink = true;
       if (feed) {
         if (this.state !== 'feed') { this.state = 'feed'; this.path = null; this.ball = null; }
@@ -630,10 +669,12 @@ export class OpponentAI {
         // get here)
         const stale = this.t - this.lastGainT;
         const collectionFull = this.tactical4414 ? stored >= Math.min(0.75 * cap, r.maxCapacity()) && stale > 1.35 : r.full;
+        const transitionLoad = this.tactical4414 && m.shiftIndex() === 0 && !r.lastInZone
+          && stored >= Math.min(48, 0.72 * cap) && (stale > 0.45 || windowLeft <= travel + shootTime(stored) + 1.5);
         const go = stored >= this.stopAt || (collectionFull && stored >= 0.5 * cap)
           || (this.natural && ((stored >= cap && stale > 2) || (stored >= 0.75 * cap && stale > 3)))
           || (stored >= this.fillTarget && active)
-          || lastCall
+          || lastCall || transitionLoad
           || (stored >= 3 && !active && untilActive <= travel + stageSlack)
           || (stored > 0 && left < travel + 4);
         // a turret already in its zone just keeps collecting there and shoots as it goes (one that
@@ -647,7 +688,7 @@ export class OpponentAI {
         // nothing feeds them, 6328's on its floor; it goes on collecting rather than wait on them)
         this.state = 'collect'; this.collectT = 0; this.path = null;
         this.hesitateT = this.skill.hesitate;
-      } else if (!canShoot && untilActive > travel + B.topUp && this._hasRoom()) {
+      } else if (!canShoot && untilActive > travel + (this.tactical4414 ? 2.35 : B.topUp) && this._hasRoom()) {
         this.state = 'collect'; this.path = null; // plenty of time: top up first
       } else if (!openingShot && this.turret && canShoot && r.lastInZone && (this.flow || (this._zoneWorthIt() && this._hasRoom()))) {
         this.state = 'collect'; this.path = null; // shoot while picking up the stockpile (or what's on the way)
@@ -712,15 +753,25 @@ export class OpponentAI {
     // (heading in to score with FUEL: lining up a shot, as a driver holding an aim trigger does;
     // only a physical robot that asks reads it: 1114's flywheel spins up to its shot)
     r.cmd.lineup = r.stored.length > 0;
+    if (this.tactical4414 && !this.trenchBackout && this._escapeReturnBlock(home)) home = this._returnHome();
+    if (this.trenchBackout) {
+      const dx = this.trenchBackout.x - r.pos.x;
+      if (Math.abs(dx) > 0.12 && this.t < this.trenchBackout.until) {
+        r.cmd.vx = clamp(4 * dx, -1.85, 1.85);
+        this.label = 'Clearing the TRENCH entrance';
+        return;
+      }
+      this.trenchBackout = null;
+    }
     // heading in to score: go around a blocker at first, then drive straight through it.
     // "blocked" = a robot is close and we haven't gained 0.3 m on home for a while
     const dF = this.others.reduce((a, o) => Math.min(a, Math.hypot(o.pos.x - r.pos.x, o.pos.z - r.pos.z)), Infinity);
     const toHome = Math.hypot(home.x - r.pos.x, home.z - r.pos.z);
     if (!this.progress || toHome < this.progress.d - 0.3 || dF > 3 || toHome < 0.8) this.progress = { d: toHome, t: this.t };
-    const bully = this.t - this.progress.t > B.pushThrough;
+    const bully = !this.tactical4414 && this.t - this.progress.t > B.pushThrough;
     // a chassis-aimed shooter turns its shooter to the HUB over the last few meters, so it arrives
     // aimed instead of turning round once it gets there
-    let face = 'travel';
+    let face = this.tactical4414 && !this._hasRoom() ? 'axial' : 'travel';
     if (!this.turret && (toHome < 3 || r.lastInZone)) {
       const c = Field.hubCenter(this.own);
       face = Math.atan2(-(c.z - r.pos.z), c.x - r.pos.x) - r.aimOffset;
@@ -815,6 +866,41 @@ export class OpponentAI {
     return Math.abs(p.z + (q.z - p.z) * t) > HUB.size / 2 + 0.55;
   }
 
+  _push4414(canShoot, untilActive, stored) {
+    const r = this.robot, shift = this.match.shiftIndex();
+    let p = this.pushRun;
+    if (!p) {
+      if (canShoot || this.stockpileRun || this.pushShift === shift || r.lastInZone
+          || stored < 0.86 * this.maxLoad || untilActive < 5.5 || this.t < (this.pushCheckAt ?? 0)) return false;
+      this.pushCheckAt = this.t + 0.3;
+      p = fuelPush(r, this.navTall, this.fuel.balls, this.others, untilActive);
+      if (!p) return false;
+      this.pushRun = p;
+      this.pushShift = shift;
+      p.expires = this.t + p.duration + 0.45;
+      this.path = this.ball = this.bite = null;
+    }
+    const foeInLane = this.others.some(o => Math.abs(o.pos.z - p.z) < 0.85
+      && Math.abs(o.pos.x - r.pos.x) < 1.6);
+    if (canShoot || untilActive < 0.85 || this.t >= p.expires || foeInLane
+        || (p.pushing && Math.abs(r.pos.x - p.homeX) < 0.15)) {
+      this.pushRun = null;
+      this.path = null;
+      return false;
+    }
+    const faceHome = this.own === BLUE ? Math.PI : 0;
+    const near = Math.hypot(p.x - r.pos.x, p.z - r.pos.z) < 0.82;
+    p.pushing ||= near && Math.abs(r.pos.z - p.z) < 0.23 && Math.abs(wrapAngle(faceHome - r.yaw)) < 0.37;
+    if (p.pushing) {
+      this._drive(p.homeX, p.z, { face: faceHome, speed: 0.57, arrive: 0.03 });
+      this.label = 'Pushing FUEL home';
+    } else {
+      this._drive(p.x, p.z, { face: near ? faceHome : 'axial', speed: 0.83, arrive: 0.035, avoid: true });
+      this.label = 'Lining up a FUEL push';
+    }
+    return true;
+  }
+
   _stockpile4414(canShoot, untilActive, stored) {
     const r = this.robot, shift = this.match.shiftIndex();
     const side = this.own === BLUE ? 1 : -1;
@@ -822,30 +908,36 @@ export class OpponentAI {
     const x = line + side * 2.0;
     let p = this.stockpileRun;
     if (!p) {
-      const batch = Math.min(38, stored - 12);
-      if (canShoot || this.stockpileShift === shift || r.lastInZone || batch < 22 || untilActive < 11) return false;
+      const staged = r.lastInZone;
+      const cap = this.maxLoad;
+      const batch = staged ? Math.min(27, stored - 0.65 * cap) : Math.min(38, stored - 12);
+      const used = staged ? this.stockpileFromHome === shift : this.stockpileShift === shift;
+      if (canShoot || used || batch < 22 || untilActive < 11 || this.t < (this.bankCheckAt ?? 0)) return false;
+      this.bankCheckAt = this.t + 0.3;
       if (this._zoneFuel() >= 80) return false;
       let best = null, value = -Infinity;
       for (const z of [2.21, -2.21]) {
-        const walk = Math.hypot(r.pos.x - x, r.pos.z - z);
+        const walk = staged ? this.navTall.distance(r.pos.x, r.pos.z, x, z) : Math.hypot(r.pos.x - x, r.pos.z - z);
         if (this.foes.some(f => Math.hypot(f.pos.x - x, f.pos.z - z) < 1.55)) continue;
         const supply = this.fuel.balls.filter(b => b.state === 'field' && !b.held && !b.inFlight && !b.hubFresh && b.pos.y < 0.3
           && side * (b.pos.x - line) > 0.1 && Math.hypot(b.pos.x - x, b.pos.z - z) < 3.15).length;
-        const refill = Math.max(0, this.maxLoad - (stored - batch)) / Math.max(6.5, this.rate);
+        const refill = Math.max(0, cap - (stored - batch)) / Math.max(staged ? 8 : 6.5, this.rate);
         const needed = 4 + walk / 2.2 + batch / (0.77 * r.cfg.shooter.bps) + refill;
         if (supply < batch + 12 || untilActive < needed) continue;
         const cost = Math.min(supply, 120) - 12 * walk;
         if (cost > value) { best = { x, z, batch }; value = cost; }
       }
       if (!best) return false;
-      p = this.stockpileRun = { ...best, start: r.stats.passes, last: r.stats.passes, progress: this.t, started: false };
-      this.stockpileShift = shift;
+      p = this.stockpileRun = { ...best, fromHome: staged, start: r.stats.passes, last: r.stats.passes, progress: this.t, started: false };
+      if (staged) this.stockpileFromHome = shift;
+      else this.stockpileShift = shift;
       this.path = this.ball = this.bite = null;
     }
     if (r.stats.passes !== p.last) { p.last = r.stats.passes; p.progress = this.t; }
     const left = p.batch - (r.stats.passes - p.start);
     const jammed = p.started && this.t - p.progress > 1.4;
-    if (canShoot || left <= 0 || stored <= 10 || r.lastInZone || untilActive < 7 || jammed) {
+    if (canShoot || left <= 0 || stored <= 10 || (r.lastInZone && (!p.fromHome || p.started))
+        || untilActive < (p.fromHome ? 5.5 : 7) || jammed) {
       this.stockpileRun = null;
       this.state = 'collect';
       this.path = this.ball = this.bite = null;
@@ -854,7 +946,7 @@ export class OpponentAI {
     const target = { x: side * (-HALF_L + 1.95), z: p.z };
     const near = Math.hypot(p.x - r.pos.x, p.z - r.pos.z) <= 0.37;
     if (!near && !p.started) {
-      this._drive(p.x, p.z, { speed: 0.75, avoid: true, face: null, arrive: 0.08 });
+      this._drive(p.x, p.z, { speed: 0.75, avoid: true, face: p.fromHome ? 'axial' : null, arrive: 0.08 });
       this.label = 'Setting up a stockpile pass';
       return true;
     }
@@ -1004,6 +1096,7 @@ export class OpponentAI {
     const r = this.robot, B = this.brain, m = this.match;
     const oppZone = other(this.own);
     const active = m.hubActive(this.own) || this._inGrace();
+    const transition = this.tactical4414 && m.shiftIndex() === 0;
     const lineX = Field.allianceLineX(this.own);
     const bins = new Map();
     const cands = [];
@@ -1044,10 +1137,10 @@ export class OpponentAI {
     const around = (i, j) => { let n = 0; for (let a = -1; a <= 1; a++) for (let c = -1; c <= 1; c++) n += bins.get((i + a) * 1000 + j + c) || 0; return n; };
     const inOwn = (b) => Field.inAllianceZone(this.own, b.pos.x);
     const sparse = this._zoneFuel() < B.zoneMin;
-    const stocked = this.tactical4414 && active && r.lastInZone && this._zoneFuel() >= 24;
+    const stocked = this.tactical4414 && active && !transition && r.lastInZone && this._zoneFuel() >= 24;
     const room = Math.max(1, this.maxLoad - r.stored.length);
     const f = r.forward();
-    const shortlist = B.__routeFuel === true ? new Map() : null;
+    const shortlist = transition || B.__routeFuel === true ? new Map() : null;
     let best = null, bc = Infinity;
     for (const [b, i, j, pickup] of cands) {
       const p = pickup || b.pos;
@@ -1086,15 +1179,20 @@ export class OpponentAI {
     }
     if (shortlist) {
       const targets = [...shortlist.values()].sort((a, b) => a.cost - b.cost).slice(0, ROUTE_CANDIDATES);
+      const remaining = TIMING.transition - m.phaseTime + 1.7;
+      const speed = r.cfg.drive.maxSpeed * this.skill.speed * 0.78;
       let bestRoute = Infinity;
       for (const { b, pickup, d, dist, gain, own } of targets) {
         const { x, z } = pickup || b.pos;
-        let routed = dist + nav.distance(r.pos.x, r.pos.z, x, z) - d;
+        const approach = nav.distance(r.pos.x, r.pos.z, x, z);
+        let routed = dist + approach - d, carry = 0;
         if (!feed && !own) {
           const home = this._home(b.pos);
-          routed += (nav.distance(x, z, home.x, home.z) - Math.abs(x - lineX)) * 0.5;
+          carry = (transition ? this.navTall : nav).distance(x, z, home.x, home.z);
+          routed += (carry - Math.abs(x - lineX)) * 0.5;
         }
-        const cost = Math.max(0.2, routed) / gain;
+        const late = transition ? Math.max(0, (approach + carry) / speed + (own ? 0.5 : 1.15) - remaining) : 0;
+        const cost = Math.max(0.2, routed + 5 * late) / gain;
         if (cost < bestRoute) { bestRoute = cost; best = b; }
       }
     }

@@ -330,16 +330,17 @@ opponents.
 
 For a solo run, choose 4414 in **Practice**, then select **Tactical Hybrid
 (watch)**, **Champs**, and **Best for this robot**. The solo and 1v1 AUTO
-takes the outside of the FUEL pile first. It unloads close to the crossing,
-then sweeps the center and comes back for Transition with FUEL aboard.
+takes the outside of the FUEL pile first. After unloading near the crossing,
+it chooses a second sweep from the FUEL still on the carpet. It estimates
+how much it can shoot before AUTO ends and how much it can carry into Transition.
 
-The solo and 1v1 4414 controller can bank one early batch in a clear side
-lane when floor FUEL and shift time allow a refill and return. When its HUB
-is active, it gives the resulting stockpile priority. It has extra turning
-room around the HUB, lines up before a low-load TRENCH crossing, and takes a
-reachable intake pose at walls and the TOWER. The shooter estimates flight
-time to start at reopening and finish within the scoring grace. It also
-releases the trigger before driving out of the zone.
+During Transition, it favors FUEL that it can get home before the HUB closes.
+During inactive shifts, it can push a dense strip through a BUMP lane with a
+full hopper. It can also bank FUEL in a clear side lane when it has time to
+refill and return, including after it has reached home early. It lines up
+before taking a low-load TRENCH shortcut and changes lanes when a return stalls.
+The shooter estimates flight time to score at reopening and use the scoring
+grace after closure.
 
 ```powershell
 node --import ./tools/node-env.mjs tools/nn/eval-paired.mjs --auto-a best --auto-b best --teleop-a scorer --teleop-b tactical --robots 4414 --teams 1 --opponents 'scorer,hybrid' --rounds 2 --seed 62107 --trace-shifts --out runs/4414-shift-prep.jsonl
