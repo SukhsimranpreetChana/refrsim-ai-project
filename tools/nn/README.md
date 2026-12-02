@@ -328,12 +328,18 @@ defends a nearby loaded opponent when it has a reserve and time to return.
 It also uses wall recovery. Compare it with Scorer on paired seeds and
 opponents.
 
-In solo and 1v1 with 4414, Best AUTO starts at a BUMP and sweeps on its own
-side of midfield before a shorter second trip. In TELEOP, it drives through
-nearby FUEL piles, reaches for FUEL at the edge of the TOWER, and holds its aim
-while passing a batch into its zone. On the return it compares BUMP and TRENCH
-routes using hopper clearance. When it is settled for a shot, it warms the
-flywheel and uses the shot's flight time to start scoring as the HUB opens.
+For a solo run, choose 4414 in **Practice**, then select **Tactical Hybrid
+(watch)**, **Champs**, and **Best for this robot**. The solo AUTO lines up
+before entering the pile and picks a nearby strip for its second sweep based
+on where the first trip left the FUEL.
+
+The solo and 1v1 4414 controller carries its off-shift load into the zone. It
+commits to longer sweeps, takes a reachable pose at walls and the TOWER, and
+moves on when a pile stops yielding FUEL. It settles to unload a large hopper,
+then gets back to collecting. The shooter estimates flight time to start at
+HUB reopening and finish within the scoring grace after a cutoff. It chooses
+return lanes using the actual hopper height. When shuttling is enabled in a
+brain override, it holds the aim for a batch using a clear side lane.
 
 ```powershell
 node --import ./tools/node-env.mjs tools/nn/eval-paired.mjs --auto-a best --auto-b best --teleop-a scorer --teleop-b tactical --robots 4414 --teams 1 --opponents 'scorer,hybrid' --rounds 2 --seed 62107 --trace-shifts --out runs/4414-shift-prep.jsonl

@@ -184,6 +184,8 @@ const PAGES = {
   practice: () => [
     sec('Robot'), pick('robot'),
     sec('Match'), o('auto'), hideForBest(o('start')), o('preload'), o('alliance'), o('ds'),
+    o('driver'), { ...o('driverSkill'), hidden: (s) => s.driver === 'human' },
+    { ...o('nnNet'), hidden: (s) => s.driver !== 'nn' },
     START(), BACK(),
   ],
   '1v1': (ui) => [

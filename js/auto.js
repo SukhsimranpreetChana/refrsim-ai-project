@@ -191,19 +191,25 @@ const TACTICAL_AUTO_4414 = { start: 'rightBump', preload: 'move', trips: [
   { out: 'bump', fx: 7.96, a: 5.55, b: 4.20, speed: 0.68, home: 'bump', shootAt: [3.09, 5.45] },
 ] };
 
+const SOLO_AUTO_4414 = { ...TACTICAL_AUTO_4414, trips: [
+  { ...TACTICAL_AUTO_4414.trips[0], approach: 0.6, alignSweep: true },
+  { ...TACTICAL_AUTO_4414.trips[1], fx: 7.83, b: 3.8, shootAt: [3.06, 2.55], alignSweep: true, chooseStrip: true },
+] };
+
 // Starting spots for one ALLIANCE's robots, so no two start on top of each other. entries (in
 // driver station order): { robot (key), auto, start, plan? }. Each gets the spot it wants if
 // it's free; 'best' on a robot whose team's code is in runs the team's own auto from the side it
 // starts on (another side's if that spot's taken); a 'best' plan runs mirrored if only the other
 // side is free; otherwise the nearest free spot. Custom autos start where they were drawn.
 // Returns [{ start, plan, team }] (team: the team auto to run, as a custom auto).
-export function assignStarts(entries) {
+export function assignStarts(entries, { solo = false } = {}) {
   const taken = new Set();
   const nearest = nearestSpot;
   const plans = entries.map((e) => {
     if (e.plan) return e.plan;
     const tactical = e.driver === 'tactical' || (e.scriptedAuto && e.teleop === 'tactical');
-    return entries.length === 1 && e.robot === '4414' && tactical ? TACTICAL_AUTO_4414 : null;
+    if (entries.length !== 1 || e.robot !== '4414' || !tactical) return null;
+    return solo ? SOLO_AUTO_4414 : TACTICAL_AUTO_4414;
   });
   const out = entries.map((e) => {
     const custom = getCustom(e.auto);
@@ -340,13 +346,34 @@ export class AutoRunner {
       }
       const fx = Math.min(trip.fx, maxFx);
       const outY = lane(trip.out, trip.a), homeY = lane(trip.home, trip.b);
-      steps.push({ type: 'drive', pts: [[3.1, outY], [5.9, outY], [fx - 0.35, trip.a]], intake: true, shoot: first ? 'hub' : false, speed: 1.0 });
+      steps.push({ type: 'drive', pts: [[3.1, outY], [5.9, outY], [fx - (trip.approach ?? 0.35), trip.a]], intake: true, shoot: first ? 'hub' : false, speed: 1.0 });
       first = false;
-      steps.push({ type: 'drive', pts: [[fx, trip.a], [fx, trip.b]], intake: true, speed: trip.speed });
+      steps.push({ type: 'drive', pts: [[fx, trip.a], [fx, trip.b]], intake: true, speed: trip.speed,
+        face: trip.alignSweep ? Math.sign(trip.b - trip.a) * Math.PI / 2 : undefined, chooseStrip: trip.chooseStrip });
       steps.push({ type: 'drive', pts: [[6.0, homeY], [3.2, homeY], trip.shootAt], intake: small, shoot: 'hub', speed: 1.0 });
       shootAll();
     }
     return steps;
+  }
+
+  // The first trip has already moved the pile. Take a nearby strip on our side
+  // with enough FUEL to justify the sideways adjustment before the second sweep.
+  _chooseStrip(pts) {
+    const r = this.robot;
+    const [[fx, a], [, b]] = pts;
+    let best = fx, score = -Infinity;
+    for (const x of [fx, fx - 0.26, fx - 0.52, fx - 0.78, fx + 0.16]) {
+      if (x > HALF_L - r.halfW + 0.17) continue;
+      const start = this.P(x, a), end = this.P(x, b);
+      const zMin = Math.min(start.z, end.z) - 0.25, zMax = Math.max(start.z, end.z) + 0.25;
+      let n = -14 * Math.abs(x - fx);
+      for (const ball of r.fuel.balls) {
+        if (ball.state !== 'field' || ball.held || ball.inFlight || ball.hubFresh || ball.pos.y > 0.32) continue;
+        if (Math.abs(ball.pos.x - start.x) < r.cfg.intake.width / 2 && ball.pos.z >= zMin && ball.pos.z <= zMax) n++;
+      }
+      if (n > score) { best = x; score = n; }
+    }
+    return [[best, a], [best, b]];
   }
 
   // whether the route passes under a TRENCH arm before the robot next empties (a shoot step
@@ -385,6 +412,10 @@ export class AutoRunner {
       return;
     }
     const s = this.steps[this.i];
+    if (s.chooseStrip) {
+      s.pts = this._chooseStrip(s.pts);
+      s.chooseStrip = false;
+    }
     this.stepT += dt;
     const next = () => { this.i++; this.stepT = 0; this.pi = 0; this.segT = 0; this.segBudget = undefined; this.lag = 0; this.aimT = undefined; };
     // (a timed auto's wait or held shot keeps the heading its trajectory left it at, turning to it

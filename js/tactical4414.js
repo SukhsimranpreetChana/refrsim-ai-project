@@ -1,4 +1,4 @@
-import { BLUE, BUMP, FUEL, HALF_W, HUB, TRENCH } from './constants.js';
+import { BLUE, BUMP, FUEL, HALF_L, HALF_W, HUB, TRENCH } from './constants.js';
 import { Field } from './field.js';
 import { obstacleAt, towerRect, underTrench } from './nav.js';
 import { clamp } from './util.js';
@@ -48,6 +48,22 @@ export function towerPickup(robot, nav, tower, p) {
   return best;
 }
 
+// Aim the intake at the rail from inside the field. Navigating to the ball's
+// center would leave the chassis trying to drive into the wall.
+export function wallPickup(robot, nav, p) {
+  const dx = HALF_L - Math.abs(p.x), dz = HALF_W - Math.abs(p.z);
+  if (Math.min(dx, dz) > 0.55) return null;
+  const sx = Math.sign(p.x), sz = Math.sign(p.z);
+  const reach = robot.halfL + robot.cfg.intake.reach;
+  const pad = robot.halfW + 0.06;
+  const endWall = dx < dz;
+  const x = endWall ? p.x - sx * reach : clamp(p.x, -HALF_L + pad, HALF_L - pad);
+  const z = endWall ? clamp(p.z, -HALF_W + pad, HALF_W - pad) : p.z - sz * reach;
+  const along = endWall ? Math.abs(z - p.z) : Math.abs(x - p.x);
+  if (along > robot.cfg.intake.width / 2 || !nav.free(x, z)) return null;
+  return { x, z, face: endWall ? (sx > 0 ? 0 : Math.PI) : -sz * Math.PI / 2 };
+}
+
 // Finish driving a short line through a pile even after the first targeted ball is
 // picked up. Only extend a straight approach when more FUEL lies along the intake.
 export function fuelBite(robot, nav, p, balls, keepZone) {
@@ -64,12 +80,12 @@ export function fuelBite(robot, nav, p, balls, keepZone) {
     if (b.state !== 'field' || b.held || b.hubFresh || b.inFlight || b.inCorral || b.pos.y > 0.32) continue;
     const x = b.pos.x - p.x, z = b.pos.z - p.z;
     const along = ux * x + uz * z;
-    if (along < 0.16 || along > 1.65 || Math.abs(ux * z - uz * x) > halfIntake) continue;
+    if (along < 0.16 || along > 2.35 || Math.abs(ux * z - uz * x) > halfIntake) continue;
     extra++;
     furthest = Math.max(furthest, along);
   }
   if (extra < 2) return null;
-  const ahead = clamp(furthest - reach + 0.12, 0.3, 1.1);
+  const ahead = clamp(furthest - reach + 0.12, 0.3, 1.65);
   const x = p.x + ux * ahead, z = p.z + uz * ahead;
   const pad = Math.max(halfL, halfW) + 0.1;
   if (obstacleAt(x, z, pad) || underTrench(x, z, 0.25) || !nav.los(pos.x, pos.z, x, z)) return null;
