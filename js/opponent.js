@@ -15,6 +15,7 @@ import { towerProtected, PIN_RESET } from './rules.js';
 import { clamp, wrapAngle, rand } from './util.js';
 import { TRAINED_BRAIN } from './trainedBrain.js';
 import { fitsTrench } from './robotConfigs.js';
+import { fuelBite, returnLane, towerPickup } from './tactical4414.js';
 
 const ROUTE_CANDIDATES = 8;
 
@@ -127,6 +128,7 @@ export class OpponentAI {
     this.rules = rules;
     this.strategy = strategy;
     this.tactical = strategy === 'tactical';
+    this.tactical4414 = this.tactical && !mates.length && robot.cfg.key === '4414' && !!robot.phys;
     this.skillKey = skill;
     this.skill = OPP_SKILLS[skill] || OPP_SKILLS.regional;
     this.brain = brainFor(skill, brain);
@@ -160,7 +162,7 @@ export class OpponentAI {
     this.seen = []; // where the other robot was, for the defender's reaction lag
     this.rate = 2.5; // FUEL per second it has been collecting at (learned as it plays)
     this.cycleStart = null;
-    const cap = robot.maxCapacity();
+    const cap = this.tactical4414 ? robot.cfg.storage.capacity : robot.maxCapacity();
     if (!shadow) robot.noiseScale = this.skill.noise;
     this.maxLoad = cap < 20 ? cap : Math.max(10, Math.round(this.skill.load * cap));
     // a full-skill scorer fills its hopper all the way before a trip (it leaves with less only when
@@ -202,7 +204,7 @@ export class OpponentAI {
       this.seen.push({ t: this.t, x: F.pos.x, z: F.pos.z });
       while (this.seen.length > 2 && this.seen[1].t < this.t - this.skill.lag) this.seen.shift();
     }
-    Object.assign(cmd, { vx: 0, vz: 0, omega: 0, intake: false, shoot: false, pass: false, outtake: false, prespin: false, lower: false, lineup: false });
+    Object.assign(cmd, { vx: 0, vz: 0, omega: 0, intake: false, shoot: false, pass: false, outtake: false, prespin: false, warmup: false, lower: false, lineup: false });
     this.prevShooting = this.wasShooting; this.wasShooting = false;
     // an intake that stows folded up (8793's) comes down on the way under a TRENCH
     if (r.cfg.intake.fold && fitsTrench(r.cfg) && underTrench(r.pos.x, r.pos.z, r.halfL + 1.2)) cmd.lower = true;
@@ -273,6 +275,7 @@ export class OpponentAI {
       }
       if (this.ball) this.blacklist.set(this.ball, this.t + 8);
       this.ball = null;
+      this.bite = null;
       this.path = null;
     }
   }
@@ -348,13 +351,17 @@ export class OpponentAI {
   }
 
   // ------------------------------------------------------------------ driving
+  _canTrench() {
+    return this.robot.fitsTrenchLowered() && !(this.tactical4414 && this.robot.loadNearTrench());
+  }
+
   _wallExit() {
     const r = this.robot, { x, z } = r.pos;
     const endWall = HALF_L - Math.abs(x) <= HALF_W - Math.abs(z);
     const inwardX = endWall ? -Math.sign(x) : 0;
     const inwardZ = endWall ? 0 : -Math.sign(z);
     const pad = Math.hypot(r.halfL, r.halfW) + 0.08;
-    const nav = r.fitsTrenchLowered() ? this.navFit : this.navTall;
+    const nav = this._canTrench() ? this.navFit : this.navTall;
     let best = null, bestCost = Infinity;
     // Try an inward move and exits in both directions along the wall. Near a blocker,
     // favor the gap alongside it and hold the chassis heading while leaving the wall.
@@ -379,7 +386,7 @@ export class OpponentAI {
   _drive(x, z, { speed = 1, face = 'travel', arrive = 0.08, avoid = false } = {}) {
     const r = this.robot, cmd = r.cmd, d = r.cfg.drive;
     this.replanT -= this.dt;
-    const nav = r.fitsTrenchLowered() ? this.navFit : this.navTall;
+    const nav = this._canTrench() ? this.navFit : this.navTall;
     if (nav !== this.nav) { this.nav = nav; this.path = null; }
     if (!this.path || !this.goal || this.replanT <= 0 || Math.hypot(this.goal.x - x, this.goal.z - z) > 0.3) {
       const near = avoid ? this.others.filter((P) => Math.hypot(P.pos.x - r.pos.x, P.pos.z - r.pos.z) < 5) : [];
@@ -474,6 +481,27 @@ export class OpponentAI {
 
   _home(pos = this.robot.pos) { return this.turret ? this._entry(pos) : this._spot(pos); }
 
+  _returnHome() {
+    const r = this.robot, home = this._home();
+    if (!this.tactical4414 || r.lastInZone) { this.returnRoute = null; return home; }
+    const canTrench = this._canTrench();
+    const prev = this.returnRoute;
+    if (prev && prev.canTrench === canTrench && Math.hypot(r.pos.x - prev.x, r.pos.z - prev.z) < 0.65) return prev.home;
+    const lane = returnLane(r, canTrench ? this.navFit : this.navTall, home, canTrench);
+    const route = lane || home;
+    this.returnRoute = { home: route, x: r.pos.x, z: r.pos.z, canTrench };
+    return route;
+  }
+
+  _openingShot(untilActive, stored) {
+    const r = this.robot;
+    if (!this.tactical4414 || stored < 3 || !r.lastInZone || untilActive > 2
+        || Math.hypot(r.vel.x, r.vel.z) > 0.55 || Math.abs(r.omega) > 1 || r.phys.tilt > 0.15) return false;
+    r.cmd.warmup = true;
+    const flight = r.phys.hubFlightTime();
+    return untilActive <= Math.min(1.35, flight - 0.18);
+  }
+
   // how much FUEL is lying in our own ALLIANCE ZONE (recounted each decision)
   _zoneFuel() {
     if (this._zoneFuelT === this.t) return this._zoneFuelN;
@@ -496,18 +524,21 @@ export class OpponentAI {
     const active = m.hubActive(this.own);
     const nc = m.hubNextChange(this.own);
     const untilActive = active ? 0 : nc ?? Infinity;
-    const home = this._home();
-    const travel = Math.hypot(home.x - r.pos.x, home.z - r.pos.z) / (r.cfg.drive.maxSpeed * this.skill.speed * 0.7) + 1;
+    const home = this._returnHome();
+    const driveDist = home.cost ?? Math.hypot(home.x - r.pos.x, home.z - r.pos.z);
+    const travel = driveDist / (r.cfg.drive.maxSpeed * this.skill.speed * 0.7) + (this.tactical4414 ? 0.55 : 1);
     const left = TIMING.teleop - m.phaseTime;
-    const canShoot = active || this._inGrace();
+    const openingShot = !active && this._openingShot(untilActive, stored);
+    const canShoot = active || openingShot || this._inGrace();
     // off shift: feed our zone until it's time to load the hopper and head in
 /* FRSIM_V6_EXPERIMENT_A */
     let stageSlack = B.stageMargin;
-    if (this.tactical) stageSlack = Math.max(stageSlack, 3);
+    if (this.tactical4414) stageSlack = 1.45;
+    else if (this.tactical) stageSlack = Math.max(stageSlack, 3);
     else if (B.__v6 === true) {
       stageSlack = Math.min(B.stageMargin, 0.35 + 0.8 * Math.min(1, stored / Math.max(1, cap)) + (this.foes.length ? 0.25 : 0));
     }
-    const loadTime = Math.max(0, cap - stored) / Math.max(0.8, this.rate);
+    const loadTime = Math.max(0, cap - stored) / Math.max(this.tactical4414 ? 5 : 0.8, this.rate);
     const feed = B.shuttle >= 0.5 && !canShoot && untilActive > travel + loadTime + stageSlack;
 
     this.thinkT -= dt;
@@ -532,7 +563,8 @@ export class OpponentAI {
         // getting in for 2 s, or three quarters of it and nothing for 3 s, it's as full as it'll
         // get here)
         const stale = this.t - this.lastGainT;
-        const go = stored >= this.stopAt || (r.full && stored >= 0.5 * cap)
+        const collectionFull = this.tactical4414 ? stored >= Math.min(0.75 * cap, r.maxCapacity()) && stale > 1.35 : r.full;
+        const go = stored >= this.stopAt || (collectionFull && stored >= 0.5 * cap)
           || (this.natural && ((stored >= cap && stale > 2) || (stored >= 0.75 * cap && stale > 3)))
           || (stored >= this.fillTarget && active)
           || lastCall
@@ -540,7 +572,7 @@ export class OpponentAI {
           || (stored > 0 && left < travel + 4);
         // a turret already in its zone just keeps collecting there and shoots as it goes (one that
         // keeps its FUEL flowing, wherever the next FUEL is: it shoots on its way to it)
-        const stay = this.turret && r.lastInZone && canShoot && (this.flow || (this._zoneWorthIt() && this._hasRoom()));
+        const stay = !openingShot && this.turret && r.lastInZone && canShoot && (this.flow || (this._zoneWorthIt() && this._hasRoom()));
         if (go && !stay) {
           this.state = 'score'; this.path = null; this.progress = null;
         }
@@ -551,13 +583,28 @@ export class OpponentAI {
         this.hesitateT = this.skill.hesitate;
       } else if (!canShoot && untilActive > travel + B.topUp && this._hasRoom()) {
         this.state = 'collect'; this.path = null; // plenty of time: top up first
-      } else if (this.turret && canShoot && r.lastInZone && (this.flow || (this._zoneWorthIt() && this._hasRoom()))) {
+      } else if (!openingShot && this.turret && canShoot && r.lastInZone && (this.flow || (this._zoneWorthIt() && this._hasRoom()))) {
         this.state = 'collect'; this.path = null; // shoot while picking up the stockpile (or what's on the way)
       }
     }
 
-    if (this.state !== this.intakeState) { this.intakeState = this.state; this.intakeDown = false; this.shotIntake = null; }
-    if (this.state === 'feed') { this._feed(dt); return; }
+    if (this.state !== this.intakeState) {
+      this.intakeState = this.state;
+      this.intakeDown = false;
+      this.shotIntake = null;
+      this.bite = null;
+      this.passDump = null;
+    }
+    if (this.state === 'feed') {
+      if (this.tactical4414) this._feed4414(dt, untilActive - travel - stageSlack);
+      else this._feed(dt);
+      return;
+    }
+    if (openingShot && stored > 0) {
+      r.cmd.shoot = true;
+      this.label = 'Shooting for HUB opening';
+      return;
+    }
     if (this.state === 'collect') {
       if (this.hesitateT > 0) { this.hesitateT -= dt; this.label = 'Deciding…'; return; }
       if (!this.cycleStart) this.cycleStart = { t: this.t, n: r.stats.intaked };
@@ -613,7 +660,7 @@ export class OpponentAI {
     // TRENCH: it wouldn't fit under)
     const lidUp = r.deployRaisesTop && underTrench(r.pos.x, r.pos.z, Math.max(r.halfL, r.halfW) + 2.0);
     const hold = this._shotHold();
-    if (hold !== false && this._hasRoom() && !this._foeAhead() && !this._hubFuelNear() && !lidUp) r.cmd.intake = true;
+    if (hold !== false && !home.trench && this._hasRoom() && !this._foeAhead() && !this._hubFuelNear() && !lidUp) r.cmd.intake = true;
     // a robot whose shot compacts its load only with its intake let go (1114's AgitateIntake
     // pulling its box in, 581's intake coming in, 1678's contraction, 2910's intake folding back
     // over the load, 971's and 4930's: robotConfigs.js compacts): it goes on intaking as it starts
@@ -632,7 +679,8 @@ export class OpponentAI {
         if (this.shotIntake === false) r.cmd.intake = false;
       }
     }
-    this.label = r.cmd.shoot ? (r.ready ? 'Shooting' : 'Aiming') : bully ? 'Pushing through' : remain > 0.3 ? 'Returning to score' : 'Staged — waiting for HUB';
+    this.label = r.cmd.shoot ? (r.ready ? 'Shooting' : 'Aiming') : bully ? 'Pushing through'
+      : remain > 0.3 ? (home.trench ? 'Returning through TRENCH' : 'Returning to score') : 'Staged — waiting for HUB';
   }
 
   // one that keeps its FUEL flowing, out of its zone while its HUB is active: is a pass worth more
@@ -692,6 +740,47 @@ export class OpponentAI {
     if ((p.x - hx) * (q.x - hx) > 0) return true;
     const t = (hx - p.x) / (q.x - p.x);
     return Math.abs(p.z + (q.z - p.z) * t) > HUB.size / 2 + 0.55;
+  }
+
+  _feed4414(dt, timeForPass) {
+    const r = this.robot, stored = r.stored.length;
+    const target = this.passDump?.target ?? this._dropPoint();
+    const canPass = !r.lastInZone && this._passClear(r.pos, target);
+    const batch = Math.round(Math.min(this.maxLoad, this.brain.passBatch));
+    const enoughTime = timeForPass > 0.65 + stored / (0.8 * r.cfg.shooter.bps);
+    if (this.passDump) {
+      if (r.stats.passes !== this.passDump.shots) {
+        this.passDump.shots = r.stats.passes;
+        this.passDump.progress = this.t;
+      }
+      if (!canPass || stored === 0 || timeForPass <= 0 || this.t - this.passDump.progress > 1.65) {
+        this.passDump = null;
+        this.passRetryAt = this.t + 1.4;
+      }
+    } else if (canPass && enoughTime && stored >= 5 && this.t >= (this.passRetryAt ?? 0)
+        && (stored >= batch || !this._hasRoom() || (!this.ball && stored >= 14))) {
+      this.passDump = { target, shots: r.stats.passes, progress: this.t };
+      this.bite = null;
+    }
+    if (this.passDump) {
+      // Hold the landing point and stop requesting intake. The 4414 hopper then
+      // strokes to keep feeding its rotor instead of driving off with half a batch.
+      r.passTarget = target;
+      r.cmd.pass = true;
+      this.shootingMode = true;
+      this.label = `Passing batch (${stored} left)`;
+      return;
+    }
+    r.passTarget = target;
+    r.cmd.prespin = canPass && enoughTime && stored >= 0.8 * batch;
+    r.cmd.warmup = r.cmd.prespin;
+    if (!canPass && stored >= batch && enoughTime) {
+      const side = this.own === BLUE ? 1 : -1;
+      this._drive(Field.allianceLineX(this.own) + side * 1.95, target.z, { avoid: true });
+      this.label = 'Moving into a clear passing lane';
+      return;
+    }
+    this._collect(dt, true);
   }
 
   // Off shift: collect in the NEUTRAL ZONE and pass it all into our zone
@@ -785,7 +874,9 @@ export class OpponentAI {
     const bins = new Map();
     const cands = [];
     const CELL = 0.5;
-    const tall = !r.fitsTrenchLowered();
+    const tall = !this._canTrench();
+    const nav = tall ? this.navTall : this.navFit;
+    const tower = this.tactical4414 && !feed ? towerRect(this.own) : null;
     // Reachable FUEL beside the tower can be useful; still reject FUEL
     // INSIDE any solid navigation obstacle (including the tower).
     const v6Tower = B.__v6 === true ? towerRect(this.own) : null;
@@ -794,7 +885,9 @@ export class OpponentAI {
       if (b.state !== 'field' || b.inFlight || b.hubFresh || b.inCorral || b.held) continue;
       const p = b.pos;
       if (p.y > 0.32 || Math.abs(p.x) > HALF_L - 0.2 || Math.abs(p.z) > HALF_W - 0.2) continue;
-      if (obstacleAt(p.x, p.z, 0.12)) continue;
+      const blocked = obstacleAt(p.x, p.z, 0.12);
+      const pickup = tower && (blocked || !nav.free(p.x, p.z)) ? towerPickup(r, nav, tower, p) : null;
+      if (blocked && !pickup) continue;
       if (tall && underTrench(p.x, p.z, 0.3)) continue; // can't get under the arm to it
       // under its own frame (341's, where one slips past the intake): its intake can't get at it
       // from here, and it would circle on the spot chasing it
@@ -807,7 +900,7 @@ export class OpponentAI {
       const i = Math.floor(p.x / CELL), j = Math.floor(p.z / CELL);
       bins.set(i * 1000 + j, (bins.get(i * 1000 + j) || 0) + 1);
       if (feed && Field.inAllianceZone(this.own, p.x)) continue; // already on our side
-      cands.push([b, i, j]);
+      cands.push([b, i, j, pickup]);
     }
     // FUEL within about 0.75 m (the 3x3 cells round it)
     const around = (i, j) => { let n = 0; for (let a = -1; a <= 1; a++) for (let c = -1; c <= 1; c++) n += bins.get((i + a) * 1000 + j + c) || 0; return n; };
@@ -817,12 +910,13 @@ export class OpponentAI {
     const f = r.forward();
     const shortlist = B.__routeFuel === true ? new Map() : null;
     let best = null, bc = Infinity;
-    for (const [b, i, j] of cands) {
-      const p = b.pos;
+    for (const [b, i, j, pickup] of cands) {
+      const p = pickup || b.pos;
       const d = Math.hypot(p.x - r.pos.x, p.z - r.pos.z);
       const own = inOwn(b);
-      if (!feed && own && sparse && d > 1.0) continue; // scraps: only grab them if they're right here
-      let gain = 1 + B.density * (Math.min(room, around(i, j)) - 1);
+      const count = around(i, j);
+      if (!feed && own && sparse && d > 1.0 && !(pickup && count >= 3)) continue;
+      let gain = 1 + B.density * (Math.min(room, count) - 1);
       // Experiment: modest preference for accessible FUEL around our tower.
       if (v6Tower && Math.abs(p.x - v6Tower.x) < v6Tower.hx + 1.2
           && Math.abs(p.z - v6Tower.z) < v6Tower.hz + 1.2) gain *= 1.25;
@@ -848,15 +942,14 @@ export class OpponentAI {
         // Keep one target per square meter so a dense pile cannot take every slot.
         const bin = Math.floor(i / 2) * 1000 + Math.floor(j / 2);
         const old = shortlist.get(bin);
-        if (!old || c < old.cost) shortlist.set(bin, { b, d, dist, gain, own, cost: c });
+        if (!old || c < old.cost) shortlist.set(bin, { b, pickup, d, dist, gain, own, cost: c });
       }
     }
     if (shortlist) {
-      const nav = tall ? this.navTall : this.navFit;
       const targets = [...shortlist.values()].sort((a, b) => a.cost - b.cost).slice(0, ROUTE_CANDIDATES);
       let bestRoute = Infinity;
-      for (const { b, d, dist, gain, own } of targets) {
-        const { x, z } = b.pos;
+      for (const { b, pickup, d, dist, gain, own } of targets) {
+        const { x, z } = pickup || b.pos;
         let routed = dist + nav.distance(r.pos.x, r.pos.z, x, z) - d;
         if (!feed && !own) {
           const home = this._home(b.pos);
@@ -893,20 +986,36 @@ export class OpponentAI {
     return this.intakeDown && this._hasRoom() && !wedge && !this._foeAhead() && !this._hubFuelNear();
   }
 
-  _collect(dt) {
+  _collect(dt, feed = false) {
     const r = this.robot, B = this.brain;
+    if (this.bite) {
+      const { x, z, face, until } = this.bite;
+      const d = Math.hypot(x - r.pos.x, z - r.pos.z);
+      if (this.t < until && d > 0.16 && this._hasRoom() && !this._foeAhead()) {
+        this._drive(x, z, { speed: B.collectSpeed, face, arrive: -0.05 });
+        r.cmd.intake = this._intakeFor(d);
+        this.label = `Sweeping FUEL (${r.stored.length})`;
+        return;
+      }
+      this.bite = null;
+    }
     if (!this.ball || this.ball.state !== 'field' || this.ball.held || this.rethink) {
-      const b = this._pickBall();
+      const b = this._pickBall({ feed });
       if (b !== this.ball) { this.ball = b; this.ballBest = 1e9; this.ballProgressT = 0; }
     }
     const b = this.ball;
     if (!b) {
       this.label = 'No FUEL in reach';
-      const h = this._home();
+      const h = this._returnHome();
       this._drive(h.x, h.z, { avoid: true });
       return;
     }
-    const d = Math.hypot(b.pos.x - r.pos.x, b.pos.z - r.pos.z);
+    const nav = this._canTrench() ? this.navFit : this.navTall;
+    const p = b.pos;
+    const pickup = this.tactical4414 && !feed && (obstacleAt(p.x, p.z, 0.12) || !nav.free(p.x, p.z))
+      ? towerPickup(r, nav, towerRect(this.own), p) : null;
+    const target = pickup || p;
+    const d = Math.hypot(target.x - r.pos.x, target.z - r.pos.z);
     // one that keeps its FUEL flowing, shooting in its zone with the next FUEL out of it: it
     // goes as far as the zone line and shoots what it has before it leaves
     const lineX = Field.allianceLineX(this.own), inside = this.own === BLUE ? -1 : 1;
@@ -917,9 +1026,19 @@ export class OpponentAI {
     else if ((this.ballProgressT += dt) > 2.5) { this.blacklist.set(b, this.t + 8); this.ball = null; return; }
     const near = d < 1.6;
     if (hold) this._drive(lineX + inside * 0.6, clamp(b.pos.z, -HALF_W + 0.6, HALF_W - 0.6), { speed: B.collectSpeed, avoid: true });
-    else this._drive(b.pos.x, b.pos.z, { speed: near ? B.collectSpeed : 1, avoid: !near, arrive: -0.3 });
+    else if (pickup) {
+      this._drive(pickup.x, pickup.z, { speed: near ? 0.4 : 1, avoid: !near, face: near ? pickup.face : 'travel', arrive: 0.015 });
+    } else {
+      if (this.tactical4414 && this._hasRoom() && this.rethink) {
+        const bite = fuelBite(r, nav, p, this.fuel.balls, r.lastInZone && this.match.hubActive(this.own));
+        if (bite) this.bite = { ...bite, until: this.t + 1.05 };
+      }
+      this._drive(p.x, p.z, { speed: near ? B.collectSpeed : 1, avoid: !near, arrive: -0.3 });
+    }
     r.cmd.intake = this._intakeFor(d);
-    this.label = `Collecting (${r.stored.length}${r.full ? ', full' : '/~' + r.capacity()})`;
+    const full = this.tactical4414 ? !this._hasRoom() : r.full;
+    const goal = this.tactical4414 ? this.maxLoad : r.capacity();
+    this.label = `Collecting (${r.stored.length}${full ? ', full' : `/~${goal}`})`;
   }
 
   // how long a robot whose shot compacts its load (with its intake let go) keeps intaking as the

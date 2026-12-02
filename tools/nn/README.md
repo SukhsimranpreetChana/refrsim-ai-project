@@ -328,6 +328,13 @@ defends a nearby loaded opponent when it has a reserve and time to return.
 It also uses wall recovery. Compare it with Scorer on paired seeds and
 opponents.
 
+In solo and 1v1 with 4414, Best AUTO starts at a BUMP and sweeps on its own
+side of midfield before a shorter second trip. In TELEOP, it drives through
+nearby FUEL piles, reaches for FUEL at the edge of the TOWER, and holds its aim
+while passing a batch into its zone. On the return it compares BUMP and TRENCH
+routes using hopper clearance. When it is settled for a shot, it warms the
+flywheel and uses the shot's flight time to start scoring as the HUB opens.
+
 ```powershell
 node --import ./tools/node-env.mjs tools/nn/eval-paired.mjs --auto-a best --auto-b best --teleop-a scorer --teleop-b tactical --robots 4414 --teams 1 --opponents 'scorer,hybrid' --rounds 2 --seed 62107 --trace-shifts --out runs/4414-shift-prep.jsonl
 ```

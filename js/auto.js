@@ -184,6 +184,13 @@ BEST_AUTOS[7769] = { start: 'rightBump', preload: 'stand', trips: [
   { out: 'bump', fx: 7.85, a: 2.6, b: 4.2, speed: 0.6, home: 'bump', shootAt: [2.7, 2.6] },
 ] };
 
+// The first pass stays on its own side of midfield. Shoot the preload while
+// leaving and unload near the BUMP so there is time to come back for another pass.
+const TACTICAL_AUTO_4414 = { start: 'rightBump', preload: 'move', trips: [
+  { out: 'bump', fx: 7.62, a: 2.40, b: 5.54, speed: 0.74, home: 'bump', shootAt: [3.09, 5.45] },
+  { out: 'bump', fx: 7.96, a: 5.55, b: 4.20, speed: 0.68, home: 'bump', shootAt: [3.09, 5.45] },
+] };
+
 // Starting spots for one ALLIANCE's robots, so no two start on top of each other. entries (in
 // driver station order): { robot (key), auto, start, plan? }. Each gets the spot it wants if
 // it's free; 'best' on a robot whose team's code is in runs the team's own auto from the side it
@@ -193,19 +200,24 @@ BEST_AUTOS[7769] = { start: 'rightBump', preload: 'stand', trips: [
 export function assignStarts(entries) {
   const taken = new Set();
   const nearest = nearestSpot;
+  const plans = entries.map((e) => {
+    if (e.plan) return e.plan;
+    const tactical = e.driver === 'tactical' || (e.scriptedAuto && e.teleop === 'tactical');
+    return entries.length === 1 && e.robot === '4414' && tactical ? TACTICAL_AUTO_4414 : null;
+  });
   const out = entries.map((e) => {
     const custom = getCustom(e.auto);
     if (custom) { taken.add(nearest(custom.startFy)); return { start: null, plan: null, custom: true }; }
     return null;
   });
   entries.forEach((e, i) => {
-    if (out[i] || e.auto !== 'best' || e.plan) return;
+    if (out[i] || e.auto !== 'best' || plans[i]) return;
     const team = teamAutoFor(e.robot, e.start, taken);
     if (team) { taken.add(nearest(team.startFy)); out[i] = { start: nearest(team.startFy), plan: null, team }; }
   });
   entries.forEach((e, i) => {
     if (out[i]) return;
-    const plan = e.auto === 'best' ? e.plan || BEST_AUTOS[e.robot] : null;
+    const plan = e.auto === 'best' ? plans[i] || BEST_AUTOS[e.robot] : null;
     const tries = plan ? [[plan.start, plan], [FLIP_START[plan.start], mirrorPlan(plan)]] : [[e.start, null]];
     let pick = tries.find(([k]) => !taken.has(k));
     if (!pick) {

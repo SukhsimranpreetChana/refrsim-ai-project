@@ -266,6 +266,8 @@ export class Physical4414 extends PhysicalRobot {
     const sx = v0 * Math.cos(el * DEG) * ux - vtx, sz = v0 * Math.cos(el * DEG) * uz - vtz, sy = v0 * Math.sin(el * DEG);
     const vr = Math.hypot(sx, sy, sz);
     this.aimDist = d;
+    this.hubShotSpeed = feed ? 0 : v0;
+    this.hubShotElevation = el;
     this.aimPsi = Math.atan2(-sz, sx);
     this.launchAngle = vr > 0 ? Math.asin(sy / vr) / DEG : 90;
     this.launchV = vr;
@@ -281,6 +283,16 @@ export class Physical4414 extends PhysicalRobot {
     return shooterFor(vr, this.launchAngle);
   }
 
+  hubFlightTime() {
+    const v = this.hubShotSpeed;
+    if (!(v > 0)) return 0;
+    const el = this.hubShotElevation;
+    const { rad, hood } = shooterFor(v, el);
+    const y = fitOf('y', rad, hood) + this.tiltDh;
+    const spin = ((this.r.cfg.shooter.spin ?? 0) * v) / R;
+    return sim2D(y, v, el * DEG, HUB.rimFront + R, 0, spin)?.tof ?? 0;
+  }
+
   postStep(dt, t, { on, feeding, outtake, setpoint, mode }) {
     const r = this.r, T = this.t, S = SHOOTER;
     this.account(t, mode);
@@ -289,12 +301,13 @@ export class Physical4414 extends PhysicalRobot {
     const intaking = on && !!r.cmd.intake && out, unjam = on && !!outtake;
     const feed = mode === 'pass';
     const launch = on && feeding && setpoint > 0 && !!r.shot && !unjam;
+    const warm = on && r.cmd.warmup && setpoint > 0 && !!r.shot && !unjam;
     // (shooting, its rollers keep running: intaking or not)
     T.primary.cmd = T.bar.cmd = !on ? 0 : unjam ? -0.6 : intaking || launch ? 1 : 0;
     // ---- the shot
     const want = this._aim(dt, feed);
     this.launching = launch;
-    if (launch) { this.targetRad = want.rad; this.hoodGoal = clamp(want.hood, S.hoodMin, S.hoodMax); }
+    if (launch || warm) { this.targetRad = want.rad; this.hoodGoal = clamp(want.hood, S.hoodMin, S.hoodMax); }
     else { this.targetRad = 0; this.hoodGoal = S.hoodStow; }
     // (their velocity loop: the X44s' own feedforward, 12 V over their free speed, and a P term)
     const m = T.launcher.motor, kV = 12 / (m.m.free / TAU);
