@@ -59,7 +59,7 @@ def badge_light(frame, x, y, side):
     return None
 
 
-def read_text(frame, box, whitelist=None, *, threshold=145):
+def read_text(frame, box, whitelist=None, *, threshold=145, psm=7):
     executable = tesseract_executable()
     if executable is None:
         raise FileNotFoundError(TESSERACT_MISSING)
@@ -71,7 +71,7 @@ def read_text(frame, box, whitelist=None, *, threshold=145):
         # The clock and phase text turn gold in End game.
         mask.extend(0 if min(r, g) >= threshold else 255
                     for r, g in zip(pixels[::3], pixels[1::3]))
-    cmd = [executable, 'stdin', 'stdout', '--psm', '7']
+    cmd = [executable, 'stdin', 'stdout', '--psm', str(psm)]
     if whitelist:
         cmd += ['-c', f'tessedit_char_whitelist={whitelist}']
     result = subprocess.run(cmd, check=True, capture_output=True, env=OCR_ENV,
@@ -106,8 +106,10 @@ def read_phase(frame, *, retry=False):
     return phase
 
 
-def read_score(frame, side):
+def read_score(frame, side, *, retry=False):
     text = read_text(frame, SCORE_BOXES[side], whitelist='0123456789', threshold=165)
+    if retry and not re.fullmatch(r'\d+', text):
+        text = read_text(frame, SCORE_BOXES[side], whitelist='0123456789', threshold=165, psm=8)
     return int(text) if re.fullmatch(r'\d+', text) else None
 
 

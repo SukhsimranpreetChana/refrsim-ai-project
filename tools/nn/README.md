@@ -586,6 +586,41 @@ before the robot stops. A fresh stationary pose inside the zone is still
 required before scoring.
 Use `--hud-crop` if the scoreboard moved relative to the calibrated capture.
 
+### Run the learned return in FRSim v52
+
+For Blue 4414 in Singleplayer Normal, replace `--auto-cycle --verify-cycle`
+with `--pilot --game-build v52` and use the same start, camera, and Speed 2
+setting. The pilot runs one collect, return, and score cycle. The route
+and shot are scripted. The return controller uses a small neural model
+fit to measured braking in FRSim to choose when to release S. It projects
+the stopping point from successive camera positions, frame age, and
+learned coast distance. The scripted release remains available outside
+the model's calibration range. The robot checks a stationary pose before
+holding Score.
+
+```powershell
+New-Item -ItemType Directory -Force runs | Out-Null
+python tools/nn/frsim-practice.py --screen '0,0,2560,1384' --seconds 120 --alliance blue --pilot --game-build v52 --diagnostic-frame runs/frsim-4414-pilot.png | Set-Content -Encoding utf8 runs/frsim-4414-pilot.jsonl
+Get-Content runs/frsim-4414-pilot.jsonl -Tail 1 | ConvertFrom-Json | Format-List
+```
+
+The final `cycle_result` records the executed `return_release`. A reason of
+`predicted_stop` means the model released S. Compare with `--auto-cycle
+--verify-cycle --game-build v52` under the same conditions. Both modes
+release the drive key on a brief tag loss near the pickup line and require
+a fresh stationary pose in the collection area before reversing. Both also
+allow five seconds for score readback. The robot can shoot after a short
+wait for the starting score. The result remains unverified if either score
+lacks two agreeing reads.
+
+The checkpoint `frsim-4414-v52-braking.json` was fit on three complete
+returns from the five v52 retry logs. Leave-one-return-out stopping error
+averaged 0.069 m and reached 0.106 m. This tests predicted coast along the
+recorded route. The earlier release still needs a live practice trial.
+Fit again with additional runs using
+`python tools/nn/frsim_braking.py attempt-02.jsonl attempt-03.jsonl attempt-05.jsonl --out runs/braking.json`.
+The published pilot uses the bundled checkpoint.
+
 For a timed match, export a completed `.frcreplay` from the results or Replays.
 The report also accepts a local `eval-paired.mjs --trace-shifts` JSONL and
 matches the robot numbers on both sides. For example, for a 2910 mirror replay:

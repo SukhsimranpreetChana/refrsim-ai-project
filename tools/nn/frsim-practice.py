@@ -1,4 +1,4 @@
-"""Log scoring windows or drive a staged 4414 BUMP route in FRSim."""
+"""Observe FRSim or run a staged 4414 practice pilot."""
 
 import argparse
 import json
@@ -12,6 +12,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
+from frsim_braking import load_model
 from frsim_camera import FIELD_SIZE, ZoneTracker, rail_pixel
 from frsim_hud import (
     HEIGHT as HUD_HEIGHT,
@@ -33,7 +34,8 @@ from frsim_video import crop_arg, video_frames
 # viewport starts below the browser toolbar, so its center is below frame center.
 CAPTURE_SIZE = (2560, 1384)
 HUD_CROP = (1074, 118, 1484, 200)
-SCORE_READBACK_SECONDS = 3.0
+SCORE_READBACK_SECONDS = 5.0
+SCORE_BASELINE_WAIT_SECONDS = 1.25
 CYCLE_ROUTE_RESERVE_SECONDS = 10.0
 SHIFT_END_CLOCK = {'shift1': 105, 'shift2': 80, 'shift3': 55, 'shift4': 30}
 
@@ -76,18 +78,17 @@ class CycleAudit:
             self.holds[action] |= keys <= requested and keys <= held
 
     def record(self, timestamp, score, after):
-        if not after and score != self.before:
+        recent = (self.previous is not None and after == self.previous[2]
+                  and timestamp - self.previous[0] <= 1.25)
+        if not after and (not recent or (score is not None and score != self.before)):
             self.before = None
         if score is None:
-            self.previous = None
             return
-        if self.previous is not None:
-            when, previous, was_after = self.previous
-            if after == was_after and previous == score and timestamp - when <= 1.25:
-                if after:
-                    self.after = score if self.after is None else max(score, self.after)
-                else:
-                    self.before = score
+        if recent and self.previous[1] == score:
+            if after:
+                self.after = score if self.after is None else max(score, self.after)
+            else:
+                self.before = score
         self.previous = (timestamp, score, after)
 
     def report(self, test, error=None):
@@ -103,6 +104,8 @@ class CycleAudit:
             outcome, reason = 'aborted', release[1]
         elif not all(self.holds.values()):
             outcome, reason = 'unverified', 'key_hold_unconfirmed'
+        elif self.before is None:
+            outcome, reason = 'unverified', 'score_baseline_unconfirmed'
         elif delta is None or delta < 0:
             outcome, reason = 'unverified', 'score_readback_unconfirmed'
         else:
@@ -113,6 +116,10 @@ class CycleAudit:
                 'outcome': outcome, 'reason': reason, 'route_state': route.state if route else None,
                 'departure_phase': self.departure_phase,
                 'departure_shift_left_s': self.departure_shift_left,
+                'controller': 'braking_pilot' if test and test.pilot is not None else 'scripted',
+                'return_release': route.return_release if route else None,
+                'parked_x_home_m': route.park_anchor[0] if route and route.park_anchor else None,
+                'collection_pose_gap': route.collection_pose_gap if route else False,
                 'score_before': self.before, 'score_after': self.after, 'score_delta': delta,
                 'confirmed_key_holds': self.holds,
                 'score_release_reason': release[1] if release else None,
@@ -170,6 +177,7 @@ def observe_frames(frames, fps, *, alliance='red', space_test=None, diagnostic_f
     tracker = ZoneTracker(1 if alliance == 'red' else -1)
     previous_phase, previous_candidate = None, -math.inf
     release_time = None
+    score_window_started = None
     reported_route = None
     lost_since = None
     reported_loss = False
@@ -225,6 +233,7 @@ def observe_frames(frames, fps, *, alliance='red', space_test=None, diagnostic_f
             row['score_key'] = space_test.keyboard.score_key
             score_key = f'{alliance}_score'
             row[score_key] = None
+            score_ready = audit is None
             if audit is not None:
                 audit.record_inputs(space_test)
                 row['focus_ok'] = space_test.focus_ok
@@ -233,15 +242,24 @@ def observe_frames(frames, fps, *, alliance='red', space_test=None, diagnostic_f
                 reading_before = armed_return and route.state == 'parked' and window and not space_test.sent
                 reading_after = (space_test.release_result is not None
                                  and (release_time is None or timestamp - release_time <= SCORE_READBACK_SECONDS))
+                if not reading_before:
+                    score_window_started = None
+                elif score_window_started is None:
+                    score_window_started = timestamp
                 if space_test.focus_ok and (reading_before or reading_after) and hub_lit is not None:
                     try:
-                        row[score_key] = read_score(hud, alliance)
+                        row[score_key] = read_score(hud, alliance, retry=reading_after)
                     except (OSError, subprocess.SubprocessError):
                         pass
                     audit.record(timestamp, row[score_key], reading_after)
+                # Score verification can fail independently of the cycle.
+                # Keep the shoot decision bounded by the current pose and HUB.
+                score_ready = (audit.before is not None or
+                               (score_window_started is not None
+                                and timestamp - score_window_started >= SCORE_BASELINE_WAIT_SECONDS))
             if space_test.armed_window is not None or space_test.holding:
                 row['frame_age_ms'] = round(1000 * (time.monotonic() - space_test.captured))
-            row['space_pulse'] = space_test.observe(row, score_ready=audit is None or audit.before is not None)
+            row['space_pulse'] = space_test.observe(row, score_ready=score_ready)
             if audited_start and route.state == 'collecting':
                 audit.departure_phase = phase
                 audit.departure_shift_left = shift_left
@@ -253,6 +271,8 @@ def observe_frames(frames, fps, *, alliance='red', space_test=None, diagnostic_f
                 duration, reason = release
                 row['space_hold_s'] = round(duration, 3)
                 row['space_release_reason'] = reason
+                if audit is not None:
+                    print('Score key released. Reading the scoreboard.', file=sys.stderr, flush=True)
             reading_after = release_time is not None and timestamp - release_time <= SCORE_READBACK_SECONDS
             if audit is None and hub_lit is True and (row['space_pulse'] or reading_after):
                 # The pulse frame was captured before the input was sent. Skip
@@ -268,11 +288,15 @@ def observe_frames(frames, fps, *, alliance='red', space_test=None, diagnostic_f
                     row['pose_guard'] = route.pose_guard
                     row['abort_reason'] = space_test.abort_reason
                     row['keys_requested_after_frame'] = space_test.requested_keys()
+                    if route.return_decision is not None and route.state in ('returning', 'settling', 'stopped'):
+                        row['return_policy'] = route.return_decision
                 if route.state != reported_route:
                     if route.state == 'collecting':
                         print('Driving to midfield with the intake on.', file=sys.stderr, flush=True)
                     elif route.state == 'turnaround':
-                        print('Reached midfield. Waiting to reverse.', file=sys.stderr, flush=True)
+                        message = ('Released drive near midfield. Waiting for a fresh pose.'
+                                   if route.collection_pose_gap else 'Reached midfield. Waiting to reverse.')
+                        print(message, file=sys.stderr, flush=True)
                     elif route.state == 'returning':
                         print('Returning over the BUMP.', file=sys.stderr, flush=True)
                     elif route.state == 'settling':
@@ -297,15 +321,19 @@ def observe_frames(frames, fps, *, alliance='red', space_test=None, diagnostic_f
         if (audit is not None and diagnostic_frame is not None and space_test.focus_ok
                 and route is not None and route.reason in (
                     'stale_tracking', 'collection_not_advancing', 'return_not_advancing',
-                    'drive_direction_mismatch', 'left_bump_lane', 'return_stopped_short', 'return_pose_unconfirmed')):
+                    'drive_direction_mismatch', 'left_bump_lane', 'return_stopped_short', 'return_pose_unconfirmed',
+                    'collection_depth_unconfirmed')):
             frame.crop((0, hud_crop[1], *CAPTURE_SIZE)).save(diagnostic_frame)
             print(f'Route diagnostic saved to {diagnostic_frame}', file=sys.stderr, flush=True)
         yield row
-        if audit is not None and (
-            space_test.route_aborted
-            or (release_time is not None and timestamp - release_time > SCORE_READBACK_SECONDS)
-        ):
-            return
+        if audit is not None:
+            if space_test.route_aborted:
+                return
+            if release_time is not None and timestamp - release_time > SCORE_READBACK_SECONDS:
+                if (audit.before is None or audit.after is None) and diagnostic_frame is not None and space_test.focus_ok:
+                    frame.crop((0, hud_crop[1], *CAPTURE_SIZE)).save(diagnostic_frame)
+                    print(f'Scoreboard diagnostic saved to {diagnostic_frame}', file=sys.stderr, flush=True)
+                return
 
 
 def main():
@@ -324,13 +352,18 @@ def main():
     route = parser.add_mutually_exclusive_group()
     route.add_argument('--auto-return', action='store_true', help='drive and score one staged BUMP return')
     route.add_argument('--auto-cycle', action='store_true', help='drive to midfield, collect, return and score once')
+    route.add_argument('--pilot', action='store_true', help='run one verified cycle with learned return braking')
     parser.add_argument('--require-return', action='store_true', help='only score after an automatic BUMP return')
     parser.add_argument('--verify-cycle', action='store_true', help='log held keys and a confirmed scoreboard result')
     parser.add_argument('--game-build', help='FRSim build shown in the game menu')
     parser.add_argument('--hud-crop', type=crop_arg, metavar='LEFT,TOP,WIDTH,HEIGHT',
                         help='scoreboard crop in the normalized 2560 by 1384 capture')
-    parser.add_argument('--diagnostic-frame', type=Path, help='save a game frame on persistent camera-fit failure')
+    parser.add_argument('--diagnostic-frame', type=Path, help='save a game frame for a tracking or score verification failure')
     args = parser.parse_args()
+    if args.pilot:
+        if (args.game_build or '').lower() != 'v52' or args.alliance != 'blue':
+            parser.error('the current pilot checkpoint is calibrated for blue 4414 on --game-build v52')
+        args.auto_cycle = args.verify_cycle = True
     automatic_route = args.auto_return or args.auto_cycle
     if args.require_return and not args.auto_return:
         parser.error('--require-return requires --auto-return')
@@ -368,10 +401,13 @@ def main():
             if hold_seconds is None:
                 hold_seconds = 10.0 if automatic_route else PULSE_SECONDS
             keyboard = WindowsKeyboard(args.score_key or 'space')
+            pilot = load_model() if args.pilot else None
             space_test = SpaceTest(keyboard, args.space_test, hold_seconds, auto_return=args.auto_return,
                                    alliance=args.alliance, require_return=args.require_return,
-                                   auto_cycle=args.auto_cycle, audit_inputs=args.verify_cycle)
-            if args.auto_cycle:
+                                   auto_cycle=args.auto_cycle, audit_inputs=args.verify_cycle, pilot=pilot)
+            if args.pilot:
+                label = '4414 pilot'
+            elif args.auto_cycle:
                 label = 'BUMP cycle'
             elif args.auto_return:
                 label = 'BUMP return'

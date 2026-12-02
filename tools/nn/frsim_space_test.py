@@ -4,6 +4,8 @@ import ctypes
 import threading
 import time
 
+from frsim_braking import TARGET_STOP_X
+
 
 VK_F8 = 0x77
 SCORE_KEYS = {'space': 0x20, 'h': 0x48}
@@ -160,11 +162,12 @@ class KeyHold:
 class BumpReturn:
     """Use one BUMP lane for the return and an optional trip to midfield."""
 
-    def __init__(self, side_sign, *, require_return=False, collect_first=False, verify_cycle=False):
+    def __init__(self, side_sign, *, require_return=False, collect_first=False, verify_cycle=False, pilot=None):
         self.side_sign = side_sign
         self.require_return = require_return
         self.collect_first = collect_first
         self.verify_cycle = verify_cycle
+        self.pilot = pilot
         self.state = 'staging'
         self.previous = None
         self.drive = None
@@ -174,6 +177,10 @@ class BumpReturn:
         self.reason = None
         self.last_strong = None
         self.pose_guard = None
+        self.park_anchor = None
+        self.collection_pose_gap = False
+        self.return_decision = None
+        self.return_release = None
 
     def stop(self, reason):
         if self.drive is not None:
@@ -195,15 +202,36 @@ class BumpReturn:
 
     def finish_drive(self, state, reason):
         self.drive.stop(reason)
+        released_because = self.drive.result[1]
         self.drive = None
         self.previous = None
-        self.state = state
+        if released_because == reason:
+            self.state = state
+        else:
+            self.state, self.reason = 'stopped', released_because
 
     def in_lane(self, z):
         return abs(z - self.start[2]) <= .45 and 1.0 <= abs(z) <= 2.13
 
+    def parked_pose(self, row, inside):
+        if self.park_anchor is None or not inside or row['position_source'] not in SCORE_HOLD_FIXES:
+            return False
+        x, z = row.get('position_x_m'), row.get('position_z_m')
+        if x is None or z is None:
+            return False
+        px, pz = self.park_anchor
+        x *= self.side_sign
+        return 5.04 <= x <= 7.8 and abs(x - px) <= .25 and abs(z - pz) <= .20
+
+    def predict_return(self, row, x, speed):
+        if self.pilot is None or speed is None:
+            return None
+        age = row.get('frame_age_ms')
+        return self.pilot.stop_x(x, speed, age / 1000) if age is not None else None
+
     def observe(self, keyboard, window, captured, row, inside, hub_lit):
         self.pose_guard = None
+        self.return_decision = None
         if self.state == 'stopped':
             return False
         if self.drive is not None and self.drive.result is not None:
@@ -221,7 +249,17 @@ class BumpReturn:
         strong = source in CAMERA_FIXES
         follow = (source == 'one_tag' and self.drive is not None and self.previous is not None
                   and self.last_strong is not None and captured - self.last_strong <= ONE_TAG_FOLLOW_SECONDS)
-        if (not strong and not follow) or x is None or z is None:
+        parked_fix = self.state == 'parked' and self.parked_pose(row, inside)
+        if (not strong and not follow and not parked_fix) or x is None or z is None:
+            if (self.verify_cycle and source == 'recent_tags' and self.state == 'collecting'
+                    and self.previous is not None and self.previous[0] == self.last_strong
+                    and captured - self.previous[0] <= DRIVE_CONFIRMATION_GAP
+                    and -.20 <= self.previous[1] <= 1.25):
+                # Let the chassis stop near the pickup line while tags come
+                # back into view. Reversing still requires two strong poses.
+                self.finish_drive('turnaround', 'collection_pose_gap')
+                self.turnaround_started = captured
+                self.collection_pose_gap = True
             self.previous = None
             return False  # The drive's watchdog releases if fresh fixes stop arriving.
 
@@ -237,6 +275,8 @@ class BumpReturn:
         if strong:
             self.last_strong = captured
         self.pose_guard = 'calibrated' if strong else 'one_tag_continuity'
+        if not strong and parked_fix:
+            self.pose_guard = 'park_anchor'
         previous, self.previous = self.previous, (captured, x, z)
         still_gap = .60 if self.verify_cycle and self.state in ('staging', 'parked') else DRIVE_CONFIRMATION_GAP
         still = (previous is not None and captured - previous[0] <= still_gap
@@ -264,10 +304,13 @@ class BumpReturn:
             return False
 
         if self.state == 'turnaround':
-            if not self.in_lane(z) or not -1.9 <= x <= .70:
+            if not self.in_lane(z) or not -1.9 <= x <= (1.25 if self.collection_pose_gap else .70):
                 self.stop('left_collection_area')
             elif still:
-                self.start_drive(keyboard, window, captured, x, z)
+                if self.collection_pose_gap and x > .35:
+                    self.stop('collection_depth_unconfirmed')
+                else:
+                    self.start_drive(keyboard, window, captured, x, z)
             return False
 
         if self.state == 'settling':
@@ -275,6 +318,7 @@ class BumpReturn:
                 self.stop('left_bump_lane')
             elif ready_to_score:
                 self.state = 'parked'
+                self.park_anchor = (x, z)
             elif still and x < 5.04 and captured - self.settle_started >= .9:
                 self.stop('return_stopped_short')
             return False
@@ -286,9 +330,23 @@ class BumpReturn:
             # In v52 the chassis continued well past the first safe position
             # after releasing S. Release earlier when two strong poses show
             # it already moving home fast. Confirm the parked pose separately.
-            coasting_in = (self.verify_cycle and strong and previous_strong and x >= 4.65
-                           and x - previous[1] >= 2.8 * (captured - previous[0]))
+            speed = estimate = None
+            if not outbound and strong and previous_strong:
+                period = captured - previous[0]
+                if 0 < period <= DRIVE_CONFIRMATION_GAP:
+                    speed = (x - previous[1]) / period
+                    if .10 <= period <= .30:
+                        estimate = self.predict_return(row, x, speed)
             home = inside is True and x >= (5.04 if self.verify_cycle else 5.15)
+            model_release = estimate is not None and estimate >= TARGET_STOP_X
+            scripted_release = self.verify_cycle and speed is not None and speed >= 2.8 and x >= 4.65
+            release_reason = None
+            if home:
+                release_reason = 'home_limit'
+            elif model_release:
+                release_reason = 'predicted_stop'
+            elif estimate is None and scripted_release:
+                release_reason = 'scripted_release'
             if not self.in_lane(z):
                 self.stop('left_bump_lane')
             elif progress < -.24:
@@ -298,11 +356,22 @@ class BumpReturn:
             elif outbound and x <= .20:
                 self.finish_drive('turnaround', 'reached_fuel')
                 self.turnaround_started = captured
-            elif not outbound and (home or coasting_in):
+            elif not outbound and release_reason:
                 self.finish_drive('settling' if self.verify_cycle else 'parked', 'released_at_home')
                 self.settle_started = captured
             else:
                 self.drive.confirm(captured)
+            if not outbound and (self.pilot is not None or self.state == 'settling'):
+                self.return_decision = {
+                    'x_home_m': x,
+                    'speed_mps': round(speed, 3) if speed is not None else None,
+                    'stop_x_home_m': round(estimate, 3) if estimate is not None else None,
+                    'proposed': None if estimate is None else 'release' if model_release else 'keep_driving',
+                    'executed': {'stopped': 'abort', 'settling': 'release'}.get(self.state, 'keep_driving'),
+                    'reason': self.reason or release_reason or ('model' if estimate is not None else 'scripted'),
+                }
+                if self.state == 'settling':
+                    self.return_release = self.return_decision
             return False
 
         return ready_to_score and hub_ready and row['shoot_window']
@@ -310,7 +379,7 @@ class BumpReturn:
 
 class SpaceTest:
     def __init__(self, keyboard, window_title, hold_seconds=PULSE_SECONDS, *, auto_return=False,
-                 alliance='red', require_return=False, auto_cycle=False, audit_inputs=False):
+                 alliance='red', require_return=False, auto_cycle=False, audit_inputs=False, pilot=None):
         self.keyboard = keyboard
         self.window_title = window_title.strip().casefold()
         self.hold_seconds = hold_seconds
@@ -319,6 +388,7 @@ class SpaceTest:
         self.require_return = require_return
         self.alliance = alliance
         self.audit_inputs = audit_inputs
+        self.pilot = pilot
         self.zone_key = f'inside_{alliance}_zone'
         self.hub_key = f'{alliance}_hub_lit'
         self.route = None
@@ -376,6 +446,8 @@ class SpaceTest:
 
     def before_capture(self, captured):
         self.captured = captured
+        if self.route is not None:
+            self.route.return_decision = None
         window = self.keyboard.foreground()
         target = self.armed_window or (self.hold.window if self.hold else window)
         self.focus_ok = bool(window and window == target and self.window_title in window[1].casefold())
@@ -408,7 +480,7 @@ class SpaceTest:
                 if self.auto_return or self.auto_cycle:
                     self.route = BumpReturn(1 if self.alliance == 'red' else -1, require_return=self.require_return,
                                             collect_first=self.auto_cycle,
-                                            verify_cycle=self.auto_cycle and self.audit_inputs)
+                                            verify_cycle=self.auto_cycle and self.audit_inputs, pilot=self.pilot)
                 return True
             elif self.audit_inputs:
                 self.abort_reason = 'window_title_mismatch'
@@ -422,13 +494,14 @@ class SpaceTest:
             if self.hold.error is not None:
                 raise self.hold.error
             if self.holding:
+                score_fix = row['position_source'] in CAMERA_FIXES
+                if row['position_source'] == 'one_tag':
+                    score_fix = not self.audit_inputs or (self.route is not None and self.route.parked_pose(row, inside))
                 if time.monotonic() - self.captured > MAX_FRAME_AGE:
                     self.hold.stop('stale_tracking')
                 elif inside is False or hub_lit is False or (phase is not None and phase != self.hold_phase):
                     self.hold.stop('scoring_window_closed')
-                elif (inside is True and hub_lit is True and phase == self.hold_phase
-                      and row['position_source'] in SCORE_HOLD_FIXES):
-                    # A fresh one-tag position can confirm the zone during an existing hold.
+                elif inside is True and hub_lit is True and phase == self.hold_phase and score_fix:
                     self.hold.confirm(self.captured)
             return False
         if self.armed_window is None:
@@ -454,6 +527,7 @@ class SpaceTest:
                     self.route.stop('drive_key_not_held')
                     return False
             ready = self.route.observe(self.keyboard, self.armed_window, self.captured, row, inside, hub_lit)
+            fresh |= self.route.pose_guard == 'park_anchor'
         should_press = score_ready and ready and self.previous_fresh and fresh and row['shoot_window']
         self.previous_fresh = fresh
         if not should_press or self.keyboard.score_key_down():
