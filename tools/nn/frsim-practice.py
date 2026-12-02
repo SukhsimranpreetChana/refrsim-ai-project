@@ -34,6 +34,27 @@ from frsim_video import crop_arg, video_frames
 CAPTURE_SIZE = (2560, 1384)
 HUD_CROP = (1074, 118, 1484, 200)
 SCORE_READBACK_SECONDS = 3.0
+CYCLE_ROUTE_RESERVE_SECONDS = 10.0
+SHIFT_END_CLOCK = {'shift1': 105, 'shift2': 80, 'shift3': 55, 'shift4': 30}
+
+
+def shift_seconds_left(phase, clock):
+    end = SHIFT_END_CLOCK.get(phase)
+    if end is None or clock is None or not end <= clock <= end + 25:
+        return None
+    return clock - end
+
+
+def cycle_start_block(phase, hub_lit, shift_left, hold_seconds):
+    if phase not in SHIFT_END_CLOCK:
+        return 'waiting_for_alliance_shift'
+    if hub_lit is not True:
+        return 'hub_inactive_or_unreadable'
+    if shift_left is None:
+        return 'clock_unreadable'
+    if shift_left < CYCLE_ROUTE_RESERVE_SECONDS + min(hold_seconds, 10.0):
+        return 'short_scoring_window'
+    return None
 
 
 class CycleAudit:
@@ -45,6 +66,8 @@ class CycleAudit:
         self.before = None
         self.after = None
         self.holds = {'collect': False, 'return': False, 'score': False}
+        self.departure_phase = None
+        self.departure_shift_left = None
 
     def record_inputs(self, test):
         held = set(test.capture_keys or ())
@@ -88,6 +111,8 @@ class CycleAudit:
         return {'type': 'cycle_result', 'robot': '4414', 'game_build': self.build,
                 'alliance': test.alliance if test is not None else None,
                 'outcome': outcome, 'reason': reason, 'route_state': route.state if route else None,
+                'departure_phase': self.departure_phase,
+                'departure_shift_left_s': self.departure_shift_left,
                 'score_before': self.before, 'score_after': self.after, 'score_delta': delta,
                 'confirmed_key_holds': self.holds,
                 'score_release_reason': release[1] if release else None,
@@ -101,7 +126,9 @@ def video_images(path, fps, seconds):
 
 def announce_armed(timestamp, space_test):
     side = space_test.alliance.title()
-    if space_test.auto_cycle:
+    if space_test.audit_inputs:
+        action = 'Leave FRSim focused. Waiting for an early active alliance shift.'
+    elif space_test.auto_cycle:
         action = 'Stage on your side of a BUMP with the intake facing midfield.'
     elif space_test.require_return:
         action = 'Stop on the neutral side, in line with a BUMP, while your HUB is active.'
@@ -139,13 +166,14 @@ def screen_images(rect, fps, seconds, *, space_test=None):
 
 
 def observe_frames(frames, fps, *, alliance='red', space_test=None, diagnostic_frame=None,
-                   audit=None, hud_crop=HUD_CROP):
+                   audit=None, hud_crop=HUD_CROP, capture_seconds=None):
     tracker = ZoneTracker(1 if alliance == 'red' else -1)
     previous_phase, previous_candidate = None, -math.inf
     release_time = None
     reported_route = None
     lost_since = None
     reported_loss = False
+    window_gap = max(2 / fps, .50) if audit is not None else 2 / fps
     for timestamp, frame in frames:
         field = frame.resize(FIELD_SIZE, Image.Resampling.BICUBIC)
         rgb = np.asarray(field)
@@ -154,15 +182,18 @@ def observe_frames(frames, fps, *, alliance='red', space_test=None, diagnostic_f
         hub_lit = badge_light(hud, HUB_BADGE_X[alliance], 101, alliance)
         route = space_test.route if space_test is not None else None
         armed_return = route is not None and space_test.armed_window is not None
-        on_route = route is not None and route.state in ('collecting', 'turnaround', 'returning')
-        phase = None
+        on_route = route is not None and route.state in ('collecting', 'turnaround', 'returning', 'settling')
+        audited_start = audit is not None and armed_return and route.state == 'staging'
+        phase = clock = None
         # Drive confirmation depends on pose. OCR can outlast its watchdog.
         if not on_route and hub_lit is not None and (armed_return or inside is True):
-            phase = read_phase(hud, retry=True)
+            phase = read_phase(hud, retry=not audited_start)
+            if phase is None or (audited_start and phase in SHIFT_END_CLOCK and hub_lit is True):
+                clock = read_clock(hud)
             if phase is None:
-                phase = phase_from_teleop_clock(read_clock(hud))
+                phase = phase_from_teleop_clock(clock)
         candidate = inside is True and hub_lit is True and phase in PLAYING_PHASES
-        window = candidate and phase == previous_phase and timestamp - previous_candidate <= 2 / fps
+        window = candidate and phase == previous_phase and timestamp - previous_candidate <= window_gap
         previous_phase = phase if candidate else None
         previous_candidate = timestamp if candidate else -math.inf
         row = {
@@ -178,6 +209,17 @@ def observe_frames(frames, fps, *, alliance='red', space_test=None, diagnostic_f
             'shoot_window': window,
         }
         if space_test is not None:
+            if audited_start:
+                shift_left = shift_seconds_left(phase, clock)
+                row['clock_s'] = clock
+                row['shift_seconds_left'] = shift_left
+                row['cycle_start_block'] = cycle_start_block(phase, hub_lit, shift_left, space_test.hold_seconds)
+            if audit is not None and armed_return and route.state in ('staging', 'parked') and capture_seconds is not None:
+                reserve = CYCLE_ROUTE_RESERVE_SECONDS if audited_start else 0
+                needed = reserve + space_test.hold_seconds + SCORE_READBACK_SECONDS + .75
+                if capture_seconds - timestamp < needed:
+                    space_test.disarm('insufficient_capture_time')
+                    armed_return = False
             if armed_return and route.state == 'staging':
                 row['chassis_visible'] = rail_pixel(rgb) is not None
             row['score_key'] = space_test.keyboard.score_key
@@ -200,6 +242,9 @@ def observe_frames(frames, fps, *, alliance='red', space_test=None, diagnostic_f
             if space_test.armed_window is not None or space_test.holding:
                 row['frame_age_ms'] = round(1000 * (time.monotonic() - space_test.captured))
             row['space_pulse'] = space_test.observe(row, score_ready=audit is None or audit.before is not None)
+            if audited_start and route.state == 'collecting':
+                audit.departure_phase = phase
+                audit.departure_shift_left = shift_left
             row['space_test_armed'] = space_test.armed_window is not None
             row['space_held'] = space_test.holding
             release = space_test.release_result
@@ -221,6 +266,7 @@ def observe_frames(frames, fps, *, alliance='red', space_test=None, diagnostic_f
                 row['return_stop_reason'] = route.reason
                 if audit is not None:
                     row['pose_guard'] = route.pose_guard
+                    row['abort_reason'] = space_test.abort_reason
                     row['keys_requested_after_frame'] = space_test.requested_keys()
                 if route.state != reported_route:
                     if route.state == 'collecting':
@@ -229,12 +275,15 @@ def observe_frames(frames, fps, *, alliance='red', space_test=None, diagnostic_f
                         print('Reached midfield. Waiting to reverse.', file=sys.stderr, flush=True)
                     elif route.state == 'returning':
                         print('Returning over the BUMP.', file=sys.stderr, flush=True)
+                    elif route.state == 'settling':
+                        print('Released the drive keys. Checking the parked position.', file=sys.stderr, flush=True)
                     elif route.state == 'parked':
                         print(f'Parked in {alliance.title()}. Waiting for a scoring window.', file=sys.stderr, flush=True)
                     elif route.reason:
                         print(f'Return stopped ({route.reason}).', file=sys.stderr, flush=True)
                     reported_route = route.state
-        if source == 'unknown' and hub_lit is not None:
+        tracking_expected = audit is None or (armed_return and space_test.focus_ok)
+        if tracking_expected and source == 'unknown' and hub_lit is not None:
             if lost_since is None:
                 lost_since = timestamp
             if not reported_loss and timestamp - lost_since >= 2.0:
@@ -248,12 +297,12 @@ def observe_frames(frames, fps, *, alliance='red', space_test=None, diagnostic_f
         if (audit is not None and diagnostic_frame is not None and space_test.focus_ok
                 and route is not None and route.reason in (
                     'stale_tracking', 'collection_not_advancing', 'return_not_advancing',
-                    'drive_direction_mismatch', 'left_bump_lane')):
+                    'drive_direction_mismatch', 'left_bump_lane', 'return_stopped_short', 'return_pose_unconfirmed')):
             frame.crop((0, hud_crop[1], *CAPTURE_SIZE)).save(diagnostic_frame)
             print(f'Route diagnostic saved to {diagnostic_frame}', file=sys.stderr, flush=True)
         yield row
         if audit is not None and (
-            (route is not None and route.state == 'stopped')
+            space_test.route_aborted
             or (release_time is not None and timestamp - release_time > SCORE_READBACK_SECONDS)
         ):
             return
@@ -334,7 +383,8 @@ def main():
                   else screen_images(args.screen, args.fps, args.seconds, space_test=space_test))
         with (closing(space_test) if space_test is not None else nullcontext()):
             observations = observe_frames(frames, args.fps, alliance=args.alliance, space_test=space_test,
-                                          diagnostic_frame=args.diagnostic_frame, audit=audit, hud_crop=hud_crop)
+                                          diagnostic_frame=args.diagnostic_frame, audit=audit, hud_crop=hud_crop,
+                                          capture_seconds=args.seconds)
             for row in observations:
                 print(json.dumps(row), flush=True)
                 total += 1

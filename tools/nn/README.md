@@ -553,14 +553,18 @@ path.
 
 Use `--auto-cycle --verify-cycle` to check one hands-off collect-and-score
 trip in Singleplayer Normal. Select blue 4414 and the usual third-person
-view. Leave the camera facing midfield. Use the W, S, F, 2, and Space
+view. Maximize the game over the capture area and leave PowerShell behind it.
+Leave the camera facing midfield. Use the W, S, F, 2, and Space
 bindings with Speed 2 at 50%. Stage empty about a robot length inside a BUMP
-lane with the intake facing midfield. Arm with F8 early in a full active
-25-second HUB shift and leave the controller sticks and keyboard released.
-Use a fresh match and the same start for each attempt.
+lane with the intake facing midfield. Arm once with F8 and leave FRSim
+focused with the controls released. With the default 10-second hold, the
+runner waits until an active alliance shift has at least 20 seconds left.
+You can arm during AUTO and let it wait for your shift. A second F8 cancels
+that attempt. Wait for the result before returning to PowerShell. Use a
+fresh match and the same start for each attempt.
 
 ```powershell
-$dir = 'runs/frsim-4414-practice'
+$dir = 'runs/frsim-4414-practice-v52-retry'
 New-Item -ItemType Directory -Force $dir | Out-Null
 $build = Read-Host 'FRSim build shown in the menu'
 foreach ($i in 1..5) {
@@ -568,7 +572,7 @@ foreach ($i in 1..5) {
   Read-Host "Start a fresh match for attempt $id, then press Enter"
   python tools/nn/frsim-practice.py --screen '0,0,2560,1384' --seconds 120 --alliance blue --auto-cycle --verify-cycle --game-build $build --diagnostic-frame "$dir/attempt-$id.png" | Set-Content -Encoding utf8 "$dir/attempt-$id.jsonl"
 }
-Get-ChildItem "$dir/attempt-*.jsonl" | ForEach-Object { Get-Content $_.FullName -Tail 1 | ConvertFrom-Json } | Format-Table outcome, reason, score_delta
+Get-ChildItem "$dir/attempt-*.jsonl" | ForEach-Object { Get-Content $_.FullName -Tail 1 | ConvertFrom-Json } | Format-Table outcome, reason, score_delta, departure_phase, departure_shift_left_s
 ```
 
 Count the `cycle_result` rows with outcome `scored`. A pass requires four of
@@ -576,6 +580,10 @@ five attempts. A result needs confirmed collect, return, and Score key holds,
 and two agreeing scoreboard reads before and after the shot. The controls
 release on focus loss, stale pose, or F8. The trace includes the capture age,
 pose source, focus check, requested keys, held keys, and any abort reason.
+The start rows also include the clock, seconds left in the shift, and the
+reason the route is still waiting. On the return, the drive keys release
+before the robot stops. A fresh stationary pose inside the zone is still
+required before scoring.
 Use `--hud-crop` if the scoreboard moved relative to the calibrated capture.
 
 For a timed match, export a completed `.frcreplay` from the results or Replays.

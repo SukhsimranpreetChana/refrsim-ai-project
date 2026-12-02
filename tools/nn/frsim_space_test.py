@@ -160,15 +160,17 @@ class KeyHold:
 class BumpReturn:
     """Use one BUMP lane for the return and an optional trip to midfield."""
 
-    def __init__(self, side_sign, *, require_return=False, collect_first=False):
+    def __init__(self, side_sign, *, require_return=False, collect_first=False, verify_cycle=False):
         self.side_sign = side_sign
         self.require_return = require_return
         self.collect_first = collect_first
+        self.verify_cycle = verify_cycle
         self.state = 'staging'
         self.previous = None
         self.drive = None
         self.start = None
         self.turnaround_started = None
+        self.settle_started = None
         self.reason = None
         self.last_strong = None
         self.pose_guard = None
@@ -210,6 +212,9 @@ class BumpReturn:
         if self.state == 'turnaround' and captured - self.turnaround_started >= 2.5:
             self.stop('turnaround_timeout')
             return False
+        if self.state == 'settling' and captured - self.settle_started >= 3.0:
+            self.stop('return_pose_unconfirmed')
+            return False
 
         source = row['position_source']
         x, z = row.get('position_x_m'), row.get('position_z_m')
@@ -228,11 +233,13 @@ class BumpReturn:
                 self.pose_guard = 'position_jump'
                 self.previous = None
                 return False
+        previous_strong = self.previous is not None and self.previous[0] == self.last_strong
         if strong:
             self.last_strong = captured
         self.pose_guard = 'calibrated' if strong else 'one_tag_continuity'
         previous, self.previous = self.previous, (captured, x, z)
-        still = (previous is not None and captured - previous[0] <= DRIVE_CONFIRMATION_GAP
+        still_gap = .60 if self.verify_cycle and self.state in ('staging', 'parked') else DRIVE_CONFIRMATION_GAP
+        still = (previous is not None and captured - previous[0] <= still_gap
                  and abs(x - previous[1]) <= .13 and abs(z - previous[2]) <= .13)
         hub_ready = hub_lit is True and row['phase'] in PLAYING_PHASES
         # An automatic return can coast deep into the alliance zone before settling.
@@ -243,7 +250,10 @@ class BumpReturn:
                 return False
             in_start_lane = 1.18 <= abs(z) <= 1.90
             if self.collect_first:
-                if inside is True and 5.20 <= x <= 7.20 and in_start_lane and row['phase'] in PLAYING_PHASES:
+                start_x = 5.10 if self.verify_cycle else 5.20
+                window_ready = (row.get('cycle_start_block', 'clock_unreadable') is None if self.verify_cycle
+                                else row['phase'] in PLAYING_PHASES)
+                if inside is True and start_x <= x <= 7.20 and in_start_lane and window_ready:
                     self.start_drive(keyboard, window, captured, x, z, outbound=True)
                 return False
             if ready_to_score and not self.require_return:
@@ -260,10 +270,25 @@ class BumpReturn:
                 self.start_drive(keyboard, window, captured, x, z)
             return False
 
+        if self.state == 'settling':
+            if not self.in_lane(z):
+                self.stop('left_bump_lane')
+            elif ready_to_score:
+                self.state = 'parked'
+            elif still and x < 5.04 and captured - self.settle_started >= .9:
+                self.stop('return_stopped_short')
+            return False
+
         if self.drive is not None:
             start_time, start_x, _ = self.start
             outbound = self.state == 'collecting'
             progress = start_x - x if outbound else x - start_x
+            # In v52 the chassis continued well past the first safe position
+            # after releasing S. Release earlier when two strong poses show
+            # it already moving home fast. Confirm the parked pose separately.
+            coasting_in = (self.verify_cycle and strong and previous_strong and x >= 4.65
+                           and x - previous[1] >= 2.8 * (captured - previous[0]))
+            home = inside is True and x >= (5.04 if self.verify_cycle else 5.15)
             if not self.in_lane(z):
                 self.stop('left_bump_lane')
             elif progress < -.24:
@@ -273,8 +298,9 @@ class BumpReturn:
             elif outbound and x <= .20:
                 self.finish_drive('turnaround', 'reached_fuel')
                 self.turnaround_started = captured
-            elif not outbound and x >= 5.15 and inside is True:
-                self.finish_drive('parked', 'reached_alliance_zone')
+            elif not outbound and (home or coasting_in):
+                self.finish_drive('settling' if self.verify_cycle else 'parked', 'released_at_home')
+                self.settle_started = captured
             else:
                 self.drive.confirm(captured)
             return False
@@ -319,6 +345,10 @@ class SpaceTest:
     def release_result(self):
         return self.hold.result if self.hold is not None else None
 
+    @property
+    def route_aborted(self):
+        return self.route is not None and (self.route.state == 'stopped' or self.abort_reason is not None)
+
     def requested_keys(self):
         if self.holding:
             return [self.keyboard.score_key]
@@ -354,7 +384,7 @@ class SpaceTest:
             self.capture_requested = self.requested_keys()
             self.capture_keys = ([KEY_LABELS[key] for key in sorted(keys) if self.keyboard.key_down(key)]
                                  if self.focus_ok else None)
-        if self.sent and not self.holding:
+        if (self.sent and not self.holding) or (self.audit_inputs and self.route_aborted):
             return False
         arm_pressed = self.keyboard.key_down(VK_F8)
         toggled = arm_pressed and not self.arm_key_was_down
@@ -367,6 +397,8 @@ class SpaceTest:
             return False
         if self.armed_window is not None and window != self.armed_window:
             self.disarm('focus_lost')
+            if self.audit_inputs:
+                return False
         if toggled:
             if self.armed_window is not None:
                 self.disarm()
@@ -375,7 +407,8 @@ class SpaceTest:
                 self.abort_reason = None
                 if self.auto_return or self.auto_cycle:
                     self.route = BumpReturn(1 if self.alliance == 'red' else -1, require_return=self.require_return,
-                                            collect_first=self.auto_cycle)
+                                            collect_first=self.auto_cycle,
+                                            verify_cycle=self.auto_cycle and self.audit_inputs)
                 return True
             elif self.audit_inputs:
                 self.abort_reason = 'window_title_mismatch'
