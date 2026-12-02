@@ -353,6 +353,68 @@ rotation, and button decisions at each recorded keyframe. The
 `tactical_role` field records the tactical controller's role choice from
 the recorded robot positions, hopper loads, and HUB schedule.
 
+### 4414 transfer baseline
+
+**Tactical Hybrid (watch)** uses the scripted AUTO runner and the tactical
+TELEOP controller. **Neural net (watch)** resolves a selected JSON checkpoint
+through `js/nn/library.js`. `NNDriver` calls `buildObs` and `Policy.act` at
+10 Hz. `actionToCmd` sets the chassis velocity, turn rate, intake, shoot,
+pass, and outtake in the local game. A scripted AUTO uses `AutoRunner` instead.
+An NN slot with an explicit TELEOP strategy hands off to that strategy.
+
+The baseline code is `1f4ccc7d7b7d4c0a4856247bfe3923e69a65a7a6`.
+The committed `js/nn/shared/all-robot-model.json` is run `driver`, v5805,
+an MLP with 482 observation inputs and SHA-256
+`4655f0ae2a9bb1e668ccd5742a32d953e2f53cd7a4b1bfd4d08e88f23f795c56`.
+The local Windows training run paths live outside the committed source tree.
+
+Export the same tactical AUTO plan to both arms so they also share the actual
+robot start. The evaluator records the seed, alliance, roster, AUTO plan SHA,
+policy SHA, point breakdown, margin, and fouls in each pair.
+
+```bash
+node --import ./tools/node-env.mjs --input-type=module -e 'import { assignStarts } from "./js/auto.js"; const [{ plan }] = assignStarts([{ robot: "4414", driver: "tactical", auto: "best", start: "rightBump" }]); process.stdout.write(JSON.stringify({ 4414: plan }, null, 2) + "\n");' > runs/frsim-4414-auto-1f4ccc7.json
+node --import ./tools/node-env.mjs tools/nn/eval-paired.mjs --auto-a best --auto-b best --auto-plan-a runs/frsim-4414-auto-1f4ccc7.json --auto-plan-b runs/frsim-4414-auto-1f4ccc7.json --teleop-a tactical --teleop-b nn --policy-b js/nn/shared/all-robot-model.json --robots 4414 --teams 1 --opponents scorer,hybrid --rounds 2 --seed 59001 --trace-shifts --out runs/frsim-4414-paired-baseline-exact-1f4ccc7.jsonl
+node --import ./tools/node-env.mjs tools/nn/eval-paired.mjs --auto-a best --auto-b best --auto-plan-a runs/frsim-4414-auto-1f4ccc7.json --auto-plan-b runs/frsim-4414-auto-1f4ccc7.json --teleop-a tactical --teleop-b tactical-return --policy-b js/nn/shared/all-robot-model.json --robots 4414 --teams 1 --opponents scorer,hybrid --rounds 2 --seed 91380 --trace-shifts --out runs/frsim-4414-collection-exit-holdout.jsonl
+```
+
+The baseline seeds were 59001, 59003, 59007, and 59009. The collection exit
+evaluation used separate seeds 91380, 91382, 91386, and 91388. In
+`tactical-return` the scripted controller delegates one decision. When it
+would keep collecting with a partial load in the neutral zone, the policy
+can call for an early return using its predicted velocity toward home. The
+existing controller drives and shoots. The `collectionExit` trace records
+the proposed and executed decision along with the full network action.
+
+| Evaluation | Controller | Mean score | Mean margin | Wins | Fouls |
+|---|---|---:|---:|---:|---:|
+| Baseline | Tactical | 601.5 | +82.0 | 4/4 | 0 |
+| Baseline | NN TELEOP | 221.5 | −225.8 | 1/4 | 1 |
+| Held-out Scorer | Tactical | 597.5 | +104.5 | 1/2 | 0 |
+| Held-out Scorer | Tactical with NN exit | 579.5 | −14.5 | 0/2 | 0 |
+| Held-out Hybrid | Tactical | 609.5 | +106.5 | 2/2 | 0 |
+| Held-out Hybrid | Tactical with NN exit | 610.0 | +108.5 | 2/2 | 0 |
+
+The archived 1,242-point solo Blue 4414 export has 20 seconds of AUTO and
+140 seconds of TELEOP, plus three seconds each for the AUTO gap and settle.
+Its scoring events reconcile to 155 AUTO FUEL and 1,087 TELEOP FUEL, including
+53 in Transition. It scored on 24 of the 25 clock seconds in both Shift 2
+and Shift 4. The checked-in data establishes the scoring unit and match
+shape. The original replay is a Git LFS object, and the exact historical
+game build and rules preset still need to be confirmed for a direct
+comparison with the local physics.
+
+Replay keyframes carry pose, velocity, hopper counts, field FUEL, HUB state,
+and scores. These are state observations. They don't supply synchronized
+human buttons and sticks for imitation. The practice capture supplies
+timestamped requested and held keys. To inspect the checkpoint's collection
+exit next to an observed practice action, pass its solo replay with
+`--practice-log` and `--log-offset-s`. The offset is capture time minus replay
+time. The join checks timestamp and pose and leaves the executed action
+empty when a sample cannot be matched. Live screen capture still lacks the
+hopper count, reliable robot yaw and angular velocity, a field FUEL map,
+and the turret and intake mechanism channels used by the model.
+
 ```powershell
 $policy = 'runs/desktop-from-ai-v1/policy/current.json'
 $replay = 'frsim-replays/rebuilt-2026-11-25-2021-4414.frcreplay'
@@ -489,23 +551,32 @@ on frames used for input. Phase OCR resumes after the drive keys release.
 visible, the test saves a diagnostic image of the game area at the requested
 path.
 
-Use `--auto-cycle` for one collect-and-score trip with 4414 in Singleplayer
-Normal. Start a fresh match with FUEL at midfield. Use the calibrated
-third-person camera and the W (Drive forward), S (Drive back), and F (Intake)
-bindings. Keep Speed 2 at 50%.
+Use `--auto-cycle --verify-cycle` to check one hands-off collect-and-score
+trip in Singleplayer Normal. Select blue 4414 and the usual third-person
+view. Leave the camera facing midfield. Use the W, S, F, 2, and Space
+bindings with Speed 2 at 50%. Stage empty about a robot length inside a BUMP
+lane with the intake facing midfield. Arm with F8 early in a full active
+25-second HUB shift and leave the controller sticks and keyboard released.
+Use a fresh match and the same start for each attempt.
 
 ```powershell
-python tools/nn/frsim-practice.py --screen '0,0,2560,1384' --seconds 120 --alliance blue --auto-cycle --diagnostic-frame runs/frsim-blue-camera.png > runs/frsim-blue-cycle-4414.jsonl
+$dir = 'runs/frsim-4414-practice'
+New-Item -ItemType Directory -Force $dir | Out-Null
+$build = Read-Host 'FRSim build shown in the menu'
+foreach ($i in 1..5) {
+  $id = '{0:00}' -f $i
+  Read-Host "Start a fresh match for attempt $id, then press Enter"
+  python tools/nn/frsim-practice.py --screen '0,0,2560,1384' --seconds 120 --alliance blue --auto-cycle --verify-cycle --game-build $build --diagnostic-frame "$dir/attempt-$id.png" | Set-Content -Encoding utf8 "$dir/attempt-$id.jsonl"
+}
+Get-ChildItem "$dir/attempt-*.jsonl" | ForEach-Object { Get-Content $_.FullName -Tail 1 | ConvertFrom-Json } | Format-Table outcome, reason, score_delta
 ```
 
-Stop inside Blue about a robot length from the BUMP, centered with it and
-with the intake facing midfield. Arm with F8 while the match is playing and
-leave the sticks released. The route drives forward over the BUMP with the
-intake on, reverses after settling near midfield, and returns over the same
-BUMP. It parks and waits for an active HUB before scoring. Test near the
-start of a full Blue scoring shift to leave time for the trip and unload.
-The route assumes FUEL is available in the lane at midfield. F8 or leaving
-the game window cancels the current trip.
+Count the `cycle_result` rows with outcome `scored`. A pass requires four of
+five attempts. A result needs confirmed collect, return, and Score key holds,
+and two agreeing scoreboard reads before and after the shot. The controls
+release on focus loss, stale pose, or F8. The trace includes the capture age,
+pose source, focus check, requested keys, held keys, and any abort reason.
+Use `--hud-crop` if the scoreboard moved relative to the calibrated capture.
 
 For a timed match, export a completed `.frcreplay` from the results or Replays.
 The report also accepts a local `eval-paired.mjs --trace-shifts` JSONL and

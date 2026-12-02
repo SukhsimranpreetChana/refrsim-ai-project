@@ -10,12 +10,14 @@ SCORE_KEYS = {'space': 0x20, 'h': 0x48}
 RETURN_KEYS = (ord('2'), ord('S'))
 COLLECT_KEYS = (ord('2'), ord('W'), ord('F'))
 CYCLE_KEYS = RETURN_KEYS + (ord('W'), ord('F'))
+KEY_LABELS = {ord(key.upper()): key for key in ('2', 'w', 's', 'f', 'h')} | {0x20: 'space'}
 INPUT_KEYBOARD = 1
 KEY_UP, SCAN_CODE = 0x0002, 0x0008
 PULSE_SECONDS = .35
 MAX_FRAME_AGE = .5
 MAX_CONFIRMATION_GAP = .75
 DRIVE_CONFIRMATION_GAP = .45
+ONE_TAG_FOLLOW_SECONDS = .65
 PLAYING_PHASES = {'auto', 'transition', 'shift1', 'shift2', 'shift3', 'shift4', 'endgame'}
 CAMERA_FIXES = {'multiple_tags', 'adjusted_camera'}
 SCORE_HOLD_FIXES = CAMERA_FIXES | {'one_tag'}
@@ -168,6 +170,8 @@ class BumpReturn:
         self.start = None
         self.turnaround_started = None
         self.reason = None
+        self.last_strong = None
+        self.pose_guard = None
 
     def stop(self, reason):
         if self.drive is not None:
@@ -197,6 +201,7 @@ class BumpReturn:
         return abs(z - self.start[2]) <= .45 and 1.0 <= abs(z) <= 2.13
 
     def observe(self, keyboard, window, captured, row, inside, hub_lit):
+        self.pose_guard = None
         if self.state == 'stopped':
             return False
         if self.drive is not None and self.drive.result is not None:
@@ -206,11 +211,26 @@ class BumpReturn:
             self.stop('turnaround_timeout')
             return False
 
-        if row['position_source'] not in CAMERA_FIXES or row.get('position_z_m') is None:
+        source = row['position_source']
+        x, z = row.get('position_x_m'), row.get('position_z_m')
+        strong = source in CAMERA_FIXES
+        follow = (source == 'one_tag' and self.drive is not None and self.previous is not None
+                  and self.last_strong is not None and captured - self.last_strong <= ONE_TAG_FOLLOW_SECONDS)
+        if (not strong and not follow) or x is None or z is None:
             self.previous = None
             return False  # The drive's watchdog releases if fresh fixes stop arriving.
 
-        x, z = self.side_sign * row['position_x_m'], row['position_z_m']
+        x *= self.side_sign
+        if self.drive is not None and self.previous is not None:
+            then, px, pz = self.previous
+            span = .26 + 3.3 * (captured - then)
+            if (x - px) ** 2 + (z - pz) ** 2 > span ** 2:
+                self.pose_guard = 'position_jump'
+                self.previous = None
+                return False
+        if strong:
+            self.last_strong = captured
+        self.pose_guard = 'calibrated' if strong else 'one_tag_continuity'
         previous, self.previous = self.previous, (captured, x, z)
         still = (previous is not None and captured - previous[0] <= DRIVE_CONFIRMATION_GAP
                  and abs(x - previous[1]) <= .13 and abs(z - previous[2]) <= .13)
@@ -246,7 +266,9 @@ class BumpReturn:
             progress = start_x - x if outbound else x - start_x
             if not self.in_lane(z):
                 self.stop('left_bump_lane')
-            elif progress < -.24 or (captured - start_time >= 1.35 and progress < .23):
+            elif progress < -.24:
+                self.stop('drive_direction_mismatch')
+            elif captured - start_time >= 1.35 and progress < .23:
                 self.stop('collection_not_advancing' if outbound else 'return_not_advancing')
             elif outbound and x <= .20:
                 self.finish_drive('turnaround', 'reached_fuel')
@@ -262,7 +284,7 @@ class BumpReturn:
 
 class SpaceTest:
     def __init__(self, keyboard, window_title, hold_seconds=PULSE_SECONDS, *, auto_return=False,
-                 alliance='red', require_return=False, auto_cycle=False):
+                 alliance='red', require_return=False, auto_cycle=False, audit_inputs=False):
         self.keyboard = keyboard
         self.window_title = window_title.strip().casefold()
         self.hold_seconds = hold_seconds
@@ -270,6 +292,7 @@ class SpaceTest:
         self.auto_cycle = auto_cycle
         self.require_return = require_return
         self.alliance = alliance
+        self.audit_inputs = audit_inputs
         self.zone_key = f'inside_{alliance}_zone'
         self.hub_key = f'{alliance}_hub_lit'
         self.route = None
@@ -277,6 +300,11 @@ class SpaceTest:
         self.arm_key_was_down = False
         self.hold = None
         self.hold_phase = None
+        self.capture_keys = None
+        self.capture_requested = []
+        self.focus_ok = False
+        self.abort_reason = None
+        self.armed_window = None
         self.disarm()
 
     @property
@@ -291,6 +319,14 @@ class SpaceTest:
     def release_result(self):
         return self.hold.result if self.hold is not None else None
 
+    def requested_keys(self):
+        if self.holding:
+            return [self.keyboard.score_key]
+        if self.route and self.route.drive and self.route.drive.result is None:
+            keys = COLLECT_KEYS if self.route.state == 'collecting' else RETURN_KEYS
+            return [KEY_LABELS[key] for key in keys]
+        return []
+
     def close(self):
         try:
             if self.hold is not None:
@@ -300,6 +336,8 @@ class SpaceTest:
                 self.route.stop('capture_ended')
 
     def disarm(self, reason='disarmed'):
+        if self.armed_window is not None and self.hold is None:
+            self.abort_reason = reason
         if self.route is not None:
             self.route.stop(reason)
         self.armed_window = None
@@ -307,10 +345,17 @@ class SpaceTest:
         self.previous_fresh = False
 
     def before_capture(self, captured):
+        self.captured = captured
+        window = self.keyboard.foreground()
+        target = self.armed_window or (self.hold.window if self.hold else window)
+        self.focus_ok = bool(window and window == target and self.window_title in window[1].casefold())
+        if self.audit_inputs:
+            keys = set(CYCLE_KEYS) | {SCORE_KEYS[self.keyboard.score_key]}
+            self.capture_requested = self.requested_keys()
+            self.capture_keys = ([KEY_LABELS[key] for key in sorted(keys) if self.keyboard.key_down(key)]
+                                 if self.focus_ok else None)
         if self.sent and not self.holding:
             return False
-        window = self.keyboard.foreground()
-        self.captured = captured
         arm_pressed = self.keyboard.key_down(VK_F8)
         toggled = arm_pressed and not self.arm_key_was_down
         self.arm_key_was_down = arm_pressed
@@ -327,13 +372,16 @@ class SpaceTest:
                 self.disarm()
             elif window and self.window_title in window[1].casefold():
                 self.armed_window = window
+                self.abort_reason = None
                 if self.auto_return or self.auto_cycle:
                     self.route = BumpReturn(1 if self.alliance == 'red' else -1, require_return=self.require_return,
                                             collect_first=self.auto_cycle)
                 return True
+            elif self.audit_inputs:
+                self.abort_reason = 'window_title_mismatch'
         return False
 
-    def observe(self, row):
+    def observe(self, row, *, score_ready=True):
         inside = row[self.zone_key]
         hub_lit = row[self.hub_key]
         phase = row['phase']
@@ -365,8 +413,15 @@ class SpaceTest:
         if self.route is None:
             ready = self.seen_outside
         else:
+            drive = self.route.drive
+            if (self.audit_inputs and drive is not None and drive.result is None and self.capture_keys is not None
+                    and self.captured - drive.started > .26):
+                expected = {'w', 'f'} if self.route.state == 'collecting' else {'s'}
+                if not expected.issubset(self.capture_keys):
+                    self.route.stop('drive_key_not_held')
+                    return False
             ready = self.route.observe(self.keyboard, self.armed_window, self.captured, row, inside, hub_lit)
-        should_press = ready and self.previous_fresh and fresh and row['shoot_window']
+        should_press = score_ready and ready and self.previous_fresh and fresh and row['shoot_window']
         self.previous_fresh = fresh
         if not should_press or self.keyboard.score_key_down():
             return False

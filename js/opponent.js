@@ -680,7 +680,7 @@ export class OpponentAI {
         // a turret already in its zone just keeps collecting there and shoots as it goes (one that
         // keeps its FUEL flowing, wherever the next FUEL is: it shoots on its way to it)
         const stay = !openingShot && this.turret && r.lastInZone && canShoot && (this.flow || (this._zoneWorthIt() && this._hasRoom()));
-        if (go && !stay) {
+        if (!stay && (go || this.adviseReturn?.())) {
           this.state = 'score'; this.path = null; this.progress = null;
         }
       } else if (stored === 0 || (stored <= 2 && this.t - this.lastOutT > 3)) {

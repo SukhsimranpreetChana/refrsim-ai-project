@@ -36,6 +36,64 @@ HUD_CROP = (1074, 118, 1484, 200)
 SCORE_READBACK_SECONDS = 3.0
 
 
+class CycleAudit:
+    """Confirm a score change with repeat readings from the same game window."""
+
+    def __init__(self, build):
+        self.build = build
+        self.previous = None
+        self.before = None
+        self.after = None
+        self.holds = {'collect': False, 'return': False, 'score': False}
+
+    def record_inputs(self, test):
+        held = set(test.capture_keys or ())
+        requested = set(test.capture_requested)
+        for action, keys in (('collect', {'w', 'f'}), ('return', {'s'}), ('score', {test.keyboard.score_key})):
+            self.holds[action] |= keys <= requested and keys <= held
+
+    def record(self, timestamp, score, after):
+        if not after and score != self.before:
+            self.before = None
+        if score is None:
+            self.previous = None
+            return
+        if self.previous is not None:
+            when, previous, was_after = self.previous
+            if after == was_after and previous == score and timestamp - when <= 1.25:
+                if after:
+                    self.after = score if self.after is None else max(score, self.after)
+                else:
+                    self.before = score
+        self.previous = (timestamp, score, after)
+
+    def report(self, test, error=None):
+        route = test.route if test is not None else None
+        release = test.release_result if test is not None else None
+        delta = None if self.before is None or self.after is None else self.after - self.before
+        if error:
+            outcome, reason = 'aborted', error
+        elif not release:
+            outcome = 'aborted'
+            reason = (route and route.reason) or (test and test.abort_reason) or 'never_armed'
+        elif release[1] not in ('duration', 'scoring_window_closed'):
+            outcome, reason = 'aborted', release[1]
+        elif not all(self.holds.values()):
+            outcome, reason = 'unverified', 'key_hold_unconfirmed'
+        elif delta is None or delta < 0:
+            outcome, reason = 'unverified', 'score_readback_unconfirmed'
+        else:
+            outcome = 'scored' if delta > 0 else 'no_score'
+            reason = release[1]
+        return {'type': 'cycle_result', 'robot': '4414', 'game_build': self.build,
+                'alliance': test.alliance if test is not None else None,
+                'outcome': outcome, 'reason': reason, 'route_state': route.state if route else None,
+                'score_before': self.before, 'score_after': self.after, 'score_delta': delta,
+                'confirmed_key_holds': self.holds,
+                'score_release_reason': release[1] if release else None,
+                'score_hold_s': round(release[0], 3) if release else None}
+
+
 def video_images(path, fps, seconds):
     for index, pixels in enumerate(video_frames(path, fps, CAPTURE_SIZE, seconds=seconds)):
         yield index / fps, Image.frombytes('RGB', CAPTURE_SIZE, pixels)
@@ -80,7 +138,8 @@ def screen_images(rect, fps, seconds, *, space_test=None):
         next_frame = captured + 1 / fps
 
 
-def observe_frames(frames, fps, *, alliance='red', space_test=None, diagnostic_frame=None):
+def observe_frames(frames, fps, *, alliance='red', space_test=None, diagnostic_frame=None,
+                   audit=None, hud_crop=HUD_CROP):
     tracker = ZoneTracker(1 if alliance == 'red' else -1)
     previous_phase, previous_candidate = None, -math.inf
     release_time = None
@@ -91,7 +150,7 @@ def observe_frames(frames, fps, *, alliance='red', space_test=None, diagnostic_f
         field = frame.resize(FIELD_SIZE, Image.Resampling.BICUBIC)
         rgb = np.asarray(field)
         inside, x, z, source, tags = tracker.observe(np.asarray(field.convert('L')), timestamp, rgb=rgb)
-        hud = frame.crop(HUD_CROP).resize((HUD_WIDTH, HUD_HEIGHT), Image.Resampling.BICUBIC).tobytes()
+        hud = frame.crop(hud_crop).resize((HUD_WIDTH, HUD_HEIGHT), Image.Resampling.BICUBIC).tobytes()
         hub_lit = badge_light(hud, HUB_BADGE_X[alliance], 101, alliance)
         route = space_test.route if space_test is not None else None
         armed_return = route is not None and space_test.armed_window is not None
@@ -121,14 +180,28 @@ def observe_frames(frames, fps, *, alliance='red', space_test=None, diagnostic_f
         if space_test is not None:
             if armed_return and route.state == 'staging':
                 row['chassis_visible'] = rail_pixel(rgb) is not None
-            if space_test.armed_window is not None or space_test.holding:
-                row['frame_age_ms'] = round(1000 * (time.monotonic() - space_test.captured))
             row['score_key'] = space_test.keyboard.score_key
-            row['space_pulse'] = space_test.observe(row)
-            row['space_test_armed'] = space_test.armed_window is not None
-            row['space_held'] = space_test.holding
             score_key = f'{alliance}_score'
             row[score_key] = None
+            if audit is not None:
+                audit.record_inputs(space_test)
+                row['focus_ok'] = space_test.focus_ok
+                row['keys_held_at_capture'] = space_test.capture_keys
+                row['keys_requested_at_capture'] = space_test.capture_requested
+                reading_before = armed_return and route.state == 'parked' and window and not space_test.sent
+                reading_after = (space_test.release_result is not None
+                                 and (release_time is None or timestamp - release_time <= SCORE_READBACK_SECONDS))
+                if space_test.focus_ok and (reading_before or reading_after) and hub_lit is not None:
+                    try:
+                        row[score_key] = read_score(hud, alliance)
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+                    audit.record(timestamp, row[score_key], reading_after)
+            if space_test.armed_window is not None or space_test.holding:
+                row['frame_age_ms'] = round(1000 * (time.monotonic() - space_test.captured))
+            row['space_pulse'] = space_test.observe(row, score_ready=audit is None or audit.before is not None)
+            row['space_test_armed'] = space_test.armed_window is not None
+            row['space_held'] = space_test.holding
             release = space_test.release_result
             if release is not None and release_time is None:
                 release_time = timestamp
@@ -136,7 +209,7 @@ def observe_frames(frames, fps, *, alliance='red', space_test=None, diagnostic_f
                 row['space_hold_s'] = round(duration, 3)
                 row['space_release_reason'] = reason
             reading_after = release_time is not None and timestamp - release_time <= SCORE_READBACK_SECONDS
-            if hub_lit is True and (row['space_pulse'] or reading_after):
+            if audit is None and hub_lit is True and (row['space_pulse'] or reading_after):
                 # The pulse frame was captured before the input was sent. Skip
                 # score OCR during the hold so pose and HUB checks stay fresh.
                 try:
@@ -146,6 +219,9 @@ def observe_frames(frames, fps, *, alliance='red', space_test=None, diagnostic_f
             if route is not None:
                 row['return_state'] = route.state
                 row['return_stop_reason'] = route.reason
+                if audit is not None:
+                    row['pose_guard'] = route.pose_guard
+                    row['keys_requested_after_frame'] = space_test.requested_keys()
                 if route.state != reported_route:
                     if route.state == 'collecting':
                         print('Driving to midfield with the intake on.', file=sys.stderr, flush=True)
@@ -164,12 +240,23 @@ def observe_frames(frames, fps, *, alliance='red', space_test=None, diagnostic_f
             if not reported_loss and timestamp - lost_since >= 2.0:
                 print('No usable field position for two seconds.', file=sys.stderr, flush=True)
                 if diagnostic_frame is not None:
-                    frame.crop((0, HUD_CROP[1], *CAPTURE_SIZE)).save(diagnostic_frame)
+                    frame.crop((0, hud_crop[1], *CAPTURE_SIZE)).save(diagnostic_frame)
                     print(f'Camera diagnostic saved to {diagnostic_frame}', file=sys.stderr, flush=True)
                 reported_loss = True
         else:
             lost_since = None
+        if (audit is not None and diagnostic_frame is not None and space_test.focus_ok
+                and route is not None and route.reason in (
+                    'stale_tracking', 'collection_not_advancing', 'return_not_advancing',
+                    'drive_direction_mismatch', 'left_bump_lane')):
+            frame.crop((0, hud_crop[1], *CAPTURE_SIZE)).save(diagnostic_frame)
+            print(f'Route diagnostic saved to {diagnostic_frame}', file=sys.stderr, flush=True)
         yield row
+        if audit is not None and (
+            (route is not None and route.state == 'stopped')
+            or (release_time is not None and timestamp - release_time > SCORE_READBACK_SECONDS)
+        ):
+            return
 
 
 def main():
@@ -189,11 +276,17 @@ def main():
     route.add_argument('--auto-return', action='store_true', help='drive and score one staged BUMP return')
     route.add_argument('--auto-cycle', action='store_true', help='drive to midfield, collect, return and score once')
     parser.add_argument('--require-return', action='store_true', help='only score after an automatic BUMP return')
+    parser.add_argument('--verify-cycle', action='store_true', help='log held keys and a confirmed scoreboard result')
+    parser.add_argument('--game-build', help='FRSim build shown in the game menu')
+    parser.add_argument('--hud-crop', type=crop_arg, metavar='LEFT,TOP,WIDTH,HEIGHT',
+                        help='scoreboard crop in the normalized 2560 by 1384 capture')
     parser.add_argument('--diagnostic-frame', type=Path, help='save a game frame on persistent camera-fit failure')
     args = parser.parse_args()
     automatic_route = args.auto_return or args.auto_cycle
     if args.require_return and not args.auto_return:
         parser.error('--require-return requires --auto-return')
+    if args.verify_cycle and not args.auto_cycle:
+        parser.error('--verify-cycle requires --auto-cycle')
     if automatic_route and args.space_test is None:
         args.space_test = 'Rebuilt Sim'
     if args.fps is None:
@@ -210,7 +303,15 @@ def main():
             parser.error('provide a game window title for --space-test')
     if tesseract_executable() is None:
         parser.error(TESSERACT_MISSING)
+    hud_crop = HUD_CROP
+    if args.hud_crop is not None:
+        left, top, width, height = args.hud_crop
+        hud_crop = (left, top, left + width, top + height)
+        if left < 0 or top < 0 or hud_crop[2] > CAPTURE_SIZE[0] or hud_crop[3] > CAPTURE_SIZE[1]:
+            parser.error('--hud-crop must be inside the normalized capture')
     space_test = None
+    audit = CycleAudit(args.game_build) if args.verify_cycle else None
+    error = None
     total = windows = 0
     try:
         if args.space_test is not None:
@@ -219,7 +320,8 @@ def main():
                 hold_seconds = 10.0 if automatic_route else PULSE_SECONDS
             keyboard = WindowsKeyboard(args.score_key or 'space')
             space_test = SpaceTest(keyboard, args.space_test, hold_seconds, auto_return=args.auto_return,
-                                   alliance=args.alliance, require_return=args.require_return, auto_cycle=args.auto_cycle)
+                                   alliance=args.alliance, require_return=args.require_return,
+                                   auto_cycle=args.auto_cycle, audit_inputs=args.verify_cycle)
             if args.auto_cycle:
                 label = 'BUMP cycle'
             elif args.auto_return:
@@ -232,14 +334,20 @@ def main():
                   else screen_images(args.screen, args.fps, args.seconds, space_test=space_test))
         with (closing(space_test) if space_test is not None else nullcontext()):
             observations = observe_frames(frames, args.fps, alliance=args.alliance, space_test=space_test,
-                                          diagnostic_frame=args.diagnostic_frame)
+                                          diagnostic_frame=args.diagnostic_frame, audit=audit, hud_crop=hud_crop)
             for row in observations:
                 print(json.dumps(row), flush=True)
                 total += 1
                 windows += row['shoot_window']
     except KeyboardInterrupt:
-        pass
-    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        if audit is not None:
+            print(json.dumps(audit.report(space_test, 'interrupted')), flush=True)
+        return
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        error = exc
+    if audit is not None:
+        print(json.dumps(audit.report(space_test, 'capture_error' if error else None)), flush=True)
+    if error is not None:
         parser.error(str(error))
     summary = f'{total} samples, {windows} scoring window samples'
     if space_test is not None:

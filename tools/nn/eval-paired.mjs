@@ -8,15 +8,17 @@ import { runGame, mulberry32 } from '../headless.mjs';
 import { START_ORDER } from '../../js/auto.js';
 import { BLUE, RED, other } from '../../js/constants.js';
 import { Policy } from '../../js/nn/policy.js';
+import { buildObs } from '../../js/nn/obs.js';
 import { ROBOT_ORDER } from '../../js/robotConfigs.js';
 import { SCORER_VARIANTS } from '../../js/opponent.js';
 import { parseBrainText } from '../../js/brainFile.js';
 import { createShiftTrace } from './shift-trace.mjs';
+import { canAskCollectionExit, collectionExit } from './collection-exit.mjs';
 
 const DEFAULT_TEAM_SIZES = [1, 3];
 const TEAM_SIZES = [1, 2, 3];
 const OPPONENTS = ['scorer', 'defense', 'hybrid'];
-const TELEOP = ['nn', ...OPPONENTS, 'tactical', ...Object.keys(SCORER_VARIANTS)];
+const TELEOP = ['nn', ...OPPONENTS, 'tactical', 'tactical-return', ...Object.keys(SCORER_VARIANTS)];
 const AUTO = ['nn', 'best'];
 const POLICY_A = 'runs/desktop-gpu-v2/policy/current.json';
 const POLICY_B = 'runs/desktop-from-ai-v1/policy/current.json';
@@ -43,9 +45,9 @@ function loadPolicy(path) {
   try {
     const bytes = fs.readFileSync(path);
     const checkpoint = JSON.parse(bytes.toString('utf8'));
-    const { info, version } = new Policy(checkpoint);
+    const { info, version, recurrent } = new Policy(checkpoint);
     return {
-      checkpoint,
+      checkpoint, recurrent,
       identity: {
         path, run: info.run ?? null, version,
         sha256: createHash('sha256').update(bytes).digest('hex'),
@@ -117,11 +119,12 @@ async function play({ alliance, slots, seed }, { checkpoint, auto, teleop, brain
   const policy = checkpoint ? new Policy(checkpoint) : null;
   // Use explicit slots for both team sizes so every robot has a recorded start and model.
   const roles = teleop.split(',');
+  const decisions = teleop === 'tactical-return' ? [] : null;
   const lineup = auto === 'nn' && teleop === 'nn' ? slots : slots.map((slot, index) => {
     if (slot.driver !== 'nn') return slot;
     const role = roles[index % 3] ?? roles[0];
     const variant = SCORER_VARIANTS[role];
-    const driver = variant ? 'scorer' : role;
+    const driver = variant ? 'scorer' : role === 'tactical-return' ? 'tactical' : role;
     const brain = variant || brainOverride ? { ...slot.brain, ...brainOverride, ...variant } : slot.brain;
     if (auto === 'best') return { ...slot, auto, driver, brain, scriptedAuto: driver === 'nn', plan: plans?.[slot.robot] };
     return driver === 'nn' ? slot : { ...slot, teleop: driver, brain };
@@ -129,8 +132,21 @@ async function play({ alliance, slots, seed }, { checkpoint, auto, teleop, brain
   const shiftTrace = traceShifts ? createShiftTrace() : null;
   const game = await runGame({ matchMode: '3v3', alliance, slots: lineup, slotPolicy: policy }, {
     seed, trace: shiftTrace?.trace, onEvent: shiftTrace?.onEvent,
+    configure: decisions && (({ units, fuel, match }) => {
+      const { ai, robot } = units.find(unit => unit.robot.alliance === alliance);
+      ai.adviseReturn = () => {
+        if (!canAskCollectionExit(robot, match)) return false;
+        const obs = buildObs(robot, { foes: ai.foes, mates: ai.mates }, match, fuel);
+        const { action } = policy.act(obs);
+        const proposed = collectionExit(action);
+        decisions.push({ teleop_s: +match.phaseTime.toFixed(3), shift: match.shiftIndex(),
+          hopper_fuel: robot.stored.length, proposed, executed: proposed, action: Array.from(action) });
+        return proposed === 'return';
+      };
+    }),
   });
   if (shiftTrace) game.shifts = shiftTrace.result();
+  if (decisions) game.collectionExit = decisions;
   const nn = game[alliance].total;
   const them = game[other(alliance)].total;
   return { nn, them, margin: nn - them, result: nn > them ? 'win' : nn < them ? 'loss' : 'tie', ...game };
@@ -230,6 +246,7 @@ async function main() {
                      recover uses Scorer with wall-stall recovery
                      pass aims at teammates and recover-pass also uses wall recovery
                      tactical stages a load before the HUB opens and blocks nearby threats
+                     tactical-return tests a checkpoint's collection exit with scripted movement
                      assign one mode per robot with --teams 2 --teleop-b route,hybrid
   --rounds N         Pairs per team size and opponent (default: 1)
   --robots LIST      Comma-separated robot pool or all (default: ${DEFAULT_ROBOTS})
@@ -258,6 +275,10 @@ async function main() {
       throw new Error(`Use a single team size matching the number of --teleop-${side} roles`);
     }
     teleop[side] = roles.join(',');
+    if (roles.includes('tactical-return') && (roles.length !== 1 || sizes.length !== 1 || sizes[0] !== 1
+        || robots.length !== 1 || robots[0] !== '4414' || auto[side] !== 'best')) {
+      throw new Error('tactical-return requires 4414, one robot per side, and scripted AUTO');
+    }
   }
   const tactical = auto.a !== 'nn' || auto.b !== 'nn' || teleop.a !== 'nn' || teleop.b !== 'nn';
   const overrides = { a: loadBrain(values['brain-a']), b: loadBrain(values['brain-b']) };
@@ -267,11 +288,16 @@ async function main() {
     if (plans[side] && auto[side] !== 'best') throw new Error(`--auto-plan-${side} requires --auto-${side} best`);
   }
   const autoPlans = { a: plans.a?.identity ?? null, b: plans.b?.identity ?? null };
-  const needsPolicy = (side) => auto[side] === 'nn' || teleop[side].split(',').includes('nn');
+  const needsPolicy = (side) => auto[side] === 'nn' || teleop[side].split(',').includes('nn') || teleop[side] === 'tactical-return';
   const pathA = values['policy-a'];
   const pathB = values['policy-b'] ?? (tactical ? pathA : POLICY_B);
   const a = needsPolicy('a') ? loadPolicy(pathA) : null;
   const b = needsPolicy('b') ? (a && pathB === pathA ? a : loadPolicy(pathB)) : null;
+  for (const [side, loaded] of Object.entries({ a, b })) {
+    if (teleop[side] === 'tactical-return' && loaded.recurrent) {
+      throw new Error('tactical-return requires an MLP for intermittent inference');
+    }
+  }
   const policies = { a: a?.identity ?? null, b: b?.identity ?? null };
   const traceShifts = values['trace-shifts'] ?? false;
   const arm = (side, policy) => ({

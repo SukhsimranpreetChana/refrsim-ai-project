@@ -8,6 +8,7 @@ import { tacticalMode } from '../../js/opponent.js';
 import { BUMPER_T, ROBOTS } from '../../js/robotConfigs.js';
 import { ACT_BIN, OBS_LAYOUT, buildObs, actionToCmd } from '../../js/nn/obs.js';
 import { Policy } from '../../js/nn/policy.js';
+import { canAskCollectionExit, collectionExit } from './collection-exit.mjs';
 
 const KEYFRAME = 3;
 const DELTA = 4;
@@ -152,16 +153,41 @@ function matchState(snapshot, alliance) {
   return match;
 }
 
+function practiceControl(rows, time, robot) {
+  let closest, error = 0.23;
+  for (const row of rows) {
+    const delta = Math.abs(row.time_s - time);
+    if (!Number.isFinite(row.time_s) || delta >= error || row.alliance !== robot.alliance || !row.focus_ok
+        || !Array.isArray(row.keys_held_at_capture) || !Array.isArray(row.keys_requested_at_capture)
+        || !Number.isFinite(row.position_x_m) || !Number.isFinite(row.position_z_m)
+        || Math.hypot(row.position_x_m - robot.pos.x, row.position_z_m - robot.pos.z) > 0.55) continue;
+    closest = row;
+    error = delta;
+  }
+  if (!closest) return null;
+  const keys = closest.keys_held_at_capture;
+  const requested = closest.keys_requested_at_capture;
+  const action = requested.includes('s') && keys.includes('s') ? 'return'
+    : ['w', 'f'].every(key => requested.includes(key) && keys.includes(key)) ? 'collect' : null;
+  return { action, keys, requested, log_s: closest.time_s, match_error_s: +error.toFixed(3) };
+}
+
 async function main() {
-  const { values: { replay, policy: file, slot, help } } = parseArgs({
+  const { values: { replay, policy: file, slot, 'practice-log': log, 'log-offset-s': offset, help } } = parseArgs({
     options: { replay: { type: 'string' }, policy: { type: 'string', default: 'js/nn/driver.json' },
-      slot: { type: 'string' }, help: { type: 'boolean' } },
+      slot: { type: 'string' }, 'practice-log': { type: 'string' }, 'log-offset-s': { type: 'string' },
+      help: { type: 'boolean' } },
   });
   if (help || !replay) {
-    console.error('Usage: node --import ./tools/node-env.mjs tools/nn/frsim-policy.mjs --replay MATCH.frcreplay [--policy POLICY.json] [--slot N]');
+    console.error('Usage: node --import ./tools/node-env.mjs tools/nn/frsim-policy.mjs --replay MATCH.frcreplay [--policy POLICY.json] [--slot N] [--practice-log RUN.jsonl --log-offset-s SECONDS]');
     if (!help) process.exitCode = 2;
     return;
   }
+  requireLayout((log === undefined) === (offset === undefined)
+    && (offset === undefined || (offset.trim() && Number.isFinite(Number(offset)))),
+  '--practice-log needs a known --log-offset-s (capture clock minus replay clock)');
+  const captures = log ? (await readFile(log, 'utf8')).replace(/^\uFEFF/, '').split(/\r?\n/)
+    .filter(line => line.trim()).map(line => JSON.parse(line)) : [];
   const [buffer, checkpoint] = await Promise.all([readFile(replay), readFile(file, 'utf8')]);
   const serialized = JSON.parse(checkpoint.replace(/^\uFEFF/, ''));
   requireLayout(serialized.format === 'rebuilt-nn-policy' && Number.isInteger(serialized.obsDim)
@@ -171,6 +197,8 @@ async function main() {
   const replayData = readReplay(buffer);
   const entry = selectRobot(replayData.roster, slot);
   requireLayout(Boolean(ROBOTS[String(entry.team)]), `Robot ${entry.team} has no local driver configuration`);
+  if (log) requireLayout(replayData.header.meta.kind === 'solo' && String(entry.team) === '4414',
+                         'A 4414 practice log must be matched to its solo 4414 replay');
   const rollout = { frames: 0, intake: 0, shoot: 0, pass: 0, outtake: 0 };
   // Keyframes omit the network's exact mechanism state and angular velocity.
   // Use the checkpoint's training mean for those channels (zero after normalization).
@@ -186,6 +214,7 @@ async function main() {
     const buttons = Array.from(logits, logit => Number(logit > 0));
     const cmd = actionToCmd(robot, [...mu, ...buttons]);
     requireLayout([...mu, ...logits].every(Number.isFinite), 'Checkpoint produced a non-finite action');
+    const practice = log ? practiceControl(captures, snap.time + Number(offset), robot) : null;
     console.log(JSON.stringify({
       replay_s: snap.time, robot: entry.team, alliance: robot.alliance, phase: snap.meta.phase,
       tactical_role: match.isAuto ? 'auto' : tacticalMode(match, robot, foes[0]),
@@ -193,6 +222,8 @@ async function main() {
       hopper_fuel: robot.stored.length, hopper_capacity: robot.maxCapacity(), field_fuel: snap.fuel.balls.length,
       own_hub_active: match.hubActive(robot.alliance), in_alliance_zone: robot.inAllianceZone(),
       score: Object.fromEntries(SIDES.map(side => [side, match.total(side)])),
+      collection_exit: { proposed: canAskCollectionExit(robot, match) ? collectionExit(mu) : null,
+        executed: practice?.action ?? null, practice },
       cmd, button_probability: Object.fromEntries(ACT_BIN.map((key, i) => [key, 1 / (1 + Math.exp(-logits[i]))])),
     }));
     rollout.frames++;
