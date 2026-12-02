@@ -78,7 +78,7 @@ export function createGame(world, settings, { onEvent = () => {}, prev = null } 
   // starting spots, alliance by alliance, in driver station order
   for (const a of [BLUE, RED]) {
     const list = entries.filter((e) => e.alliance === a).sort((x, y) => x.station - y.station);
-    assignStarts(list, { solo: entries.length === 1 }).forEach((st, k) => Object.assign(list[k], { startKey: st.start, plan: st.plan, team: st.team || null }));
+    assignStarts(list).forEach((st, k) => Object.assign(list[k], { startKey: st.start, plan: st.plan, team: st.team || null }));
   }
   const pre = fuel.stage(entries.reduce((n, e) => n + e.preload, 0));
   let k = 0;

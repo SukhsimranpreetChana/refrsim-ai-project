@@ -10,6 +10,7 @@ import { underTrench } from './nav.js';
 import { TEAM_AUTOS } from './teamAutos.js';
 import { holdOffFoes } from './rules.js';
 import { step6328 } from './auto6328.js';
+import { leavingShotZone } from './tactical4414.js';
 
 export const START_POSITIONS = {
   leftTrench: { name: 'Left Trench', fy: FIELD_W - 0.64 },
@@ -184,16 +185,16 @@ BEST_AUTOS[7769] = { start: 'rightBump', preload: 'stand', trips: [
   { out: 'bump', fx: 7.85, a: 2.6, b: 4.2, speed: 0.6, home: 'bump', shootAt: [2.7, 2.6] },
 ] };
 
-// The first pass stays on its own side of midfield. Shoot the preload while
-// leaving and unload near the BUMP so there is time to come back for another pass.
-const TACTICAL_AUTO_4414 = { start: 'rightBump', preload: 'move', trips: [
-  { out: 'bump', fx: 7.62, a: 2.40, b: 5.54, speed: 0.74, home: 'bump', shootAt: [3.09, 5.45] },
-  { out: 'bump', fx: 7.96, a: 5.55, b: 4.20, speed: 0.68, home: 'bump', shootAt: [3.09, 5.45] },
-] };
+// Lanes to and from the NEUTRAL ZONE on the right side (low fy); mirrored for the left.
+const ROUTE_FY = { trench: 0.64, bump: HUB.fy - HUB.size / 2 - BUMP.width / 2 };
 
-const SOLO_AUTO_4414 = { ...TACTICAL_AUTO_4414, trips: [
-  { ...TACTICAL_AUTO_4414.trips[0], approach: 0.6, alignSweep: true },
-  { ...TACTICAL_AUTO_4414.trips[1], fx: 7.83, b: 3.8, shootAt: [3.06, 2.55], alignSweep: true, chooseStrip: true },
+// Take the outside of the pile first. The shorter unload near the gate leaves
+// time for the center-facing sweep and a loaded return to the other BUMP.
+const TACTICAL_AUTO_4414 = { start: 'rightBump', preload: 'move', guardExit: true, trips: [
+  { out: 'bump', fx: 7.36, a: 1.80, b: 6.38, speed: 0.74, home: 'bump', shootAt: [3.55, FIELD_W - ROUTE_FY.bump],
+    approach: 0.56, flow: true, shortReturn: true, reserve: 4 },
+  { out: 'bump', fx: 8.26, a: 6.39, b: 3.42, speed: 0.68, home: 'bump', shootAt: [3.51, ROUTE_FY.bump],
+    outGate: 3.7, alignSweep: true, flow: true, shortReturn: true, shootOnExit: true },
 ] };
 
 // Starting spots for one ALLIANCE's robots, so no two start on top of each other. entries (in
@@ -202,14 +203,14 @@ const SOLO_AUTO_4414 = { ...TACTICAL_AUTO_4414, trips: [
 // starts on (another side's if that spot's taken); a 'best' plan runs mirrored if only the other
 // side is free; otherwise the nearest free spot. Custom autos start where they were drawn.
 // Returns [{ start, plan, team }] (team: the team auto to run, as a custom auto).
-export function assignStarts(entries, { solo = false } = {}) {
+export function assignStarts(entries) {
   const taken = new Set();
   const nearest = nearestSpot;
   const plans = entries.map((e) => {
     if (e.plan) return e.plan;
     const tactical = e.driver === 'tactical' || (e.scriptedAuto && e.teleop === 'tactical');
     if (entries.length !== 1 || e.robot !== '4414' || !tactical) return null;
-    return solo ? SOLO_AUTO_4414 : TACTICAL_AUTO_4414;
+    return TACTICAL_AUTO_4414;
   });
   const out = entries.map((e) => {
     const custom = getCustom(e.auto);
@@ -237,9 +238,6 @@ export function assignStarts(entries, { solo = false } = {}) {
   });
   return out;
 }
-
-// Lanes to and from the NEUTRAL ZONE on the right side (low fy); mirrored for the left
-const ROUTE_FY = { trench: 0.64, bump: HUB.fy - HUB.size / 2 - BUMP.width / 2 };
 
 export class AutoRunner {
   constructor(robot, routine, startKey, alliance, custom = null, plan = null) {
@@ -330,7 +328,7 @@ export class AutoRunner {
     const steps = [];
     // a robot too tall for the TRENCH goes over the BUMP instead
     const lane = (kind, fy) => { const k = fitsTrench(r.cfg) ? kind : 'bump'; return fy > FIELD_W / 2 ? FIELD_W - ROUTE_FY[k] : ROUTE_FY[k]; };
-    const shootAll = () => steps.push({ type: 'shoot', unload: true });
+    const shootAll = (reserve = 0) => steps.push({ type: 'shoot', unload: true, reserve });
     if (plan.preload === 'stand') steps.push({ type: 'shoot', timeout: 1.5 });
     let first = plan.preload !== 'stand';
     for (const trip of plan.trips) {
@@ -346,12 +344,17 @@ export class AutoRunner {
       }
       const fx = Math.min(trip.fx, maxFx);
       const outY = lane(trip.out, trip.a), homeY = lane(trip.home, trip.b);
-      steps.push({ type: 'drive', pts: [[3.1, outY], [5.9, outY], [fx - (trip.approach ?? 0.35), trip.a]], intake: true, shoot: first ? 'hub' : false, speed: 1.0 });
+      const flow = !!trip.flow;
+      const out = [[trip.outGate ?? 3.1, outY], [5.9, outY], [fx - (trip.approach ?? 0.35), trip.a]];
+      steps.push({ type: 'drive', pts: out, intake: true, shoot: first || trip.shootOnExit ? 'hub' : false, speed: 1.0, flow });
       first = false;
       steps.push({ type: 'drive', pts: [[fx, trip.a], [fx, trip.b]], intake: true, speed: trip.speed,
-        face: trip.alignSweep ? Math.sign(trip.b - trip.a) * Math.PI / 2 : undefined, chooseStrip: trip.chooseStrip });
-      steps.push({ type: 'drive', pts: [[6.0, homeY], [3.2, homeY], trip.shootAt], intake: small, shoot: 'hub', speed: 1.0 });
-      shootAll();
+        face: trip.alignSweep ? Math.sign(trip.b - trip.a) * Math.PI / 2 : undefined, chooseStrip: trip.chooseStrip, flow });
+      const back = [[6.0, homeY]];
+      if (!trip.shortReturn) back.push([3.2, homeY]);
+      back.push(trip.shootAt);
+      steps.push({ type: 'drive', pts: back, intake: small, shoot: 'hub', speed: 1.0, flow });
+      shootAll(trip.reserve);
     }
     return steps;
   }
@@ -471,7 +474,7 @@ export class AutoRunner {
       if (/range/.test(r.status)) cmd.vx = (this.alliance === 'blue' ? -1 : 1) * 1.2;
       // (a team auto's held shot sits out its time, intaking if it says so: 604's)
       if (s.intake) cmd.intake = true;
-      if ((r.stored.length === 0 && !s.hold) || this.stepT > s.timeout) next();
+      if ((r.stored.length <= (s.reserve ?? 0) && !s.hold) || this.stepT > s.timeout) next();
       return;
     }
     if (s.type === 'wait') {
@@ -575,6 +578,7 @@ export class AutoRunner {
       }
       // 'hub' = shoot on the move only once back in our ALLIANCE ZONE (don't pass the FUEL away)
       cmd.shoot = s.shoot === 'hub' ? r.lastInZone : !!s.shoot;
+      if (this.plan?.guardExit && cmd.shoot && leavingShotZone(r)) cmd.shoot = false;
       // (a team auto whose flywheel runs only where its code runs it: up to the HUB shot on the way
       // to a point that says so, 1114's AimShooterHub; not aiming otherwise, their ShooterStop)
       if (s.spinPts) cmd.spin = cmd.prespin = !!s.pts[Math.min(this.pi, n - 1)][3];

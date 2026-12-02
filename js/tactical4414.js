@@ -3,6 +3,15 @@ import { Field } from './field.js';
 import { obstacleAt, towerRect, underTrench } from './nav.js';
 import { clamp } from './util.js';
 
+// Stop feeding before an outbound crossing. A ball already in the mechanism
+// takes time to leave the wheels even when the shoot command has been released.
+export function leavingShotZone(robot) {
+  const s = robot.alliance === BLUE ? 1 : -1;
+  const outward = Math.max(s * robot.cmd.vx, s * robot.vel.x);
+  const edge = robot.pos.x + s * (0.23 * outward - robot.halfL + 0.08);
+  return outward > 0.35 && !Field.inAllianceZone(robot.alliance, edge);
+}
+
 // Return via an opening that the loaded robot can actually cross. Compare travel to
 // the lane entrance and count the time lost slowing down and settling on a BUMP.
 export function returnLane(robot, nav, home, canTrench) {
@@ -22,6 +31,26 @@ export function returnLane(robot, nav, home, canTrench) {
       : nav.distance(x, z, home.x, lane);
     const cost = dist + (trench ? 0 : 1.15);
     if (Number.isFinite(cost) && (!best || cost < best.cost)) best = { x: home.x, z: lane, cost, trench };
+  }
+  return best;
+}
+
+// Price an aligned crossing against the best route around the arm. Keep the
+// entry and exit clear of the arm by a bumper length before asking for a turn.
+export function trenchLeg(robot, nav, tallNav, goal, others) {
+  const hubX = Field.hubCenter(robot.alliance).x;
+  const { x, z } = robot.pos;
+  const span = TRENCH.depth / 2 + robot.halfL + 0.39;
+  const side = Math.sign(x - hubX);
+  if (side * (goal.x - hubX) > -span || Math.abs(x - hubX) < span - 0.15 || Math.abs(x - hubX) > 3.9) return null;
+  const nearX = hubX + side * span, farX = hubX - side * span;
+  const lane = HALF_W - TRENCH.clearWidth / 2;
+  let best = null, bound = tallNav.distance(x, z, goal.x, goal.z) + 1.45;
+  for (const lz of [lane, -lane]) {
+    if (others.some(o => Math.abs(o.pos.x - hubX) < span + 0.65 && Math.abs(o.pos.z - lz) < 0.95)) continue;
+    if (!nav.los(nearX, lz, farX, lz)) continue;
+    const cost = nav.distance(x, z, nearX, lz) + 2 * span + nav.distance(farX, lz, goal.x, goal.z);
+    if (cost < bound) { best = { nearX, farX, z: lz }; bound = cost; }
   }
   return best;
 }

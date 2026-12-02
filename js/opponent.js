@@ -15,7 +15,7 @@ import { towerProtected, PIN_RESET } from './rules.js';
 import { clamp, wrapAngle, rand } from './util.js';
 import { TRAINED_BRAIN } from './trainedBrain.js';
 import { fitsTrench } from './robotConfigs.js';
-import { fuelBite, returnLane, towerPickup, wallPickup } from './tactical4414.js';
+import { fuelBite, returnLane, towerPickup, wallPickup, trenchLeg, leavingShotZone } from './tactical4414.js';
 
 const ROUTE_CANDIDATES = 8;
 
@@ -137,8 +137,9 @@ export class OpponentAI {
     // routes with the TRENCH open, and without it for when a load bulging the net (or a raised
     // lid) makes the robot too tall to get under the arm
     const navR = Math.min(robot.halfL, robot.halfW) + 0.07;
-    this.navFit = new NavGrid(navR, { trench: fitsTrench(robot.cfg) });
-    this.navTall = fitsTrench(robot.cfg) ? new NavGrid(navR, { trench: false }) : this.navFit;
+    const hubMargin = this.tactical4414 ? 0.12 : 0;
+    this.navFit = new NavGrid(navR, { trench: fitsTrench(robot.cfg), hubMargin });
+    this.navTall = fitsTrench(robot.cfg) ? new NavGrid(navR, { trench: false, hubMargin }) : this.navFit;
     this.nav = this.navFit;
     this.state = 'collect';
     this.mode = 'score';
@@ -259,6 +260,7 @@ export class OpponentAI {
     if (this.mode === 'defend') this._defend(dt);
     else { this._score(dt); this._yieldToFoes(); this.wasShooting = this.state === 'score' && cmd.shoot; }
     this._smooth(dt);
+    if (this.tactical4414 && cmd.shoot && leavingShotZone(r)) cmd.shoot = false;
     // a physical robot whose ball path can lock up where its code can't see it (341's zipper):
     // nothing coming out, its driver lets go of the trigger for a moment and presses it again
     if (r.phys?.letGo?.()) { cmd.shoot = false; cmd.pass = false; }
@@ -397,16 +399,30 @@ export class OpponentAI {
     const r = this.robot, cmd = r.cmd, d = r.cfg.drive;
     this.replanT -= this.dt;
     const nav = this._canTrench() ? this.navFit : this.navTall;
-    if (nav !== this.nav) { this.nav = nav; this.path = null; }
+    if (nav !== this.nav) { this.nav = nav; this.path = null; this.trench = null; }
+    if (this.trench && Math.sign(this.trench.farX - this.trench.nearX) * (r.pos.x - this.trench.farX) >= -0.16) {
+      this.trench = null;
+      this.path = null;
+    }
     if (!this.path || !this.goal || this.replanT <= 0 || Math.hypot(this.goal.x - x, this.goal.z - z) > 0.3) {
       const near = avoid ? this.others.filter((P) => Math.hypot(P.pos.x - r.pos.x, P.pos.z - r.pos.z) < 5) : [];
       const circles = near.length ? near.map((P) => ({ x: P.pos.x, z: P.pos.z, r: Math.max(P.halfL, P.halfW) + 0.1 })) : null;
-      this.path = this.nav.plan(r.pos.x, r.pos.z, x, z, circles);
+      if (!this.trench && this.tactical4414 && nav === this.navFit && r.stored.length < 30) {
+        this.trench = trenchLeg(r, nav, this.navTall, { x, z }, this.others);
+      }
+      if (this.trench) {
+        const t = this.trench, heading = Math.round(r.yaw / Math.PI) * Math.PI;
+        const passed = Math.sign(t.farX - t.nearX) * (r.pos.x - t.nearX) > 0;
+        const linedUp = Math.abs(r.pos.z - t.z) < 0.14 && Math.abs(wrapAngle(heading - r.yaw)) < 0.24;
+        const first = passed || linedUp ? [] : this.nav.plan(r.pos.x, r.pos.z, t.nearX, t.z, circles);
+        if (first.length) first.at(-1).trench = 'entry';
+        this.path = [...first, { x: t.farX, z: t.z, trench: 'exit' }, ...this.nav.plan(t.farX, t.z, x, z, circles)];
+      } else this.path = this.nav.plan(r.pos.x, r.pos.z, x, z, circles);
       this.goal = { x, z };
       this.replanT = 0.3;
     }
     const path = this.path;
-    while (path.length > 1 && Math.hypot(path[0].x - r.pos.x, path[0].z - r.pos.z) < 0.35) path.shift();
+    while (path.length > 1 && !path[0].trench && Math.hypot(path[0].x - r.pos.x, path[0].z - r.pos.z) < 0.35) path.shift();
     const next = path[0];
     let remain = Math.hypot(next.x - r.pos.x, next.z - r.pos.z);
     for (let k = 0; k + 1 < path.length; k++) remain += Math.hypot(path[k + 1].x - path[k].x, path[k + 1].z - path[k].z);
@@ -430,6 +446,13 @@ export class OpponentAI {
       }
     }
     cmd.vx = vx; cmd.vz = vz;
+    if (next.trench && (next.trench === 'exit' || Math.hypot(dx, dz) < 0.85)) {
+      const heading = Math.round(r.yaw / Math.PI) * Math.PI;
+      cmd.omega = clamp(5 * wrapAngle(heading - r.yaw), -d.maxOmega, d.maxOmega);
+      cmd.vz = clamp(5 * dz, -1.0, 1.0);
+      if (next.trench === 'entry') { cmd.vx = clamp(5 * dx, -1.1, 1.1); this.replanT = 0; }
+      return remain;
+    }
     let heading = null;
     if (face === 'travel') { if (sp > 0.3) heading = Math.atan2(-vz, vx); }
     else if (typeof face === 'number') heading = face;
@@ -572,6 +595,7 @@ export class OpponentAI {
     const openingShot = !active && this._openingShot(untilActive, stored);
     const closingShot = !active && this._closingShot(stored);
     const canShoot = active || openingShot || closingShot || this._inGrace();
+    if (this.tactical4414 && B.shuttle < 0.5 && this._stockpile4414(canShoot, untilActive, stored)) return;
     // off shift: feed our zone until it's time to load the hopper and head in
 /* FRSIM_V6_EXPERIMENT_A */
     let stageSlack = B.stageMargin;
@@ -791,6 +815,66 @@ export class OpponentAI {
     return Math.abs(p.z + (q.z - p.z) * t) > HUB.size / 2 + 0.55;
   }
 
+  _stockpile4414(canShoot, untilActive, stored) {
+    const r = this.robot, shift = this.match.shiftIndex();
+    const side = this.own === BLUE ? 1 : -1;
+    const line = Field.allianceLineX(this.own);
+    const x = line + side * 2.0;
+    let p = this.stockpileRun;
+    if (!p) {
+      const batch = Math.min(38, stored - 12);
+      if (canShoot || this.stockpileShift === shift || r.lastInZone || batch < 22 || untilActive < 11) return false;
+      if (this._zoneFuel() >= 80) return false;
+      let best = null, value = -Infinity;
+      for (const z of [2.21, -2.21]) {
+        const walk = Math.hypot(r.pos.x - x, r.pos.z - z);
+        if (this.foes.some(f => Math.hypot(f.pos.x - x, f.pos.z - z) < 1.55)) continue;
+        const supply = this.fuel.balls.filter(b => b.state === 'field' && !b.held && !b.inFlight && !b.hubFresh && b.pos.y < 0.3
+          && side * (b.pos.x - line) > 0.1 && Math.hypot(b.pos.x - x, b.pos.z - z) < 3.15).length;
+        const refill = Math.max(0, this.maxLoad - (stored - batch)) / Math.max(6.5, this.rate);
+        const needed = 4 + walk / 2.2 + batch / (0.77 * r.cfg.shooter.bps) + refill;
+        if (supply < batch + 12 || untilActive < needed) continue;
+        const cost = Math.min(supply, 120) - 12 * walk;
+        if (cost > value) { best = { x, z, batch }; value = cost; }
+      }
+      if (!best) return false;
+      p = this.stockpileRun = { ...best, start: r.stats.passes, last: r.stats.passes, progress: this.t, started: false };
+      this.stockpileShift = shift;
+      this.path = this.ball = this.bite = null;
+    }
+    if (r.stats.passes !== p.last) { p.last = r.stats.passes; p.progress = this.t; }
+    const left = p.batch - (r.stats.passes - p.start);
+    const jammed = p.started && this.t - p.progress > 1.4;
+    if (canShoot || left <= 0 || stored <= 10 || r.lastInZone || untilActive < 7 || jammed) {
+      this.stockpileRun = null;
+      this.state = 'collect';
+      this.path = this.ball = this.bite = null;
+      return false;
+    }
+    const target = { x: side * (-HALF_L + 1.95), z: p.z };
+    const near = Math.hypot(p.x - r.pos.x, p.z - r.pos.z) <= 0.37;
+    if (!near && !p.started) {
+      this._drive(p.x, p.z, { speed: 0.75, avoid: true, face: null, arrive: 0.08 });
+      this.label = 'Setting up a stockpile pass';
+      return true;
+    }
+    // Park in the side lane. Release only with a clear trajectory and after braking.
+    const s = Math.sign(p.z);
+    if (!this._passClear(r.pos, target) || s * r.pos.z < 1.75) {
+      this.stockpileRun = null;
+      this.path = null;
+      return false;
+    }
+    r.passTarget = target;
+    r.cmd.prespin = r.cmd.warmup = true;
+    if (Math.hypot(r.vel.x, r.vel.z) < 0.45) {
+      if (!p.started) { p.started = true; p.progress = this.t; }
+      r.cmd.pass = true;
+    }
+    this.label = `Stockpiling FUEL (${left} left)`;
+    return true;
+  }
+
   _feed4414(dt, timeForPass) {
     const r = this.robot, stored = r.stored.length;
     const target = this.passDump?.target ?? this._dropPoint();
@@ -960,6 +1044,7 @@ export class OpponentAI {
     const around = (i, j) => { let n = 0; for (let a = -1; a <= 1; a++) for (let c = -1; c <= 1; c++) n += bins.get((i + a) * 1000 + j + c) || 0; return n; };
     const inOwn = (b) => Field.inAllianceZone(this.own, b.pos.x);
     const sparse = this._zoneFuel() < B.zoneMin;
+    const stocked = this.tactical4414 && active && r.lastInZone && this._zoneFuel() >= 24;
     const room = Math.max(1, this.maxLoad - r.stored.length);
     const f = r.forward();
     const shortlist = B.__routeFuel === true ? new Map() : null;
@@ -988,7 +1073,7 @@ export class OpponentAI {
         gain *= Math.max(0.2, 1 + 0.4 * (B.ownZone + (active ? B.stockpile : 0)));
       } else {
         // it has to come back into our zone before any of this scores
-        dist += Math.abs(p.x - lineX) * 0.5;
+        dist += Math.abs(p.x - lineX) * 0.5 + (stocked ? 2.6 : 0);
       }
       const c = Math.max(0.2, dist) / gain;
       if (c < bc) { bc = c; best = b; }
@@ -1037,7 +1122,7 @@ export class OpponentAI {
     if (r.loadNearTrench()) this.tallHold = true;
     else if (r.loadTop < TRENCH.clearHeight - 0.08) this.tallHold = false;
     const wedge = near && (this.tallHold || r.deployRaisesTop);
-    return this.intakeDown && this._hasRoom() && !wedge && !this._foeAhead() && !this._hubFuelNear();
+    return this.intakeDown && this._hasRoom() && !wedge && !this.trench && !this._foeAhead() && !this._hubFuelNear();
   }
 
   _collect(dt, feed = false) {

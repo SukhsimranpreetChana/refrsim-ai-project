@@ -105,14 +105,16 @@ export const underTrench = (x, z, margin = 0) => TRENCH_OPENINGS.some((o) => Mat
 
 export class NavGrid {
   // trench: false for a robot that doesn't fit under the TRENCH (it has to use the BUMPS)
-  constructor(radius, { trench = true } = {}) {
+  constructor(radius, { trench = true, hubMargin = 0 } = {}) {
     this.r = radius;
     this.blocked = new Uint8Array(NX * NZ);
     for (let i = 0; i < NX; i++) {
       for (let j = 0; j < NZ; j++) {
         const x = -HALF_L + (i + 0.5) * CELL, z = -HALF_W + (j + 0.5) * CELL;
         const underArm = !trench && TRENCH_OPENINGS.some((o) => Math.abs(x - o.x) < o.hx + radius && Math.abs(z - o.z) < o.hz + radius);
-        this.blocked[i * NZ + j] = underArm || obstacleAt(x, z, radius) ? 1 : 0;
+        const hubTurn = hubMargin > 0 && OBSTACLES.some(o => o.kind === 'hub'
+          && Math.abs(x - o.x) < o.hx + radius + hubMargin && Math.abs(z - o.z) < o.hz + radius + hubMargin);
+        this.blocked[i * NZ + j] = underArm || hubTurn || obstacleAt(x, z, radius) ? 1 : 0;
       }
     }
     this.g = new Float32Array(NX * NZ);
