@@ -23,7 +23,7 @@ export const OPP_STRATEGIES = {
   scorer: { name: 'Scorer', desc: 'Runs its own cycles: collects FUEL, stages when its HUB is inactive and shoots on the move when it is active.' },
   defense: { name: 'Defense', desc: 'Blocks your path to your HUB and pushes you while you shoot. Backs off before a 3 s PIN (G418).' },
   hybrid: { name: 'Hybrid', desc: 'Shift-aware: plays defense while only your HUB is active and scores whenever its own HUB is active.' },
-  tactical: { name: 'Tactical Hybrid', desc: 'Scores while its HUB is active, defends on the other alliance’s active shifts, and reroutes out of wall stalls.' },
+  tactical: { name: 'Tactical Hybrid', desc: 'Collects a load before its HUB opens. Blocks a nearby loaded opponent when there is time to get back, and reroutes out of wall stalls.' },
   nn: { name: 'Neural net', desc: 'The neural-network driver trained with tools/nn/train.py (js/nn/driver.json). It drives the whole match, AUTO included.' },
 };
 export const OPP_ORDER = ['off', 'scorer', 'defense', 'hybrid', 'nn'];
@@ -95,6 +95,17 @@ export function hybridMode(match, alliance, foeAlliance, canDefend = true) {
   return defending ? 'defend' : 'score';
 }
 
+export function tacticalMode(match, robot, foe, capacity = robot.maxCapacity(), speed = robot.cfg.drive.maxSpeed) {
+  const { alliance, pos, stored } = robot;
+  if (hybridMode(match, alliance, foe?.alliance) === 'score') return 'score';
+  if (stored.length < 0.75 * capacity || foe.stored.length < 4) return 'score';
+  if (Math.hypot(foe.pos.x - pos.x, foe.pos.z - pos.z) > 2.5) return 'score';
+  const side = alliance === BLUE ? -1 : 1;
+  const toZone = Math.max(0, side * (Field.allianceLineX(alliance) - pos.x) + 0.9);
+  const timeToReturn = toZone / (0.55 * speed) + 4;
+  return (match.hubNextChange(alliance) ?? 0) > timeToReturn ? 'defend' : 'score';
+}
+
 export class OpponentAI {
   // foes: the other alliance's robots (foe: just one); mates: the rest of its own alliance.
   // this.foe is the opponent it's paying attention to right now: the one it defends, or else
@@ -119,7 +130,7 @@ export class OpponentAI {
     this.skillKey = skill;
     this.skill = OPP_SKILLS[skill] || OPP_SKILLS.regional;
     this.brain = brainFor(skill, brain);
-    if (this.tactical) Object.assign(this.brain, SCORER_VARIANTS['recover-pass'], { hybridLoad: 0 });
+    if (this.tactical) Object.assign(this.brain, SCORER_VARIANTS['recover-pass']);
     // routes with the TRENCH open, and without it for when a load bulging the net (or a raised
     // lid) makes the robot too tall to get under the arm
     const navR = Math.min(robot.halfL, robot.halfW) + 0.07;
@@ -200,7 +211,8 @@ export class OpponentAI {
     // mode selection (with nobody to defend against, everyone scores)
     if (!F) this.mode = 'score';
     else if (this.strategy === 'defense') this.mode = 'defend';
-    else if (this.strategy === 'hybrid' || this.tactical) {
+    else if (this.tactical) this.mode = tacticalMode(m, r, F, this.maxLoad, r.cfg.drive.maxSpeed * this.skill.speed);
+    else if (this.strategy === 'hybrid') {
       const loaded = r.stored.length >= this.brain.hybridLoad * this.maxLoad;
       this.mode = hybridMode(m, this.own, F.alliance, loaded && !this._inGrace());
     } else this.mode = 'score';
@@ -490,11 +502,11 @@ export class OpponentAI {
     const canShoot = active || this._inGrace();
     // off shift: feed our zone until it's time to load the hopper and head in
 /* FRSIM_V6_EXPERIMENT_A */
-    // Opt-in load-aware staging: preserve the full original logic for ordinary brains.
-    // Less waiting when partially loaded; a bit more slack when defended.
-    const stageSlack = B.__v6 === true
-      ? Math.min(B.stageMargin, 0.35 + 0.8 * Math.min(1, stored / Math.max(1, cap)) + (this.foes.length ? 0.25 : 0))
-      : B.stageMargin;
+    let stageSlack = B.stageMargin;
+    if (this.tactical) stageSlack = Math.max(stageSlack, 3);
+    else if (B.__v6 === true) {
+      stageSlack = Math.min(B.stageMargin, 0.35 + 0.8 * Math.min(1, stored / Math.max(1, cap)) + (this.foes.length ? 0.25 : 0));
+    }
     const loadTime = Math.max(0, cap - stored) / Math.max(0.8, this.rate);
     const feed = B.shuttle >= 0.5 && !canShoot && untilActive > travel + loadTime + stageSlack;
 
@@ -506,6 +518,7 @@ export class OpponentAI {
         if (this.state !== 'feed') { this.state = 'feed'; this.path = null; this.ball = null; }
       } else if (this.state === 'feed') {
         this.state = 'collect'; this.collectT = 0; this.path = null; this.ball = null; // load up
+        if (this.tactical) this.passing = false;
       } else if (this.state === 'collect') {
         // Fill the hopper all the way before a trip (it's full when the intake stalls against the
         // load). It heads in with less only when time runs short: while our HUB is active, at the

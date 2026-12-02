@@ -1,4 +1,4 @@
-import { BLUE, RED, PHYSICS_DT } from '../../js/constants.js';
+import { BLUE, RED, PHYSICS_DT, TIMING } from '../../js/constants.js';
 
 // Score events may arrive during frame processing, after the physics trace.
 // Credit endgame FUEL scored during settle to the last shift.
@@ -13,10 +13,11 @@ export function createShiftTrace() {
       if (index < 0 && !match.isAuto && match.phase !== 'autoGap') return;
       const shift = index < 0 ? null : shifts[index] ??= {
         name: match.shiftName(),
-        [BLUE]: { active: match.hubActive(BLUE), fuel: 0 },
-        [RED]: { active: match.hubActive(RED), fuel: 0 },
+        [BLUE]: { active: match.hubActive(BLUE), fuel: 0, openingFuel: 0 },
+        [RED]: { active: match.hubActive(RED), fuel: 0, openingFuel: 0 },
         robots: game.units.map(({ robot, entry }) => ({
           robot: robot.cfg.key, alliance: robot.alliance, station: entry.station + 1,
+          hopperAtStart: robot.stored.length, startsInZone: robot.inAllianceZone(),
           pickups: 0, shots: 0, passes: 0, shooting: 0, loadedOutside: 0,
         })),
       };
@@ -41,8 +42,12 @@ export function createShiftTrace() {
     },
     onEvent(type, { alliance, pts }) {
       if (type !== 'score') return;
-      const shift = match?.phase === 'post' ? shifts.at(-1) : shifts[match?.shiftIndex()];
-      if (shift) shift[alliance].fuel += pts;
+      const index = match?.shiftIndex();
+      const shift = match?.phase === 'post' ? shifts.at(-1) : shifts[index];
+      if (!shift) return;
+      shift[alliance].fuel += pts;
+      const start = index > 0 ? TIMING.transition + (index - 1) * TIMING.shift : 0;
+      if (match.isTeleop && match.phaseTime - start < 5) shift[alliance].openingFuel += pts;
     },
     result() {
       const seconds = (ticks) => +(ticks * PHYSICS_DT).toFixed(2);

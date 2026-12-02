@@ -322,22 +322,22 @@ AUTO and TELEOP using the game's pose, hopper, FUEL, and robot observations.
 
 For a stronger baseline, choose **Tactical Hybrid (watch)** in the same
 menu, **Champs** for **Its AI skill**, and **Best for this robot** for the AUTO
-routine. The tactical controller uses the chassis's opening routine,
-reserves HUB shots for active shifts, navigates around field obstacles,
-and switches to defense during the opposing alliance's scoring shifts.
-Compare it against a saved checkpoint with paired seeds and opponents.
+routine. The tactical controller shuttles FUEL into its zone early in an
+inactive shift, then leaves time to collect its next load and get home. It
+defends a nearby loaded opponent when it has a reserve and time to return.
+It also uses wall recovery. Compare it with Scorer on paired seeds and
+opponents.
 
 ```powershell
-$policy = 'runs/desktop-from-ai-v1/policy/current.json'
-node --import ./tools/node-env.mjs tools/nn/eval-paired.mjs --policy-a $policy --auto-b best --teleop-b tactical --robots 4414 --teams 1 --opponents 'scorer,hybrid' --rounds 3 --seed 59001 --trace-shifts --out runs/4414-tactical-hybrid.jsonl
+node --import ./tools/node-env.mjs tools/nn/eval-paired.mjs --auto-a best --auto-b best --teleop-a scorer --teleop-b tactical --robots 4414 --teams 1 --opponents 'scorer,hybrid' --rounds 2 --seed 62107 --trace-shifts --out runs/4414-shift-prep.jsonl
 ```
 
 Use a saved FRSim match to inspect the same checkpoint's decisions on actual
 FRSim positions, hopper counts, field FUEL, and HUB states. The replay runner
 uses the project's observation builder and produces world-frame velocity,
 rotation, and button decisions at each recorded keyframe. The
-`tactical_role` field records the hybrid controller's role choice from the
-same HUB and shift state.
+`tactical_role` field records the tactical controller's role choice from
+the recorded robot positions, hopper loads, and HUB schedule.
 
 ```powershell
 $policy = 'runs/desktop-from-ai-v1/policy/current.json'
@@ -540,6 +540,9 @@ TELEOP scoring periods for each opponent. The JSONL records each robot's
 pickups, passes, shots excluding passes, and time spent requesting a shot
 or carrying FUEL outside its alliance zone while its HUB is active. FUEL
 credited during the final scoring settle is included in END GAME.
+Each robot's trace includes `hopperAtStart` and `startsInZone` at each
+shift change. The alliance's `openingFuel` counts FUEL scored in the first
+five seconds of that shift.
 
 ```powershell
 node --import ./tools/node-env.mjs tools/nn/eval-paired.mjs --auto-a best --auto-b best --teleop-a recover-pass --teleop-b recover-pass --robots 4414,4946 --teams 2 --opponents scorer --rounds 6 --seed 46001 --trace-shifts --out runs/tactical-2v2-shifts-46001.jsonl

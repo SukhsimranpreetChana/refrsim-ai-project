@@ -229,7 +229,7 @@ async function main() {
                      route uses Scorer with route-aware FUEL selection
                      recover uses Scorer with wall-stall recovery
                      pass aims at teammates and recover-pass also uses wall recovery
-                     tactical uses Hybrid with active-HUB shots and wall recovery
+                     tactical stages a load before the HUB opens and blocks nearby threats
                      assign one mode per robot with --teams 2 --teleop-b route,hybrid
   --rounds N         Pairs per team size and opponent (default: 1)
   --robots LIST      Comma-separated robot pool or all (default: ${DEFAULT_ROBOTS})
