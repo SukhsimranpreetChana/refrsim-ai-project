@@ -320,10 +320,24 @@ entry for the local run you trained. The menu lists each run that has
 `runs/<name>/policy/current.json`. Start a match and the checkpoint drives
 AUTO and TELEOP using the game's pose, hopper, FUEL, and robot observations.
 
+For a stronger baseline, choose **Tactical Hybrid (watch)** in the same
+menu, **Champs** for **Its AI skill**, and **Best for this robot** for the AUTO
+routine. The tactical controller uses the chassis's opening routine,
+reserves HUB shots for active shifts, navigates around field obstacles,
+and switches to defense during the opposing alliance's scoring shifts.
+Compare it against a saved checkpoint with paired seeds and opponents.
+
+```powershell
+$policy = 'runs/desktop-from-ai-v1/policy/current.json'
+node --import ./tools/node-env.mjs tools/nn/eval-paired.mjs --policy-a $policy --auto-b best --teleop-b tactical --robots 4414 --teams 1 --opponents 'scorer,hybrid' --rounds 3 --seed 59001 --trace-shifts --out runs/4414-tactical-hybrid.jsonl
+```
+
 Use a saved FRSim match to inspect the same checkpoint's decisions on actual
 FRSim positions, hopper counts, field FUEL, and HUB states. The replay runner
 uses the project's observation builder and produces world-frame velocity,
-rotation, and button decisions at each recorded keyframe.
+rotation, and button decisions at each recorded keyframe. The
+`tactical_role` field records the hybrid controller's role choice from the
+same HUB and shift state.
 
 ```powershell
 $policy = 'runs/desktop-from-ai-v1/policy/current.json'

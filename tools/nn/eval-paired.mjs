@@ -16,7 +16,7 @@ import { createShiftTrace } from './shift-trace.mjs';
 const DEFAULT_TEAM_SIZES = [1, 3];
 const TEAM_SIZES = [1, 2, 3];
 const OPPONENTS = ['scorer', 'defense', 'hybrid'];
-const TELEOP = ['nn', ...OPPONENTS, ...Object.keys(SCORER_VARIANTS)];
+const TELEOP = ['nn', ...OPPONENTS, 'tactical', ...Object.keys(SCORER_VARIANTS)];
 const AUTO = ['nn', 'best'];
 const POLICY_A = 'runs/desktop-gpu-v2/policy/current.json';
 const POLICY_B = 'runs/desktop-from-ai-v1/policy/current.json';
@@ -229,6 +229,7 @@ async function main() {
                      route uses Scorer with route-aware FUEL selection
                      recover uses Scorer with wall-stall recovery
                      pass aims at teammates and recover-pass also uses wall recovery
+                     tactical uses Hybrid with active-HUB shots and wall recovery
                      assign one mode per robot with --teams 2 --teleop-b route,hybrid
   --rounds N         Pairs per team size and opponent (default: 1)
   --robots LIST      Comma-separated robot pool or all (default: ${DEFAULT_ROBOTS})

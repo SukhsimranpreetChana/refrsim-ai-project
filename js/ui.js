@@ -95,8 +95,11 @@ const OPT = {
   role: opt('role', 'Your role', [['score', 'Score (win the match)'], ['defense', 'Defense drill']], (s) => (s.role === 'defense'
     ? 'The AI plays Scorer and your goal is to hold its score down (fouls you commit count as its points).'
     : 'Score more than the other alliance.')),
-  driver: opt('driver', 'Your robot driven by', [['human', 'You'], ['scorer', 'AI Scorer (watch)'], ['defense', 'AI Defense (watch)'], ['hybrid', 'AI Hybrid (watch)'], ['nn', 'Neural net (watch)']],
-    'Watch mode: an AI drives your robot in TELEOP (AUTO still runs your auto routine; the neural net drives AUTO too).'),
+  driver: opt('driver', 'Your robot driven by', [
+    ['human', 'You'], ['scorer', 'AI Scorer (watch)'], ['defense', 'AI Defense (watch)'],
+    ['hybrid', 'AI Hybrid (watch)'], ['tactical', 'Tactical Hybrid (watch)'], ['nn', 'Neural net (watch)'],
+  ], (s) => s.driver === 'tactical' ? OPP_STRATEGIES.tactical.desc
+    : 'Watch mode: an AI drives your robot in TELEOP. The neural net drives AUTO too.'),
   driverSkill: opt('driverSkill', 'Its AI skill', SKILL_ORDER.map((k) => [k, OPP_SKILLS[k].name]), (s) => 'Only used in watch mode. ' + OPP_SKILLS[s.driverSkill].desc),
   hp: opt('hp', 'Your human player', [['auto', 'Auto-throw when HUB active'], ['manual', 'Manual (X / Y)']], 'The human player at your OUTPOST: it throws FUEL by itself whenever your HUB is active, or you throw it yourself.'),
   climber: opt('climber', 'Climber add-on', [['none', 'None (as built)'], ['l1', 'Level 1 hook'], ['l3', 'Level 1-3 climber']], '971, 1678 and 341 climb Level 1 as built. Add a hypothetical climber to your robot to try the TOWER. You raise and lower it with A / C: raised with your back at the TOWER, its hooks catch the RUNG, and lowering it climbs.'),

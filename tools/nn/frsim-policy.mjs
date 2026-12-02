@@ -4,6 +4,7 @@ import { parseArgs } from 'node:util';
 import { BLUE, RED, TIMING } from '../../js/constants.js';
 import { Field } from '../../js/field.js';
 import { Match } from '../../js/match.js';
+import { hybridMode } from '../../js/opponent.js';
 import { BUMPER_T, ROBOTS } from '../../js/robotConfigs.js';
 import { ACT_BIN, OBS_LAYOUT, buildObs, actionToCmd } from '../../js/nn/obs.js';
 import { Policy } from '../../js/nn/policy.js';
@@ -187,6 +188,7 @@ async function main() {
     requireLayout([...mu, ...logits].every(Number.isFinite), 'Checkpoint produced a non-finite action');
     console.log(JSON.stringify({
       replay_s: snap.time, robot: entry.team, alliance: robot.alliance, phase: snap.meta.phase,
+      tactical_role: match.isAuto ? 'auto' : hybridMode(match, robot.alliance, foes[0]?.alliance),
       position_m: robot.pos, yaw_rad: robot.yaw, velocity_mps: robot.vel,
       hopper_fuel: robot.stored.length, hopper_capacity: robot.maxCapacity(), field_fuel: snap.fuel.balls.length,
       own_hub_active: match.hubActive(robot.alliance), in_alliance_zone: robot.inAllianceZone(),

@@ -23,6 +23,7 @@ export const OPP_STRATEGIES = {
   scorer: { name: 'Scorer', desc: 'Runs its own cycles: collects FUEL, stages when its HUB is inactive and shoots on the move when it is active.' },
   defense: { name: 'Defense', desc: 'Blocks your path to your HUB and pushes you while you shoot. Backs off before a 3 s PIN (G418).' },
   hybrid: { name: 'Hybrid', desc: 'Shift-aware: plays defense while only your HUB is active and scores whenever its own HUB is active.' },
+  tactical: { name: 'Tactical Hybrid', desc: 'Scores while its HUB is active, defends on the other alliance’s active shifts, and reroutes out of wall stalls.' },
   nn: { name: 'Neural net', desc: 'The neural-network driver trained with tools/nn/train.py (js/nn/driver.json). It drives the whole match, AUTO included.' },
 };
 export const OPP_ORDER = ['off', 'scorer', 'defense', 'hybrid', 'nn'];
@@ -87,6 +88,13 @@ export function opponentAuto(strategy) {
   return strategy === 'defense' ? { routine: 'defendStage', start: 'rightBump' } : { routine: 'best', start: 'rightTrench' };
 }
 
+export function hybridMode(match, alliance, foeAlliance, canDefend = true) {
+  const shift = match.shiftIndex();
+  const defending = canDefend && foeAlliance && shift >= 1 && shift <= 4
+    && !match.hubActive(alliance) && match.hubActive(foeAlliance);
+  return defending ? 'defend' : 'score';
+}
+
 export class OpponentAI {
   // foes: the other alliance's robots (foe: just one); mates: the rest of its own alliance.
   // this.foe is the opponent it's paying attention to right now: the one it defends, or else
@@ -107,9 +115,11 @@ export class OpponentAI {
     this.fuel = fuel;
     this.rules = rules;
     this.strategy = strategy;
+    this.tactical = strategy === 'tactical';
     this.skillKey = skill;
     this.skill = OPP_SKILLS[skill] || OPP_SKILLS.regional;
     this.brain = brainFor(skill, brain);
+    if (this.tactical) Object.assign(this.brain, SCORER_VARIANTS['recover-pass'], { hybridLoad: 0 });
     // routes with the TRENCH open, and without it for when a load bulging the net (or a raised
     // lid) makes the robot too tall to get under the arm
     const navR = Math.min(robot.halfL, robot.halfW) + 0.07;
@@ -190,10 +200,9 @@ export class OpponentAI {
     // mode selection (with nobody to defend against, everyone scores)
     if (!F) this.mode = 'score';
     else if (this.strategy === 'defense') this.mode = 'defend';
-    else if (this.strategy === 'hybrid') {
-      const s = m.shiftIndex();
+    else if (this.strategy === 'hybrid' || this.tactical) {
       const loaded = r.stored.length >= this.brain.hybridLoad * this.maxLoad;
-      this.mode = s >= 1 && s <= 4 && !m.hubActive(this.own) && m.hubActive(F.alliance) && !this._inGrace() && loaded ? 'defend' : 'score';
+      this.mode = hybridMode(m, this.own, F.alliance, loaded && !this._inGrace());
     } else this.mode = 'score';
 
     // stuck on something: back out for a moment
@@ -285,7 +294,7 @@ export class OpponentAI {
   _pickFocus(dt) {
     const r = this.robot;
     if (this.foes.length < 2) { this.foe = this.foes[0] || null; return; }
-    const defending = this.strategy === 'defense' || this.strategy === 'hybrid';
+    const defending = this.strategy === 'defense' || this.strategy === 'hybrid' || this.tactical;
     const dist = (o) => Math.hypot(o.pos.x - r.pos.x, o.pos.z - r.pos.z);
     let pick;
     if (defending) {
@@ -323,7 +332,7 @@ export class OpponentAI {
 
   _inGrace() {
     const m = this.match;
-    return !m.hubActive(this.own) && m.t - m.lastDeactivate[this.own] < 1.5;
+    return !this.tactical && !m.hubActive(this.own) && m.t - m.lastDeactivate[this.own] < 1.5;
   }
 
   // ------------------------------------------------------------------ driving
