@@ -426,6 +426,47 @@ FUEL. The trained heads averaged 281 match points and 46 AUTO FUEL.
 The starts included Hub, Right Trench, Left Bump, and three other field
 poses with different headings.
 
+#### Replay-informed 4414 solo planning
+
+The archived solo Blue 4414 replay scored 155 AUTO FUEL and 53 during
+Transition. In Shift 2 and Shift 4, 37 of its 38 pose samples were deep
+enough in its alliance zone to support scoring. The replay records poses
+and scoring events. The fitted profile uses the first sweep, the typical
+depth of the scoring loop, and the rate of sustained scoring bursts.
+
+In AUTO and Transition, the planner compares the FUEL a return could score
+with the FUEL an extra sweep could collect and deliver. Late in AUTO it
+can also account for the next scoring window. During later active shifts,
+it looks for FUEL it can sweep inside the alliance zone while the turret
+shoots. It routes a carrying robot over a BUMP when it needs more
+clearance. The live log includes the chosen `solo_plan`, its estimates,
+the checkpoint proposal, and the executed inputs. The final summary
+counts actions from the checkpoint and the solo planner.
+
+Use this mode in a Blue 4414 solo practice match and arm once with F8.
+
+```powershell
+python tools/nn/frsim-match.py --screen '0,0,2560,1384' --solo-plan --log runs/frsim-4414-solo-match.jsonl
+```
+
+Refit the profile from the repository's replay extracts and compare the
+planner with the same start, seed, checkpoint, and adapter.
+
+```powershell
+python tools/nn/fit-frsim-solo.py --out tools/nn/frsim-4414-solo-profile.json
+node --import ./tools/node-env.mjs tools/nn/frsim-transfer.mjs --benchmark --seed 62171 --start rightTrench --hopper-occlusion --adapter tools/nn/frsim-4414-transfer-heads.json
+node --import ./tools/node-env.mjs tools/nn/frsim-transfer.mjs --benchmark --seed 62171 --start rightTrench --hopper-occlusion --adapter tools/nn/frsim-4414-transfer-heads.json --solo-plan
+```
+
+`fuel_by_phase` records the gameplay phase in which the FUEL scored, so
+FUEL launched just before a cutoff can appear in the following phase.
+
+The four held-out pairs on seeds 62171–62174 used Right Trench, Left Trench,
+Left Bump, and an off-center midfield pose. The planner raised mean match
+points from 247.0 to 327.3, AUTO FUEL from 40.0 to 80.0, and
+Transition FUEL from 17.3 to 22.8. All four pairs improved in total score
+and every run had zero fouls. These are project simulator matches.
+
 ### Run the driver in the project simulator
 
 To run a trained checkpoint through a full match, start this repository's

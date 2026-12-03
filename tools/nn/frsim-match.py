@@ -49,9 +49,10 @@ class MatchLog:
 
 
 class LivePolicy:
-    def __init__(self, path, adapter=None):
+    def __init__(self, path, adapter=None, *, solo_plan=False):
         self.path = path
         self.adapter = adapter
+        self.solo_plan = solo_plan
         self.process = None
         self.responses = SimpleQueue()
 
@@ -74,6 +75,8 @@ class LivePolicy:
                    str(ROOT / 'tools/nn/frsim-live-policy.mjs'), str(self.path.resolve())]
         if self.adapter:
             command.append(str(self.adapter.resolve()))
+        if self.solo_plan:
+            command.append('--solo-plan')
         self.process = subprocess.Popen(
             command,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding='utf-8', bufsize=1)
@@ -181,7 +184,7 @@ def run_match(args, keyboard, policy, log):
     reason_detail = None
     proposals = 0
     played = False
-    executed = Counter()
+    executed = {'checkpoint': Counter(), 'solo_plan': Counter()}
     fallbacks = Counter()
 
     def on_capture(_, stamp):
@@ -232,17 +235,18 @@ def run_match(args, keyboard, policy, log):
                 row['frame_age_ms'] = round((time.monotonic() - captured) * 1000)
                 action = driver.observe(row, network, captured)
                 keys = driver.keys()
-                if action['source'] == 'checkpoint':
+                if action['source'] in executed:
+                    counts = executed[action['source']]
                     if set(keys) & set('wasd'):
-                        executed['drive'] += 1
+                        counts['drive'] += 1
                     if 'a' in keys or 'd' in keys:
-                        executed['strafe'] += 1
+                        counts['strafe'] += 1
                     if 'j' in keys or 'l' in keys:
-                        executed['turn'] += 1
+                        counts['turn'] += 1
                     if 'space' in keys:
-                        executed['shoot'] += 1
+                        counts['shoot'] += 1
                     if 'f' in keys:
-                        executed['intake'] += 1
+                        counts['intake'] += 1
                 fallbacks.update(action.get('guards', []))
                 fallbacks.update(action['events'])
                 log.emit('frame', capture_s=round(timestamp, 3), observation=row, proposal=network,
@@ -266,11 +270,13 @@ def run_match(args, keyboard, policy, log):
     last_score = {side: board.confirmed.get(side) for side in SIDES}
     final_score = {side: last_score[side] if ending is not None and board.score_time.get(side, -1) >= ending
                    else None for side in SIDES}
+    action_counts = {source: dict(counts) for source, counts in executed.items()}
     log.emit('match_result', reason=finish, detail=reason_detail, checkpoint=policy.metadata['checkpoint'],
              final_score=final_score, last_confirmed_score=last_score, last_phase=board.phase,
              match_end_observed=ending is not None, model_frames=proposals,
-             checkpoint_actions=dict(executed), scripted_fallbacks=dict(fallbacks))
-    print(f'Finished ({finish}). Model decisions: {proposals}. Checkpoint actions: {dict(executed)}.',
+             checkpoint_actions=action_counts['checkpoint'], solo_plan_actions=action_counts['solo_plan'],
+             scripted_fallbacks=dict(fallbacks))
+    print(f'Finished ({finish}). Model decisions: {proposals}. Action counts: {action_counts}.',
           file=sys.stderr, flush=True)
     if reason_detail:
         print(reason_detail, file=sys.stderr, flush=True)
@@ -283,6 +289,7 @@ def main():
     parser.add_argument('--policy', type=Path, default=CHECKPOINT, help='exported REBUILT MLP checkpoint')
     parser.add_argument('--adapter', type=Path, help='trained transfer heads for the selected checkpoint')
     parser.add_argument('--base-policy', action='store_true', help='use the original output heads')
+    parser.add_argument('--solo-plan', action='store_true', help='use the replay-informed 4414 scoring planner')
     parser.add_argument('--drive-frame', choices=('camera', 'robot'), default='camera')
     parser.add_argument('--log', type=Path, default=Path('runs/frsim-4414-full-match.jsonl'),
                         help='single JSONL output for the session, controls and final scoreboard')
@@ -305,7 +312,7 @@ def main():
     with args.log.open('w', encoding='utf-8', newline='\n') as file:
         log = MatchLog(file)
         try:
-            with LivePolicy(args.policy, adapter) as policy:
+            with LivePolicy(args.policy, adapter, solo_plan=args.solo_plan) as policy:
                 log.emit('session', robot='4414', alliance='blue', game_build='v52', **policy.metadata,
                          driving='continuous field velocity, turn, intake, score and outtake',
                          drive_controller='carry_aware_keyboard',

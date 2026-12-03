@@ -147,5 +147,6 @@ class MatchDrive:
             self.last_turn = 0.
         if not self.lease.set(keys, captured, pulse=pulse):
             self.last_turn = 0.
-        return {'source': 'checkpoint', 'reason': 'velocity_and_mechanisms',
+        source = 'solo_plan' if controls.get('solo_plan') else 'checkpoint'
+        return {'source': source, 'reason': 'velocity_and_mechanisms',
                 'guards': controls['reasons'], 'events': events}

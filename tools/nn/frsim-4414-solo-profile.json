@@ -1,0 +1,14 @@
+{
+  "format": "frsim-4414-solo-profile",
+  "replay": "rebuilt-2026-11-05-0908-4414.frcreplay",
+  "score": 1242,
+  "auto_fuel": 155,
+  "transition_fuel": 53,
+  "first_return_s": 5.33,
+  "opening_sweep_x_m": 0.178,
+  "opening_sweep_width_m": 3.569,
+  "scoring_zone_x_m": -6.987,
+  "active_samples_home": 37,
+  "active_samples": 38,
+  "scoring_burst_fuel_per_second": 13.0
+}

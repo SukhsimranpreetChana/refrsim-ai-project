@@ -3,6 +3,7 @@ import { BLUE, BUMP, HALF_W, HUB, RED, TRENCH } from '../../js/constants.js';
 import { Field } from '../../js/field.js';
 import { TRENCH_OPENINGS } from '../../js/nav.js';
 import { fieldNavigation, keyboardCommand } from './frsim-controls.mjs';
+import { SoloPlanner } from './frsim-solo-planner.mjs';
 
 const wallX = [BLUE, RED].map(side => Field.hubCenter(side).x);
 const bumpZ = HUB.size / 2 + BUMP.width / 2;
@@ -158,8 +159,9 @@ function clearOfBlockage(x, z, proposal, input, nav) {
 }
 
 export class DrivePlanner {
-  constructor({ analog = false } = {}) {
+  constructor({ analog = false, solo = false } = {}) {
     this.analog = analog;
+    this.solo = solo ? new SoloPlanner() : null;
     this.load = new HopperMemory();
     this.previous = null;
     this.crossing = null;
@@ -228,12 +230,14 @@ export class DrivePlanner {
     const approach = nearTrench(x, z, 1.12);
     if (approach && !mouth) this.trenchApproach.set(approach.x, [Math.sign(x - approach.x), time]);
     const localNav = fieldNavigation(input.trench_open);
-    const fuelRun = this.finishVolley(robot, proposal, input, localNav);
+    const soloPlan = this.solo?.choose(robot, proposal, input);
+    if (soloPlan) proposal = { ...proposal, pass: false, outtake: false, ...soloPlan.command };
+    const fuelRun = soloPlan ? null : this.finishVolley(robot, proposal, input, localNav);
     if (fuelRun) proposal = fuelRun;
     const v = Math.hypot(proposal.vx, proposal.vz);
     const stalled = this.stalled(x, z, time, v > .36 || Boolean(this.crossing));
     let goal = { ...proposal };
-    const reasons = fuelRun ? ['refill_after_volley'] : [];
+    const reasons = soloPlan ? [soloPlan.kind] : fuelRun ? ['refill_after_volley'] : [];
     if (this.escape && (Math.abs(x - this.escape.gate) >= span || time - this.escape.start > 2.2)) {
       this.escape = null;
     }
@@ -317,7 +321,7 @@ export class DrivePlanner {
       }
     }
     this.previous = control.executed;
-    return { ...control, reasons: [...reasons, ...control.reasons], route: this.crossing ? {
+    return { ...control, solo_plan: soloPlan ?? null, reasons: [...reasons, ...control.reasons], route: this.crossing ? {
       lane_z_m: this.crossing.z, crossing_x_m: this.crossing.gate, type: 'bump',
     } : null };
   }

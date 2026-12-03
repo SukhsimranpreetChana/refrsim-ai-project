@@ -72,6 +72,7 @@ async function main() {
     adapter: { type: 'string' }, benchmark: { type: 'boolean' }, relabel: { type: 'boolean' },
     drive: { type: 'string', default: 'pace' },
     'hopper-occlusion': { type: 'boolean' },
+    'solo-plan': { type: 'boolean' },
   } });
   const seed = Number(args.seed), pose = args.pose?.split(',').map(Number);
   if (!Number.isInteger(seed) || (pose && (pose.length !== 3 || !pose.every(Number.isFinite)))) {
@@ -80,12 +81,19 @@ async function main() {
   if ((!args.benchmark || args.relabel) && !args.out) throw new Error('Pass --out FILE to save one demonstration');
   if (args.relabel && !args.benchmark) throw new Error('--relabel needs --benchmark to collect learner states');
   if (!['legacy', 'pace', 'analog'].includes(args.drive)) throw new Error('--drive must be legacy, pace or analog');
+  if (args['solo-plan'] && (!args.benchmark || args.drive === 'legacy')) {
+    throw new Error('--solo-plan needs --benchmark with the pace or analog controller');
+  }
   const { policy } = await loadLivePolicy(args.policy, args.adapter);
   const rnd = mulberry32(seed ^ 0x7ab32f4c);
   const rows = [];
   const interval = args.benchmark ? Math.round((1 / 6) / PHYSICS_DT) : tick;
   const counts = { lateral: 0, turns: 0, shoot: 0, frames: 0 };
-  const planner = args.drive === 'legacy' ? null : new DrivePlanner({ analog: args.drive === 'analog' });
+  const planner = args.drive === 'legacy' ? null : new DrivePlanner({
+    analog: args.drive === 'analog', solo: args['solo-plan'],
+  });
+  const fuelByPhase = Object.fromEntries(['auto', ...shiftNames].map(shift => [shift, 0]));
+  let teleopFuel = 0;
   const guards = {};
   let distance = 0, stopped = 0, loadedTrench = 0;
   let priorPose = null;
@@ -104,6 +112,15 @@ async function main() {
       }
     },
     trace(game, step) {
+      if (args.benchmark) {
+        const score = game.match.score[BLUE];
+        fuelByPhase.auto = score.autoFuel;
+        if (score.teleFuel > teleopFuel) {
+          const shift = shiftNames[game.match.shiftIndex()] ?? 'endgame';
+          fuelByPhase[shift] += score.teleFuel - teleopFuel;
+          teleopFuel = score.teleFuel;
+        }
+      }
       if (step % interval || !(game.match.isAuto || game.match.isTeleop)) return;
       const state = observedState(game, rnd, args['hopper-occlusion']);
       if (args.benchmark) {
@@ -140,7 +157,8 @@ async function main() {
   if (args.out) await writeFile(args.out, Buffer.concat(rows));
   if (args.benchmark) {
     console.log(JSON.stringify({ seed, start: args.start, pose, drive: args.drive, hopper_occlusion: Boolean(args['hopper-occlusion']),
-      controls: counts, guards, traveled_m: +distance.toFixed(1), commanded_still_s: +(stopped / 6).toFixed(1),
+      solo_plan: Boolean(args['solo-plan']), fuel_by_phase: fuelByPhase, controls: counts, guards,
+      traveled_m: +distance.toFixed(1), commanded_still_s: +(stopped / 6).toFixed(1),
       loaded_trench_s: +(loadedTrench / 6).toFixed(1), blue: result.blue, robot: result.robots[0] }));
     return;
   }

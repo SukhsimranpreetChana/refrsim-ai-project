@@ -5,9 +5,10 @@ import { Field } from '../../js/field.js';
 import { ROBOTS } from '../../js/robotConfigs.js';
 import { keyboardCommand } from './frsim-controls.mjs';
 import { DrivePlanner } from './frsim-drive-planner.mjs';
+import { SoloPlanner, scoringWindow } from './frsim-solo-planner.mjs';
 
 const cfg = ROBOTS['4414'];
-const robotAt = (x, z) => ({ pos: { x, z }, yaw: 0, cfg });
+const robotAt = (x, z) => ({ pos: { x, z }, yaw: 0, cfg, alliance: BLUE });
 const idle = { vx: 0, vz: 0, omega: 0, intake: false, shoot: false, pass: false, outtake: false };
 const vision = forward => ({
   camera: { basis: [null, null, forward] }, yaw_rad: 0, hopper_fill: .18,
@@ -118,4 +119,45 @@ test('a stalled drive into the side wall can resume along the field', () => {
   assert.ok(control.executed.vx > 1);
   assert.equal(control.executed.vz, 0);
   assert.equal(control.executed.intake, true);
+});
+
+test('planning uses the observed HUB and the next scoring window', () => {
+  const state = observation(52, .4, -2, 1.5, { phase: 'shift3', clock_s: 75, hub_lights: { blue: false } });
+  assert.deepEqual(scoringWindow(state), { open: 20, close: 75 });
+  assert.deepEqual(scoringWindow({ ...state, phase: 'shift4', clock_s: 55, hub_lights: { blue: true } }),
+    { open: 0, close: 55 });
+  assert.equal(scoringWindow({ ...state, hub_lights: { blue: null } }), null);
+});
+
+test('the opening uses a clear trench and keeps the intake off under the arm', () => {
+  const planner = new DrivePlanner({ solo: true });
+  const robot = robotAt(gate - .9, trenchZ);
+  const state = planner.observe(observation(0, .10, robot.pos.x, robot.pos.z, { phase: 'auto', clock_s: 20 }));
+  const control = planner.command(robot, { ...idle, vx: -.25, omega: 2, intake: true }, state);
+  assert.equal(control.solo_plan.kind, 'opening_sweep');
+  assert.ok(control.executed.vx > 2.5);
+  assert.equal(control.executed.intake, false);
+  assert.equal(control.turn, 0);
+});
+
+test('a partial AUTO load heads for a bump before the window closes', () => {
+  const planner = new SoloPlanner();
+  const robot = robotAt(-1.7, trenchZ);
+  const state = observation(17, .49, robot.pos.x, robot.pos.z, { phase: 'auto', clock_s: 5 });
+  const plan = planner.choose(robot, { ...idle, vx: 2, intake: true }, state);
+  assert.equal(plan.kind, 'return_with_load');
+  assert.ok(plan.predicted_shots > 0);
+  assert.ok(Math.abs(plan.target.z) < 2.0);
+  assert.equal(plan.command.shoot, false);
+});
+
+test('visible fuel in the alliance zone can be swept while shooting', () => {
+  const robot = robotAt(-5.5, -2.0);
+  const fuel = Array.from({ length: 10 }, (_, i) => [-6.60 + .022 * i, -2.16 + .024 * i]);
+  const state = observation(64, .52, robot.pos.x, robot.pos.z, { inside_blue_zone: true, fuel });
+  const plan = new SoloPlanner().choose(robot, idle, state);
+  assert.equal(plan.kind, 'sweep_alliance_zone');
+  assert.ok(plan.target.x < robot.pos.x);
+  assert.equal(plan.command.intake, true);
+  assert.equal(plan.command.shoot, true);
 });

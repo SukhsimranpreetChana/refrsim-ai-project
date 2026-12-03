@@ -1,0 +1,271 @@
+// Plan FUEL trips from the partial field observations available to the live bot.
+import { readFileSync } from 'node:fs';
+import { BLUE, BUMP, HALF_W, HUB, TRENCH } from '../../js/constants.js';
+import { Field } from '../../js/field.js';
+import { returnLane } from '../../js/tactical4414.js';
+import { fieldNavigation } from './frsim-controls.mjs';
+
+const replay = JSON.parse(readFileSync(new URL('./frsim-4414-solo-profile.json', import.meta.url)));
+const gate = Field.hubCenter(BLUE).x;
+const line = Field.allianceLineX(BLUE);
+const homeX = line - .55;
+const bump = (HUB.size + BUMP.width) / 2;
+const trench = HALF_W - TRENCH.clearWidth / 2;
+const clamp = (x, lo, hi) => Math.max(lo, Math.min(hi, x));
+const distance = (a, b) => Math.hypot(a.x - b.x, a.z - b.z);
+const angleError = (target, yaw) => Math.atan2(Math.sin(target - yaw), Math.cos(target - yaw));
+const shiftEnds = { transition: 130, shift1: 105, shift2: 80, shift3: 55, shift4: 30, endgame: 0 };
+
+export function scoringWindow(input) {
+  if (!Number.isFinite(input.clock_s) || input.hub_lights.blue == null) return null;
+  const active = input.hub_lights.blue;
+  const phase = input.phase;
+  const time = input.clock_s;
+  if (phase === 'auto') return active ? { open: 0, close: time } : null;
+  if (!(phase in shiftEnds)) return null;
+  const left = Math.max(0, time - shiftEnds[phase]);
+  if (active) return { open: 0, close: phase === 'shift4' ? time : left };
+  return { open: left, close: phase === 'shift3' || phase === 'shift4' ? time : left + 25 };
+}
+
+function motion(robot, target, nav, fraction, face = null) {
+  const { x, z } = robot.pos;
+  const path = nav.plan(x, z, target.x, target.z);
+  const point = path.find(p => distance(robot.pos, p) > .22) ?? target;
+  const dx = point.x - x, dz = point.z - z;
+  const d = Math.hypot(dx, dz);
+  const gain = d > .10 ? Math.min(fraction * robot.cfg.drive.maxSpeed / d, 4.2) : 0;
+  const rotation = face == null ? 0 : clamp(4.4 * angleError(face, robot.yaw), -5.5, 5.5);
+  return { vx: dx * gain, vz: dz * gain, omega: rotation };
+}
+
+function homeRoute(robot, tall, clear) {
+  const nav = fieldNavigation(clear && !tall);
+  const home = { x: homeX, z: robot.pos.z };
+  return returnLane({ ...robot, halfL: .40 }, nav, home, clear && !tall) ?? {
+    ...home, distance: nav.distance(robot.pos.x, robot.pos.z, home.x, home.z),
+  };
+}
+
+function predictedShots(load, drive, window, rate) {
+  const firingTime = window.close - Math.max(window.open, drive) - .62;
+  return Math.min(load, Math.max(0, firingTime) * rate);
+}
+
+function cycleValue(load, drive, window, rate, carryIntoTransition) {
+  const shots = predictedShots(load, drive, window, rate);
+  if (!carryIntoTransition) return shots;
+  // The AUTO gap pauses driving. Budget the remaining drive after it against
+  // Transition, while still giving an AUTO score priority over a later one.
+  const transitionTime = Math.max(0, 10 - Math.max(0, drive - window.close) - .62);
+  return shots + .82 * Math.min(load - shots, transitionTime * rate);
+}
+
+function departure(robot, canTrench) {
+  const nav = fieldNavigation(canTrench);
+  const lanes = canTrench ? [bump, -bump, trench, -trench] : [bump, -bump];
+  return lanes.map(z => {
+    const target = { x: gate + 1.42, z };
+    const distanceToLane = nav.distance(robot.pos.x, robot.pos.z, target.x, target.z);
+    return { target, cost: distanceToLane + (Math.abs(z) === bump ? .55 : 0) };
+  }).sort((a, b) => a.cost - b.cost)[0].target;
+}
+
+function sweepCandidates(robot, input, nav, atHome) {
+  const cells = new Map();
+  const { x, z } = robot.pos;
+  for (const [bx, bz] of input.fuel) {
+    if ((atHome && bx > homeX + .25) || (!atHome && bx < line + .25)) continue;
+    if (input.phase === 'auto' && bx > .21) continue;
+    if (Math.hypot(bx - x, bz - z) > (atHome ? 4.1 : 5.8)) continue;
+    const key = `${Math.floor(bx / .72)},${Math.floor(bz / .72)}`;
+    const cell = cells.get(key) ?? { x: 0, z: 0, count: 0 };
+    cell.x += bx;
+    cell.z += bz;
+    cell.count++;
+    cells.set(key, cell);
+  }
+  const candidates = [];
+  for (const cell of cells.values()) {
+    if (cell.count < 3) continue;
+    const target = { x: cell.x / cell.count, z: cell.z / cell.count };
+    const d = distance(robot.pos, target);
+    if (d < .60) continue;
+    const ux = (target.x - x) / d, uz = (target.z - z) / d;
+    const end = {
+      x: clamp(target.x + .65 * ux, -7.70, atHome ? homeX : input.phase === 'auto' ? -.06 : 2.8),
+      z: clamp(target.z + .65 * uz, -3.49, 3.49),
+    };
+    if (!nav.free(end.x, end.z) || (atHome && !nav.los(x, z, end.x, end.z))) continue;
+    let fuel = 0;
+    for (const [bx, bz] of input.fuel) {
+      const along = (bx - x) * ux + (bz - z) * uz;
+      const cross = (bz - z) * ux - (bx - x) * uz;
+      if (along > .25 && along <= d + .9 && Math.abs(cross) <= .45) fuel++;
+    }
+    const depth = atHome ? Math.abs(end.x - replay.scoring_zone_x_m) : 0;
+    candidates.push({ ...end, face: Math.atan2(-uz, ux), fuel,
+      merit: fuel / (.9 + d) - .12 * depth });
+  }
+  return candidates.sort((a, b) => b.merit - a.merit).slice(0, 5);
+}
+
+export class SoloPlanner {
+  constructor() {
+    this.opening = undefined;
+    this.returning = null;
+    this.sweep = null;
+    this.volley = null;
+    this.secondTrip = null;
+    this.collection = null;
+  }
+
+  openingSweep(robot, input, window, fill) {
+    const { x, z } = robot.pos;
+    if (input.phase !== 'auto') {
+      this.opening = null;
+      return null;
+    }
+    if (this.opening === undefined) {
+      const ready = window.close >= 18 && x > -6.0 && x < -3.15 && fill <= .21;
+      if (ready) {
+        const lane = departure(robot, input.trench_open);
+        this.opening = { lane, side: Math.sign(lane.z), stage: 'cross' };
+      } else this.opening = null;
+    }
+    const plan = this.opening;
+    if (!plan || window.close < 20 - (replay.first_return_s + 1.6) || fill > .58) {
+      this.opening = null;
+      return null;
+    }
+    const open = fieldNavigation(input.trench_open);
+    const stripX = clamp(replay.opening_sweep_x_m - .32, -1.25, -.08);
+    if (plan.stage === 'cross' && x >= gate + 1.24) plan.stage = 'line_up';
+    const entryZ = plan.side * (HALF_W - 1.63);
+    if (plan.stage === 'line_up' && x >= stripX - .51 && Math.abs(z - entryZ) < .75) plan.stage = 'sweep';
+    const crossing = plan.stage === 'cross';
+    const underArm = crossing && Math.abs(plan.lane.z) === trench;
+    if (underArm && !input.trench_open) {
+      if (x > gate - .8) return null;
+      plan.lane = departure(robot, false);
+      plan.side = Math.sign(plan.lane.z);
+    }
+    const face = plan.side * Math.PI / 2;
+    const target = crossing ? plan.lane : plan.stage === 'line_up'
+      ? { x: stripX, z: entryZ }
+      : { x: stripX, z: entryZ - plan.side * replay.opening_sweep_width_m };
+    if (distance(robot.pos, target) < .38 || (plan.stage === 'sweep' && plan.side * (z - target.z) < .21)) {
+      this.opening = null;
+      return null;
+    }
+    return { kind: 'opening_sweep', target, command: {
+      ...motion(robot, target, open, crossing ? 1 : .84, crossing ? null : face),
+      intake: !crossing || Math.abs(plan.lane.z) === bump, shoot: false,
+    } };
+  }
+
+  choose(robot, model, input) {
+    const window = scoringWindow(input);
+    if (!window) return null;
+    const time = input.capture_s, inside = input.inside_blue_zone === true;
+    const active = input.hub_lights.blue === true;
+    const { x, z } = robot.pos;
+    const cfg = robot.cfg;
+    const capacity = cfg.storage.capacity;
+    const fill = Math.max(input.hopper_fill ?? 0, input.remembered_fill ?? 0);
+    const load = fill * capacity;
+    const opening = this.openingSweep(robot, input, window, fill);
+    if (opening) return opening;
+
+    if (this.secondTrip && (x >= gate + 1.15 || time >= this.secondTrip.expires)) this.secondTrip = null;
+    if (this.secondTrip) return {
+      kind: 'depart_for_transition', target: this.secondTrip.target,
+      command: { ...motion(robot, this.secondTrip.target, fieldNavigation(input.trench_open), .98),
+        intake: true, shoot: false },
+    };
+    if (this.returning && (inside || time - this.returning.start > 4.3)) this.returning = null;
+    const nav = fieldNavigation(input.trench_open);
+    const rate = Math.min(.61 * replay.scoring_burst_fuel_per_second, .65 * cfg.shooter.bps);
+    if (!inside && x > homeX + .10) {
+      const route = this.returning?.target ?? homeRoute(robot, fill > .25, input.trench_open);
+      const eta = route.distance / (.74 * cfg.drive.maxSpeed);
+      const early = input.phase === 'auto' || input.phase === 'transition';
+      const full = fill >= (early ? .57 : .79);
+      const mustLeave = active ? window.close <= eta + .65 + load / rate
+        : window.open <= eta + 1.2 && load >= 17;
+      const carryIntoTransition = input.phase === 'auto' && window.close <= 11;
+      let best = null;
+      if (active && !full && (!mustLeave || carryIntoTransition) && !this.returning
+          && x > gate + .85 && x <= 1.9) {
+        const now = cycleValue(load, eta, window, rate, carryIntoTransition);
+        for (const candidate of sweepCandidates(robot, input, nav, false)) {
+          const extra = Math.min(capacity - load, .75 * candidate.fuel);
+          if (extra < 7 || !nav.los(x, z, candidate.x, candidate.z)) continue;
+          const walk = nav.distance(x, z, candidate.x, candidate.z);
+          const exit = homeRoute({ ...robot, pos: candidate }, true, false);
+          const arrive = (walk + exit.distance) / (.71 * cfg.drive.maxSpeed) + .34;
+          const projected = cycleValue(load + extra, arrive, window, rate, carryIntoTransition);
+          const value = projected - .35 * arrive;
+          if (value >= now + 3.5 && (!best || value > best.value)) best = { ...candidate, value };
+        }
+      }
+      if (!best || (this.collection && (distance(robot.pos, this.collection) < .30 || time >= this.collection.expires))) {
+        this.collection = null;
+      }
+      if (best && early) {
+        this.collection ??= { ...best, expires: time + .95 };
+        const target = this.collection;
+        const face = Number.isFinite(input.yaw_rad) ? target.face : null;
+        return { kind: 'sweep_for_scoring_window', target, expected_fuel: target.fuel,
+          command: { ...motion(robot, target, nav, .71, face), intake: true, shoot: false } };
+      }
+      if (!this.returning && load >= 9 && (mustLeave || (active && (full || (early && load >= 22 && !best))))) {
+        this.returning = { target: route, start: time };
+      }
+      if (this.returning) {
+        this.sweep = null;
+        const target = this.returning.target;
+        return { kind: 'return_with_load', target, predicted_shots: predictedShots(load, eta, window, rate),
+          command: { ...motion(robot, target, nav, .94), intake: false, shoot: false } };
+      }
+    }
+    if (!inside || !active) {
+      this.sweep = this.volley = null;
+      return null;
+    }
+    const score = input.scores.blue;
+    if (load >= 3) {
+      this.volley ??= { score, gainAt: time, last: time };
+      if (score != null && (this.volley.score == null || score > this.volley.score)) {
+        this.volley.score = score;
+        this.volley.gainAt = time;
+      }
+      this.volley.last = time;
+    } else if (this.volley && time - this.volley.last > .9) {
+      this.volley = null;
+    }
+    const feeding = load >= 3 && (!this.volley || time - this.volley.gainAt < 2.8
+      || (input.hopper_fill ?? 0) >= .24);
+    if (this.sweep && (distance(robot.pos, this.sweep) < .42 || time >= this.sweep.expires)) this.sweep = null;
+    if (!this.sweep && (!feeding || fill < .69) && window.close > 1.6) {
+      const target = sweepCandidates(robot, input, nav, true)[0];
+      if (target?.fuel >= (feeding ? 6 : 4)) this.sweep = { ...target, expires: time + 2.4 };
+    }
+    if (this.sweep && (!feeding || fill < .82)) {
+      const face = Number.isFinite(input.yaw_rad) ? this.sweep.face : null;
+      return { kind: 'sweep_alliance_zone', target: this.sweep, expected_fuel: this.sweep.fuel,
+        command: { ...motion(robot, this.sweep, nav, feeding ? .48 : .66, face), intake: true, shoot: true } };
+    }
+    if (feeding) {
+      return { kind: 'finish_load', target: { x, z },
+        command: { vx: 0, vz: 0, omega: 0, intake: model.intake, shoot: true } };
+    }
+    if (input.phase === 'auto' && window.close >= 3.5 && window.close <= 11 && load < 7) {
+      const target = departure(robot, input.trench_open);
+      this.secondTrip = { target, expires: time + 2.55 };
+      return { kind: 'depart_for_transition', target,
+        command: { ...motion(robot, target, nav, .98), intake: true, shoot: false } };
+    }
+    return null;
+  }
+}
