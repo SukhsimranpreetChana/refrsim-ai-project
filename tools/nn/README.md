@@ -321,7 +321,7 @@ For robot-relative movement settings, add `--drive-frame robot`. The
 capture needs Pillow, NumPy, SciPy, and Tesseract. Inference uses Node.
 
 ```powershell
-python tools/nn/frsim-match.py --screen '0,0,2560,1384' --policy js/nn/shared/all-robot-model.json --log runs/frsim-4414-full-match.jsonl --seconds 240
+python tools/nn/frsim-match.py --screen '0,0,2560,1384' --log runs/frsim-4414-pace-match.jsonl
 ```
 
 Focus the game and hold F8 once. Arm during the opening countdown to play
@@ -341,6 +341,19 @@ direction and speed, routes around known field obstacles, and gates
 shooting on the observed scoring window. The model's pass output has no
 separate binding in this adapter. Use `--base-policy` to compare the
 original heads with the same controls.
+
+The first complete v52 trace scored 202 points with 949 policy decisions.
+It spent 44% of driving samples at the 25% speed setting. Several hopper
+estimates fell sharply while the robot was still carrying FUEL. The
+controller now remembers a high load through those drops and steers toward
+a BUMP when a crossing would take a carrying robot into a TRENCH. During a
+brief occlusion, a recent high reading also lets the model decide with a
+more realistic FUEL estimate. If the robot is already in the opening, it
+backs straight out. A light load can still use a clear TRENCH. Clear travel
+gets a higher speed setting, and a stalled drive can take a short,
+reachable path away from the blockage.
+The match log includes the inferred load, selected crossing, and the
+reason for any of these changes to the model's requested controls.
 
 The model accepts a v3 observation with 482 values. Field tags supply
 position and camera orientation. 4414's rear rail can supply chassis
@@ -388,6 +401,24 @@ and six learner rollouts. Use fresh runs for comparisons after tuning.
 The benchmark runs the complete physics match with the live vision
 observation builder and keyboard command adapter. It reports project
 simulator scores. The Windows launcher records the actual FRSim scores.
+
+Use `--drive legacy` for the keyboard controller used in the first live
+match, `--drive pace` for the current controller, and `--drive analog` to
+test unquantized translation with the current planner in the project
+simulator. All three take the same checkpoint and adapter. Add
+`--hopper-occlusion` to test intermittent false-empty readings when the
+hopper is loaded. `commanded_still_s` measures time sampled below 0.25 m/s
+while the controller requests more than 0.65 m/s. `loaded_trench_s`
+measures time in a TRENCH opening while holding at least 65% of the
+simulated capacity.
+
+On held-out seeds 61801 (Right Trench with hopper occlusion) and 61802
+(Left Bump), the previous keyboard controller scored 224 and 278.
+The current keyboard controller scored 243 and 289 and reduced mean
+commanded-still time from 14.05 to 10.15 seconds. Ideal analog
+translation scored 196 and 234. Mean AUTO FUEL was 51 with the
+previous controller and 32 with the current keyboard controller.
+Both scenarios were full solo matches and all six runs had zero fouls.
 
 The bundled heads won all six paired practice benchmarks on fresh seeds
 61401–61406. The original heads averaged 149 match points and 32 AUTO

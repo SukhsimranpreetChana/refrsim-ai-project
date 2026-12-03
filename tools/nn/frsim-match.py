@@ -166,6 +166,7 @@ class LiveHud:
         return {'phase': self.phase if fresh else None, 'clock_s': self.clock if fresh else None,
                 'end_confirmed': fresh and (self.phase == 'final_scoring' or self.zero_end_reads >= 2),
                 'hub_lights': lights, 'blue_hub_lit': lights['blue'],
+                'score_age_s': round(timestamp - self.score_time['blue'], 3) if 'blue' in self.score_time else None,
                 'scores': {side: self.confirmed.get(side) for side in SIDES}}
 
 
@@ -221,7 +222,9 @@ def run_match(args, keyboard, policy, log):
                         break
                     continue
 
-                row = pose.observe(frame, timestamp, turn=driver.last_turn) | state | {'drive_frame': args.drive_frame}
+                row = pose.observe(frame, timestamp, turn=driver.last_turn) | state | {
+                    'drive_frame': args.drive_frame, 'capture_s': timestamp,
+                }
                 network = None
                 if phase in PLAYING_PHASES and row['position_x_m'] is not None:
                     network = policy.decide(row)
@@ -305,6 +308,7 @@ def main():
             with LivePolicy(args.policy, adapter) as policy:
                 log.emit('session', robot='4414', alliance='blue', game_build='v52', **policy.metadata,
                          driving='continuous field velocity, turn, intake, score and outtake',
+                         drive_controller='carry_aware_keyboard',
                          drive_frame=args.drive_frame, restricted_outputs=['pass'],
                          observation='screen pose and heading, visible FUEL, hopper estimate and HUD')
                 return run_match(args, WindowsKeyboard(on_event=log.input), policy, log)

@@ -8,6 +8,7 @@ from frsim_space_test import KEY_LABELS, KEY_UP, PLAYING_PHASES
 
 KEY_CODES = {label: code for code, label in KEY_LABELS.items()}
 CONTROL_AGE = .42
+TURN_BURST_MIN = .064
 
 
 class InputLease:
@@ -138,12 +139,13 @@ class MatchDrive:
             self.turn_residual = 0.
         self.turn_residual += turn * self.period
         pulse = min(.27, abs(self.turn_residual))
-        if pulse >= .025:
+        if pulse >= TURN_BURST_MIN:
             keys.append('j' if turn > 0 else 'l')
-            self.last_turn = (pulse if turn > 0 else -pulse) / self.period
+            self.last_turn = min(1., pulse / self.period) * (1. if turn > 0 else -1.)
             self.turn_residual = 0.
         else:
             self.last_turn = 0.
-        self.lease.set(keys, captured, pulse=pulse)
+        if not self.lease.set(keys, captured, pulse=pulse):
+            self.last_turn = 0.
         return {'source': 'checkpoint', 'reason': 'velocity_and_mechanisms',
                 'guards': controls['reasons'], 'events': events}

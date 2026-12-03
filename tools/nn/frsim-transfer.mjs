@@ -5,13 +5,15 @@ import { mulberry32, runGame } from '../headless.mjs';
 import { BLUE, RED, PHYSICS_DT, TIMING } from '../../js/constants.js';
 import { DECISION_DT, cmdToAction } from '../../js/nn/obs.js';
 import { OpponentAI } from '../../js/opponent.js';
+import { underTrench } from '../../js/nav.js';
 import { decide, liveObservation, loadLivePolicy, seen } from './frsim-live-policy.mjs';
+import { DrivePlanner } from './frsim-drive-planner.mjs';
 
 const shiftNames = ['transition', 'shift1', 'shift2', 'shift3', 'shift4', 'endgame'];
 const defaultPolicy = 'js/nn/shared/all-robot-model.json';
 const tick = Math.round(DECISION_DT / PHYSICS_DT);
 
-function observedState(game, rnd) {
+function observedState(game, rnd, occlusion) {
   const { robot, match, fuel } = game;
   const noise = scale => (rnd() - .5) * 2 * scale;
   const x = robot.pos.x, z = robot.pos.z;
@@ -28,7 +30,9 @@ function observedState(game, rnd) {
     }
   }
   const fill = robot.stored.length / robot.cfg.storage.capacity;
-  return {
+  const state = {
+    capture_s: match.t,
+    score_age_s: 0,
     position_x_m: x + noise(.10), position_z_m: z + noise(.10),
     yaw_rad: rnd() < .06 ? null : robot.yaw + noise(.25),
     omega_rad_s: rnd() < .12 ? null : robot.omega + noise(.20),
@@ -40,6 +44,8 @@ function observedState(game, rnd) {
     scores: { [BLUE]: match.total(BLUE), [RED]: match.total(RED) },
     inside_blue_zone: robot.inAllianceZone(), fuel: balls, camera,
   };
+  if (occlusion && fill > .37 && Math.floor(match.t / 1.9) % 3 === 1) state.hopper_fill = 0;
+  return state;
 }
 
 function teacherAuto(coach, match) {
@@ -64,6 +70,8 @@ async function main() {
     pose: { type: 'string' }, teacher: { type: 'string', default: 'tactical' },
     out: { type: 'string' }, policy: { type: 'string', default: defaultPolicy },
     adapter: { type: 'string' }, benchmark: { type: 'boolean' }, relabel: { type: 'boolean' },
+    drive: { type: 'string', default: 'pace' },
+    'hopper-occlusion': { type: 'boolean' },
   } });
   const seed = Number(args.seed), pose = args.pose?.split(',').map(Number);
   if (!Number.isInteger(seed) || (pose && (pose.length !== 3 || !pose.every(Number.isFinite)))) {
@@ -71,11 +79,16 @@ async function main() {
   }
   if ((!args.benchmark || args.relabel) && !args.out) throw new Error('Pass --out FILE to save one demonstration');
   if (args.relabel && !args.benchmark) throw new Error('--relabel needs --benchmark to collect learner states');
+  if (!['legacy', 'pace', 'analog'].includes(args.drive)) throw new Error('--drive must be legacy, pace or analog');
   const { policy } = await loadLivePolicy(args.policy, args.adapter);
   const rnd = mulberry32(seed ^ 0x7ab32f4c);
   const rows = [];
   const interval = args.benchmark ? Math.round((1 / 6) / PHYSICS_DT) : tick;
   const counts = { lateral: 0, turns: 0, shoot: 0, frames: 0 };
+  const planner = args.drive === 'legacy' ? null : new DrivePlanner({ analog: args.drive === 'analog' });
+  const guards = {};
+  let distance = 0, stopped = 0, loadedTrench = 0;
+  let priorPose = null;
   let coach;
   const result = await runGame({ alliance: BLUE, robot: '4414', matchMode: 'practice',
     driver: args.benchmark ? 'external' : args.teacher, driverSkill: 'champs', auto: 'none', start: args.start },
@@ -92,9 +105,9 @@ async function main() {
     },
     trace(game, step) {
       if (step % interval || !(game.match.isAuto || game.match.isTeleop)) return;
-      const state = observedState(game, rnd);
+      const state = observedState(game, rnd, args['hopper-occlusion']);
       if (args.benchmark) {
-        const { controls } = decide(state, policy);
+        const { controls } = decide(state, policy, planner);
         if (coach) {
           const robot = game.robot, command = robot.cmd, passTarget = robot.passTarget;
           robot.cmd = {};
@@ -106,8 +119,15 @@ async function main() {
           robot.passTarget = passTarget;
         }
         Object.assign(game.robot.cmd, controls.executed);
+        for (const reason of controls.reasons) guards[reason] = (guards[reason] ?? 0) + 1;
+        const { x, z } = game.robot.pos;
+        if (game.robot.stored.length >= .65 * game.robot.cfg.storage.capacity && underTrench(x, z, .12)) loadedTrench++;
+        if (priorPose !== null) distance += Math.hypot(x - priorPose[0], z - priorPose[1]);
+        priorPose = [x, z];
+        if (Math.hypot(controls.executed.vx, controls.executed.vz) > .65 && Math.hypot(game.robot.vel.x, game.robot.vel.z) < .25) stopped++;
         counts.frames++;
-        if (controls.keys.includes('a') || controls.keys.includes('d')) counts.lateral++;
+        if (controls.keys.includes('a') || controls.keys.includes('d')
+            || (controls.keys.includes('analog') && Math.abs(controls.executed.vz) > .25)) counts.lateral++;
         if (controls.turn) counts.turns++;
         if (controls.keys.includes('space')) counts.shoot++;
         return;
@@ -119,7 +139,9 @@ async function main() {
   });
   if (args.out) await writeFile(args.out, Buffer.concat(rows));
   if (args.benchmark) {
-    console.log(JSON.stringify({ seed, start: args.start, pose, controls: counts, blue: result.blue, robot: result.robots[0] }));
+    console.log(JSON.stringify({ seed, start: args.start, pose, drive: args.drive, hopper_occlusion: Boolean(args['hopper-occlusion']),
+      controls: counts, guards, traveled_m: +distance.toFixed(1), commanded_still_s: +(stopped / 6).toFixed(1),
+      loaded_trench_s: +(loadedTrench / 6).toFixed(1), blue: result.blue, robot: result.robots[0] }));
     return;
   }
   console.log(JSON.stringify({ seed, start: args.start, pose, samples: rows.length / 2,

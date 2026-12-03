@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { BLUE } from '../../js/constants.js';
+import { Field } from '../../js/field.js';
 import { ROBOTS } from '../../js/robotConfigs.js';
 import { keyboardCommand } from './frsim-controls.mjs';
+import { DrivePlanner } from './frsim-drive-planner.mjs';
 
 const cfg = ROBOTS['4414'];
 const robotAt = (x, z) => ({ pos: { x, z }, yaw: 0, cfg });
@@ -38,4 +41,81 @@ test('scoring follows the policy and the observed HUB window', () => {
   assert.deepEqual(keyboardCommand(robotAt(-6, 1), command, closed).reasons, ['score_window']);
   const leaving = { ...view, velocity_mps: [3, 0] };
   assert.deepEqual(keyboardCommand(robotAt(-4.05, 1), command, leaving).reasons, ['score_window']);
+});
+
+const gate = Field.hubCenter(BLUE).x;
+const trenchZ = 3.38;
+const observation = (time, fill, x, z, extra) => ({
+  ...vision([1, -.5, 0]), capture_s: time, hopper_fill: fill, position_x_m: x, position_z_m: z,
+  phase: 'shift2', clock_s: 90, scores: { blue: 10 }, score_age_s: 0, fuel: [], ...extra,
+});
+
+test('a false low hopper read cannot send a carrying robot into the trench', () => {
+  const planner = new DrivePlanner();
+  const x = gate + 1.65;
+  let state = planner.observe(observation(0, .06, x, trenchZ, { high_hopper_fuel: true }));
+  assert.equal(state.carrying_fuel, true);
+  for (let i = 1; i <= 8; i++) state = planner.observe(observation(i / 6, .06, x, trenchZ));
+  assert.equal(state.trench_open, false);
+  assert.ok(state.hopper_fill > .4);
+  const result = planner.command(robotAt(x, trenchZ), { ...idle, vx: -2.5, intake: true }, state);
+  assert.equal(result.route.type, 'bump');
+  assert.ok(result.route.lane_z_m < 2);
+  assert.ok(result.executed.vz < -.4);
+  const occluded = planner.observe(observation(3, .06, x, trenchZ));
+  assert.equal(occluded.hopper_fill, .06);
+  assert.equal(occluded.trench_open, false);
+});
+
+test('when the net is too tall inside the trench, drive straight back to the entry side', () => {
+  const planner = new DrivePlanner();
+  const command = { ...idle, vx: -2.5, omega: 2, intake: true };
+  const approach = observation(0, .10, gate + 1.42, trenchZ);
+  for (let i = 0; i <= 3; i++) {
+    const state = planner.observe({ ...approach, capture_s: i / 6 });
+    planner.command(robotAt(approach.position_x_m, trenchZ), command, state);
+  }
+  const state = planner.observe(observation(.67, .70, gate - .15, trenchZ));
+  const result = planner.command(robotAt(gate - .15, trenchZ), command, state);
+  assert.ok(result.reasons.includes('trench_straight_exit'));
+  assert.ok(result.executed.vx > 1);
+  assert.equal(result.executed.vz, 0);
+  assert.equal(result.executed.omega, 0);
+  assert.equal(result.executed.intake, false);
+});
+
+test('only a confirmed unload or a known light load reopens the trench', () => {
+  const planner = new DrivePlanner();
+  const robot = robotAt(-6, 1.5);
+  const view = (t, fill, blue, scoreAge = 0) => observation(t, fill, -6, 1.5, {
+    inside_blue_zone: true, scores: { blue }, score_age_s: scoreAge,
+  });
+  for (let i = 0; i <= 38; i++) {
+    const state = planner.observe(view(i / 6, i < 3 ? .80 : .03, 10 + Math.min(i, 20), i > 20 ? 3 : 0));
+    assert.equal(state.trench_open, false);
+    assert.equal(planner.command(robot, { ...idle, shoot: true }, state).executed.shoot, true);
+  }
+  assert.equal(planner.observe(view(39 / 6, .03, 30)).trench_open, true);
+  const opening = new DrivePlanner();
+  const start = opening.observe(observation(0, .05, gate + 1.6, trenchZ, { phase: 'auto', clock_s: 20 }));
+  assert.equal(start.trench_open, true);
+  const clear = opening.command(robotAt(start.position_x_m, trenchZ), { ...idle, vx: -2.5 }, start);
+  assert.equal(clear.route, null);
+  assert.ok(clear.executed.vx < -1);
+  assert.equal(opening.observe({ ...start, capture_s: 1 / 6 }).trench_open, true);
+});
+
+test('a stalled drive into the side wall can resume along the field', () => {
+  const planner = new DrivePlanner();
+  const robot = robotAt(-7.45, -3.46);
+  const command = { ...idle, vx: -.10, vz: -1.94, intake: true };
+  let control;
+  for (let i = 0; i <= 5; i++) {
+    const state = planner.observe(observation(i / 6, .09, robot.pos.x, robot.pos.z));
+    control = planner.command(robot, command, state);
+  }
+  assert.ok(control.reasons.includes('stalled_drive_escape'));
+  assert.ok(control.executed.vx > 1);
+  assert.equal(control.executed.vz, 0);
+  assert.equal(control.executed.intake, true);
 });

@@ -1,0 +1,324 @@
+// Carry-aware crossing and speed selection for the screen-driven 4414 policy.
+import { BLUE, BUMP, HALF_W, HUB, RED, TRENCH } from '../../js/constants.js';
+import { Field } from '../../js/field.js';
+import { TRENCH_OPENINGS } from '../../js/nav.js';
+import { fieldNavigation, keyboardCommand } from './frsim-controls.mjs';
+
+const wallX = [BLUE, RED].map(side => Field.hubCenter(side).x);
+const bumpZ = HUB.size / 2 + BUMP.width / 2;
+const span = TRENCH.depth / 2 + .43 + .23;
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+class HopperMemory {
+  constructor() {
+    this.samples = [];
+    this.lowFor = 0;
+    this.intakingNearFuel = 0;
+    this.floor = 0;
+    this.carried = false;
+    this.trenchOpen = false;
+    this.lastHigh = -Infinity;
+    this.discharging = 0;
+    this.outtaking = 0;
+    this.lastDischarge = -Infinity;
+    this.lastGain = -Infinity;
+    this.scoredDuringDischarge = false;
+    this.score = null;
+  }
+
+  update(input, previous, dt) {
+    const raw = input.hopper_fill;
+    const now = input.capture_s;
+    if (raw >= .30 || input.high_hopper_fuel) this.lastHigh = now;
+    if (Number.isFinite(raw)) this.samples.push([now, raw]);
+    this.samples = this.samples.filter(([time]) => now - time <= .48);
+    const values = this.samples.map(([, value]) => value).sort((a, b) => a - b);
+    const fill = values.length ? values[Math.floor(values.length / 2)] : null;
+    const feeding = previous?.shoot || previous?.outtake;
+    const score = input.scores.blue;
+    if (score != null && this.score != null && score > this.score && now - this.lastDischarge < 1.7) {
+      this.lastGain = now;
+      this.scoredDuringDischarge = true;
+    }
+    if (score != null) this.score = score;
+    const empty = fill != null && fill <= .21 && (raw == null || raw <= .24) && !input.high_hopper_fuel;
+    this.lowFor = empty ? this.lowFor + dt : 0;
+    if (feeding) {
+      this.floor = Math.max(0, this.floor - .14 * dt);
+      this.discharging += dt;
+      if (previous.outtake) this.outtaking += dt;
+      this.lastDischarge = now;
+    } else if (!this.carried) {
+      this.discharging = 0;
+    }
+    let nearby = 0;
+    if (previous?.intake) {
+      for (const p of input.fuel) {
+        if (Math.hypot(p[0] - input.position_x_m, p[1] - input.position_z_m) < 1.38) nearby++;
+      }
+    }
+    this.intakingNearFuel = nearby >= 6 && (raw == null || fill >= .16) ? this.intakingNearFuel + dt : 0;
+    if (!feeding && nearby >= 6) {
+      this.discharging = 0;
+      this.outtaking = 0;
+      this.scoredDuringDischarge = false;
+    }
+    const confirmedEmpty = this.outtaking >= 1.8 || (this.scoredDuringDischarge
+      && (input.score_age_s ?? Infinity) < 1.6 && now - this.lastGain >= 2.35);
+    if (this.lowFor >= .65 && this.discharging >= 1.0 && now - this.lastDischarge < 1.1 && nearby < 6 && confirmedEmpty) {
+      this.carried = false;
+      this.floor = 0;
+      this.discharging = 0;
+      this.outtaking = 0;
+      this.scoredDuringDischarge = false;
+    }
+    if (input.high_hopper_fuel || fill >= .30 || raw >= .60 || this.intakingNearFuel >= .75) {
+      if (!this.carried) {
+        this.discharging = 0;
+        this.outtaking = 0;
+        this.scoredDuringDischarge = false;
+      }
+      this.carried = true;
+      if (!feeding && values.length >= 2) this.floor = Math.max(this.floor, .85 * (fill ?? 0));
+      if (input.high_hopper_fuel) this.floor = Math.max(this.floor, .49);
+    }
+    const initialPreload = input.phase === 'auto' && input.clock_s >= 17 && empty && !previous;
+    this.trenchOpen = !this.carried && empty && (this.trenchOpen || this.lowFor >= .28 || initialPreload);
+    // Briefly fill in a sudden low or missing read using a recently visible load.
+    const masked = this.carried && now - this.lastHigh < 2.4 && now - this.lastDischarge > .75
+      && this.floor >= .30 && (raw == null || this.floor - raw > .25);
+    const policyFill = input.high_hopper_fuel ? Math.max(.57, raw ?? 0) : masked ? this.floor : raw;
+    return { estimate: fill == null && this.floor === 0 ? null : Math.max(fill ?? 0, this.floor),
+      policyFill, carrying: this.carried, trenchOpen: this.trenchOpen };
+  }
+}
+
+function nearTrench(x, z, margin) {
+  return TRENCH_OPENINGS.find(o => Math.abs(x - o.x) < o.hx + margin && Math.abs(z - o.z) < o.hz + .14);
+}
+
+function toward(x, z, target, speed) {
+  const dx = target.x - x, dz = target.z - z;
+  const d = Math.hypot(dx, dz);
+  const gain = d > .04 ? Math.min(speed / d, 3.9) : 0;
+  return { vx: gain * dx, vz: gain * dz };
+}
+
+function pickCrossing(x, z, gate, nav, projectedZ) {
+  const side = Math.sign(x - gate);
+  const nearX = gate + side * span;
+  const farX = gate - side * span;
+  let chosen = null;
+  for (const lane of [bumpZ, -bumpZ]) {
+    if (!nav.los(nearX, lane, farX, lane)) continue;
+    const d = nav.distance(x, z, nearX, lane) + .25 * Math.abs(lane - projectedZ);
+    if (Number.isFinite(d) && (!chosen || d < chosen.cost)) {
+      chosen = { gate, side, z: lane, nearX, farX, cost: d };
+    }
+  }
+  return chosen;
+}
+
+function pickupTarget(x, z, fuel, nav) {
+  const cells = new Map();
+  for (const [bx, bz] of fuel) {
+    if (bx > x + 4 || Math.hypot(bx - x, bz - z) < .67 || !nav.free(bx, bz)) continue;
+    const key = `${Math.floor(bx / .9)},${Math.floor(bz / .9)}`;
+    const pile = cells.get(key) ?? { x: 0, z: 0, balls: 0 };
+    pile.x += bx;
+    pile.z += bz;
+    pile.balls++;
+    cells.set(key, pile);
+  }
+  let best = null;
+  for (const pile of cells.values()) {
+    if (pile.balls < 4) continue;
+    const target = { x: pile.x / pile.balls, z: pile.z / pile.balls };
+    const d = Math.hypot(target.x - x, target.z - z);
+    if (d > 4.2 || !nav.los(x, z, target.x, target.z)) continue;
+    const value = pile.balls / (.65 + d);
+    if (!best || value > best.value) best = { ...target, value };
+  }
+  return best;
+}
+
+function clearOfBlockage(x, z, proposal, input, nav) {
+  const heading = Math.atan2(proposal.vz, proposal.vx);
+  let best = null;
+  for (const offset of [45, -45, 90, -90, 135, -135, 180]) {
+    const angle = heading + offset * Math.PI / 180;
+    const target = { x: x + 1.05 * Math.cos(angle), z: z + 1.05 * Math.sin(angle) };
+    if (!nav.los(x, z, target.x, target.z)) continue;
+    const fuel = proposal.intake ? input.fuel.filter(([bx, bz]) =>
+      Math.hypot(bx - target.x, bz - target.z) < .75).length : 0;
+    const score = Math.cos(angle - heading) + .05 * Math.min(fuel, 8);
+    if (!best || score > best.score) best = { ...target, score };
+  }
+  return best;
+}
+
+export class DrivePlanner {
+  constructor({ analog = false } = {}) {
+    this.analog = analog;
+    this.load = new HopperMemory();
+    this.previous = null;
+    this.crossing = null;
+    this.escape = null;
+    this.progress = null;
+    this.blocked = new Map();
+    this.trenchApproach = new Map();
+    this.lastTime = null;
+    this.volley = null;
+    this.refill = null;
+    this.unstick = null;
+  }
+
+  observe(input) {
+    const time = input.capture_s ?? (this.lastTime === null ? 0 : this.lastTime + 1 / 6);
+    const dt = this.lastTime === null ? 0 : clamp(time - this.lastTime, 0, .28);
+    this.lastTime = time;
+    const load = this.load.update({ ...input, capture_s: time }, this.previous, dt);
+    return { ...input, capture_s: time,
+      hopper_fill: load.policyFill,
+      remembered_fill: load.estimate, carrying_fuel: load.carrying, trench_open: load.trenchOpen };
+  }
+
+  stalled(x, z, time, wantsMove) {
+    if (!this.progress || time - this.progress.seen > .55 || !wantsMove
+        || Math.hypot(x - this.progress.x, z - this.progress.z) > .27) {
+      this.progress = { x, z, since: time, seen: time };
+    }
+    this.progress.seen = time;
+    return wantsMove && time - this.progress.since >= .72;
+  }
+
+  finishVolley(robot, proposal, input, nav) {
+    const time = input.capture_s, score = input.scores.blue;
+    if (this.previous?.shoot && score != null && input.hub_lights.blue) {
+      this.volley ??= { score, lastGain: time, gained: 0 };
+      if (score > this.volley.score) {
+        this.volley.gained += score - this.volley.score;
+        this.volley.score = score;
+        this.volley.lastGain = time;
+      }
+    } else {
+      this.volley = null;
+    }
+
+    const { x, z } = robot.pos;
+    const quiet = this.volley && this.volley.gained >= 8 && time - this.volley.lastGain >= 2.6;
+    if (!this.refill && quiet && (input.score_age_s ?? Infinity) < 1.6 && input.hub_lights.blue
+        && proposal.shoot && this.load.lowFor >= .80 && this.load.floor < .13) {
+      const target = pickupTarget(x, z, input.fuel, nav);
+      if (target) this.refill = { ...target, expires: time + 1.8 };
+    }
+    if (this.refill && (time > this.refill.expires || Math.hypot(x - this.refill.x, z - this.refill.z) < .46)) {
+      this.refill = null;
+    }
+    if (!this.refill) return null;
+    const move = toward(x, z, this.refill, .75 * robot.cfg.drive.maxSpeed);
+    return { ...proposal, ...move, intake: true, shoot: false, pass: false, outtake: false };
+  }
+
+  command(robot, proposal, input) {
+    const { x, z } = robot.pos;
+    const time = input.capture_s;
+    const speed = robot.cfg.drive.maxSpeed;
+    const mouth = nearTrench(x, z, .19);
+    const approach = nearTrench(x, z, 1.12);
+    if (approach && !mouth) this.trenchApproach.set(approach.x, [Math.sign(x - approach.x), time]);
+    const localNav = fieldNavigation(input.trench_open);
+    const fuelRun = this.finishVolley(robot, proposal, input, localNav);
+    if (fuelRun) proposal = fuelRun;
+    const v = Math.hypot(proposal.vx, proposal.vz);
+    const stalled = this.stalled(x, z, time, v > .36 || Boolean(this.crossing));
+    let goal = { ...proposal };
+    const reasons = fuelRun ? ['refill_after_volley'] : [];
+    if (this.escape && (Math.abs(x - this.escape.gate) >= span || time - this.escape.start > 2.2)) {
+      this.escape = null;
+    }
+    if (!this.escape && mouth && (!input.trench_open || stalled || (v < .43 && !this.crossing))) {
+      const entered = this.trenchApproach.get(mouth.x);
+      const side = (entered && time - entered[1] < 2.4 && (!input.trench_open || stalled) ? entered[0] : null)
+        || Math.sign(x - mouth.x) || Math.sign(proposal.vx) || 1;
+      this.escape = { gate: mouth.x, side, start: time };
+      if (!input.trench_open || stalled) this.blocked.set(mouth.x, time + 8);
+      this.crossing = null;
+    }
+    if (this.escape) {
+      const { side } = this.escape;
+      goal.vx = side * .67 * speed;
+      goal.vz = 0;
+      goal.omega = 0;
+      goal.intake = false;
+      reasons.push('trench_straight_exit');
+    } else {
+      const gate = this.crossing?.gate ?? wallX.find(g => Math.abs(x - g) <= 2.5 && (g - x) * proposal.vx > .38);
+      const clear = input.trench_open && !(gate != null && this.blocked.get(gate) > time);
+      const nav = fieldNavigation(clear);
+      let plan = this.crossing;
+      if (plan && ((x - plan.farX) * plan.side < .10
+                    || time - plan.started > 5. || (stalled && time - plan.started > 1.45))) {
+        plan = null;
+        this.crossing = null;
+      }
+      if (plan && !plan.entered && proposal.vx * plan.side > .7) {
+        if (plan.reversing == null) plan.reversing = time;
+        if (time - plan.reversing >= .63) plan = null;
+      } else if (plan) {
+        plan.reversing = null;
+      }
+      if (!plan && !clear && gate != null && Math.abs(x - gate) >= .18 && (gate - x) * proposal.vx > .38) {
+        const desired = clamp(z + proposal.vz * .5, -HALF_W + .52, HALF_W - .52);
+        if (Math.abs(desired) >= 2.62 && (input.carrying_fuel || this.blocked.get(gate) > time)) {
+          const chosen = pickCrossing(x, z, gate, nav, desired);
+          if (chosen) plan = { ...chosen, started: time };
+        }
+      }
+      this.crossing = plan;
+      if (plan) {
+        const aligned = Math.abs(z - plan.z) < .42;
+        plan.entered ||= aligned && (x - plan.nearX) * plan.side < .47;
+        const direct = aligned && nav.los(x, z, plan.farX, plan.z);
+        const target = direct || plan.entered ? { x: plan.farX, z: plan.z } : { x: plan.nearX, z: plan.z };
+        const next = nav.plan(x, z, target.x, target.z).find(p => Math.hypot(p.x - x, p.z - z) > .16) ?? target;
+        Object.assign(goal, toward(x, z, next, speed * .87));
+        reasons.push('committed_bump_crossing');
+      } else if (!proposal.shoot && v > .32 * speed && v < .66 * speed) {
+        const ahead = [x + 1.06 * proposal.vx / v, z + 1.06 * proposal.vz / v];
+        if (!input.fuel.some(p => Math.hypot(p[0] - ahead[0], p[1] - ahead[1]) < .71)
+            && nav.los(x, z, x + 1.55 * proposal.vx / v, z + 1.55 * proposal.vz / v)) {
+          goal.vx *= .67 * speed / v;
+          goal.vz *= .67 * speed / v;
+          reasons.push('open_field_pace');
+        }
+      }
+      input = { ...input, trench_open: clear };
+    }
+    let control = keyboardCommand(robot, goal, input, { escape: this.escape?.side, analog: this.analog });
+    if (this.unstick && (time >= this.unstick.until || Math.hypot(this.unstick.x - x, this.unstick.z - z) < .40)) {
+      this.unstick = null;
+    }
+    if (this.escape || this.crossing || goal.shoot || v < .45) {
+      this.unstick = null;
+    } else {
+      const nav = fieldNavigation(input.trench_open);
+      if (!this.unstick && stalled && control.reasons.includes('no_clear_motion')) {
+        const target = clearOfBlockage(x, z, goal, input, nav);
+        if (target) this.unstick = { ...target, until: time + .70 };
+      }
+      if (this.unstick && nav.los(x, z, this.unstick.x, this.unstick.z)) {
+        const move = toward(x, z, this.unstick, .56 * speed);
+        const trial = keyboardCommand(robot, { ...goal, ...move }, input, { analog: this.analog });
+        if (Math.hypot(trial.executed.vx, trial.executed.vz) > .35) {
+          control = trial;
+          reasons.push('stalled_drive_escape');
+        }
+      }
+    }
+    this.previous = control.executed;
+    return { ...control, reasons: [...reasons, ...control.reasons], route: this.crossing ? {
+      lane_z_m: this.crossing.z, crossing_x_m: this.crossing.gate, type: 'bump',
+    } : null };
+  }
+}

@@ -9,6 +9,7 @@ import { ROBOTS } from '../../js/robotConfigs.js';
 import { ACT_BIN, FUEL_OBS_GRID, OBS_LAYOUT, actionToCmd, buildObs } from '../../js/nn/obs.js';
 import { Policy } from '../../js/nn/policy.js';
 import { keyboardCommand } from './frsim-controls.mjs';
+import { DrivePlanner } from './frsim-drive-planner.mjs';
 
 const phases = ['transition', 'shift1', 'shift2', 'shift3', 'shift4', 'endgame'];
 const ends = [130, 105, 80, 55, 30, 0];
@@ -103,14 +104,18 @@ export function liveObservation(input, policy) {
       i >= b.start && i < Math.min(policy.inDim, b.start + b.size)).length])) };
 }
 
-export function decide(input, policy) {
-  const { obs, robot, imputed } = liveObservation(input, policy);
+export function decide(input, policy, planner = null) {
+  const state = planner ? planner.observe(input) : input;
+  const { obs, robot, imputed } = liveObservation(state, policy);
   const { mu, logits } = policy.forward(obs);
   if (![...mu, ...logits].every(Number.isFinite)) throw new Error('Checkpoint produced a non-finite action');
   const probabilities = Object.fromEntries(ACT_BIN.map((key, i) => [key, 1 / (1 + Math.exp(-logits[i]))]));
   const action = [...mu, ...Array.from(logits, v => Number(v > 0))];
   const cmd = actionToCmd(robot, action);
-  return { action, probabilities, cmd, imputed, controls: keyboardCommand(robot, cmd, input) };
+  const controls = planner ? planner.command(robot, cmd, state) : keyboardCommand(robot, cmd, state);
+  const load = planner ? { estimate: state.remembered_fill, policyFill: state.hopper_fill,
+    carrying: state.carrying_fuel, trenchOpen: state.trench_open } : null;
+  return { action, probabilities, cmd, imputed, load, controls };
 }
 
 export async function loadLivePolicy(path, adapter) {
@@ -146,10 +151,11 @@ export async function loadLivePolicy(path, adapter) {
 
 async function main() {
   const { policy, metadata } = await loadLivePolicy(process.argv[2], process.argv[3]);
+  const planner = new DrivePlanner();
   console.log(JSON.stringify(metadata));
   const lines = createInterface({ input: process.stdin });
   for await (const line of lines) {
-    if (line.trim()) console.log(JSON.stringify(decide(JSON.parse(line), policy)));
+    if (line.trim()) console.log(JSON.stringify(decide(JSON.parse(line), policy, planner)));
   }
 }
 

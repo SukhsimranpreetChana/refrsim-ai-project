@@ -31,6 +31,17 @@ def hopper_fill(rgb, rail, projection=None, robot=None):
     return round(float(np.clip((max(values) - .02) / .56, 0, 1)), 3) if values else None
 
 
+def high_hopper_fuel(rgb, projection, x, z):
+    if projection is None:
+        return None
+    pixels, _ = project(np.array([[x, .74, z]]), *projection)
+    u, v = np.round(pixels[0]).astype(int)
+    if not 36 <= u <= rgb.shape[1] - 36 or not 10 <= v <= rgb.shape[0] - 10:
+        return None
+    # A positive read is evidence of a bulging load. The net can hide it from other angles.
+    return bool(yellow(rgb[v - 10:v + 10, u - 36:u + 36]).mean() >= .24)
+
+
 def visible_fuel(rgb, projection, rail):
     """Estimate visible ball centers on a plane 7.5 cm above the carpet."""
     if projection is None:
@@ -106,4 +117,5 @@ class LiveVision:
                 'chassis_visible': rail is not None, 'velocity_mps': velocity,
                 'yaw_rad': yaw, 'omega_rad_s': omega, 'yaw_source': yaw_source,
                 'hopper_fill': hopper_fill(rgb, rail, self.tracker.projection, (x, z)),
+                'high_hopper_fuel': high_hopper_fuel(rgb, self.tracker.projection, x, z),
                 'fuel': fuel, 'camera': camera}
