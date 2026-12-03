@@ -88,9 +88,10 @@ class InputLease:
 
 
 class MatchDrive:
-    def __init__(self, keyboard, window, fps):
+    def __init__(self, keyboard, window, fps, *, solo_feed=False):
         self.lease = InputLease(keyboard, window)
         self.period = 1 / fps
+        self.solo_feed = solo_feed
         self.lost_at = None
         self.last_flip = -float('inf')
         self.flips = 0
@@ -121,7 +122,8 @@ class MatchDrive:
                 return {'source': 'guard', 'reason': 'waiting_for_match', 'events': events}
             if self.lost_at is None:
                 self.lost_at = now
-            if (row['position_x_m'] is None and now - self.lost_at >= .85
+            flip_delay = .52 if self.solo_feed else .85
+            if (row['position_x_m'] is None and now - self.lost_at >= flip_delay
                     and now - self.last_flip >= 1.35 and self.flips < 2):
                 if self.lease.set(['v'], captured, duration=.08):
                     self.flips += 1
@@ -139,7 +141,9 @@ class MatchDrive:
             self.turn_residual = 0.
         self.turn_residual += turn * self.period
         pulse = min(.27, abs(self.turn_residual))
-        if pulse >= TURN_BURST_MIN:
+        if self.solo_feed and abs(turn) >= .88:
+            pulse = min(.27, self.period + .045)
+        if pulse >= (.048 if self.solo_feed else TURN_BURST_MIN):
             keys.append('j' if turn > 0 else 'l')
             self.last_turn = min(1., pulse / self.period) * (1. if turn > 0 else -1.)
             self.turn_residual = 0.

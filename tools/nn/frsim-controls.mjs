@@ -31,7 +31,8 @@ export function feedLane(x, z) {
   });
 }
 
-export function keyboardCommand(robot, command, input, { escape = 0, analog = false, feed = false } = {}) {
+export function keyboardCommand(robot, command, input,
+  { escape = 0, analog = false, feed = false, keepHome = false, scoreTiming = null, keyboardTurnRate } = {}) {
   const { x, z } = robot.pos;
   const speed = robot.cfg.drive.maxSpeed;
   const velocity = input.velocity_mps ?? [0, 0];
@@ -69,7 +70,9 @@ export function keyboardCommand(robot, command, input, { escape = 0, analog = fa
 
   let motion = { keys: [], vx: 0, vz: 0 };
   let cost = vx * vx + vz * vz;
-  if (analog && wantsMove && nearClear && nav.los(x, z, x + .38 * vx, z + .38 * vz)) {
+  const edge = blueBumperEdge(input.yaw_rad);
+  const staysHome = (u, tx) => !keepHome || u <= 0 || tx < edge - .23;
+  if (analog && wantsMove && nearClear && staysHome(vx, x + .38 * vx) && nav.los(x, z, x + .38 * vx, z + .38 * vz)) {
     motion = { keys: ['analog'], vx, vz };
   } else if (axes && wantsMove && Math.hypot(...axes) > .2) {
     const norm = Math.hypot(...axes), fx = axes[0] / norm, fz = axes[1] / norm;
@@ -83,6 +86,7 @@ export function keyboardCommand(robot, command, input, { escape = 0, analog = fa
         const error = (u - vx) ** 2 + (v - vz) ** 2;
         if (error >= cost) continue;
         const tx = x + .38 * u + .08 * velocity[0], tz = z + .38 * v + .08 * velocity[1];
+        if (!staysHome(u, tx)) continue;
         const free = escape
           ? Math.abs(tz) <= HALF_W - .38 && Math.abs(z - tz) < .30
           : nearClear ? nav.los(x, z, tx, tz) : (u * vx + v * vz > 0 && nav.free(tx, tz));
@@ -93,15 +97,17 @@ export function keyboardCommand(robot, command, input, { escape = 0, analog = fa
     }
   }
   if (wantsMove && !motion.keys.length) reasons.push(axes ? 'no_clear_motion' : 'drive_axes_unavailable');
-  const rotation = clamp(command.omega / robot.cfg.drive.maxOmega, -1, 1);
+  const turnRate = keyboardTurnRate ?? robot.cfg.drive.maxOmega;
+  const rotation = clamp(command.omega / turnRate, -1, 1);
   const turn = Math.abs(rotation) >= .07 && !escape && !underTrench(x, z, .05) ? rotation : 0;
   if (!turn && Math.abs(rotation) >= .07) reasons.push('trench_clearance');
   // The key remains down between decisions. Allow for travel and residual velocity toward the line.
-  const edge = blueBumperEdge(input.yaw_rad);
   const onDeparture = Math.max(velocity[0], motion.vx) > .45
     && x + .26 * Math.max(velocity[0], motion.vx) > edge - .10;
-  const shoot = command.shoot && input.inside_blue_zone === true && input.hub_lights.blue === true && !onDeparture;
+  const shoot = command.shoot && input.inside_blue_zone === true && !onDeparture
+    && (input.hub_lights.blue === true || scoreTiming === 'lead' || scoreTiming === 'grace');
   if (command.shoot && !shoot) reasons.push('score_window');
+  if (shoot && scoreTiming) reasons.push(scoreTiming === 'lead' ? 'shot_before_open' : 'shot_after_close');
   // The score trigger feeds toward home when safely outside its scoring zone.
   // Keep it released during the crossing, including motion left over from the last press.
   const feedX = x + .42 * Math.min(0, velocity[0], motion.vx);
@@ -116,7 +122,7 @@ export function keyboardCommand(robot, command, input, { escape = 0, analog = fa
   if (command.outtake) mechanism.push('o');
   if (shoot || pass) mechanism.push('space');
   return { keys: [...motion.keys, ...mechanism], turn, reasons, executed: {
-    vx: motion.vx, vz: motion.vz, omega: turn * robot.cfg.drive.maxOmega,
+    vx: motion.vx, vz: motion.vz, omega: turn * turnRate,
     intake: command.intake, shoot, pass, outtake: command.outtake,
   } };
 }

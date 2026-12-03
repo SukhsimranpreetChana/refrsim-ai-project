@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { BLUE } from '../../js/constants.js';
+import { BLUE, BUMP, HUB } from '../../js/constants.js';
 import { Field } from '../../js/field.js';
+import { towerRect } from '../../js/nav.js';
 import { ROBOTS } from '../../js/robotConfigs.js';
-import { keyboardCommand } from './frsim-controls.mjs';
+import { fieldNavigation, keyboardCommand } from './frsim-controls.mjs';
 import { DrivePlanner } from './frsim-drive-planner.mjs';
 import { SoloPlanner, scoringWindow } from './frsim-solo-planner.mjs';
 
@@ -186,4 +187,118 @@ test('visible fuel in the alliance zone can be swept while shooting', () => {
   assert.ok(plan.target.x < robot.pos.x);
   assert.equal(plan.command.intake, true);
   assert.equal(plan.command.shoot, true);
+});
+
+test('clearing the trench approach starts the AUTO sweep', () => {
+  const planner = new DrivePlanner({ feed: true });
+  const extra = { phase: 'auto', clock_s: 20 };
+  const first = robotAt(gate - .03, -3.5);
+  const start = planner.observe(observation(0, 0, first.pos.x, first.pos.z, extra));
+  assert.equal(planner.command(first, idle, start).solo_plan.stage, 'cross');
+  const clear = robotAt(gate + 1.178, -3.5);
+  const next = planner.observe(observation(.83, 0, clear.pos.x, clear.pos.z, extra));
+  const control = planner.command(clear, idle, next);
+  assert.equal(control.solo_plan.stage, 'line_up');
+  assert.ok(control.solo_plan.target.x > clear.pos.x);
+  assert.equal(control.executed.intake, true);
+});
+
+test('a home scoring sweep cannot commit an outbound crossing', () => {
+  const planner = new DrivePlanner({ feed: true });
+  const robot = robotAt(-5.65, -3.14);
+  const fuel = Array.from({ length: 24 }, (_, i) => [-5.15 + .013 * i, -3.25 + .01 * i]);
+  const state = planner.observe(observation(70, .4, robot.pos.x, robot.pos.z, { inside_blue_zone: true, fuel }));
+  const control = planner.command(robot, idle, state);
+  assert.equal(control.solo_plan.kind, 'sweep_alliance_zone');
+  assert.equal(control.route, null);
+  assert.equal(control.executed.shoot, true);
+  const edge = robotAt(-4.1, -3.1);
+  const keep = keyboardCommand(edge, { ...idle, vx: 2.8, shoot: true }, state, { keepHome: true });
+  assert.ok(keep.executed.vx <= 0);
+});
+
+test('a loaded collector at midfield heads to a clear feed lane', () => {
+  const planner = new DrivePlanner({ feed: true });
+  const robot = robotAt(-.70, .28);
+  const fuel = Array.from({ length: 36 }, (_, i) => [.3 + .04 * i, .19 - .025 * i]);
+  const state = planner.observe(observation(42, .78, robot.pos.x, robot.pos.z, {
+    fuel, phase: 'shift1', clock_s: 122, hub_lights: { blue: false, red: true },
+  }));
+  const control = planner.command(robot, { ...idle, vx: -2.8 }, state);
+  assert.equal(control.solo_plan.kind, 'feed_stockpile');
+  assert.ok(Math.abs(control.solo_plan.target.z) > 1.5);
+  assert.ok(control.executed.vz > .65);
+  assert.equal(control.executed.pass, false);
+  assert.equal(control.route, null);
+});
+
+test('a stalled BUMP crossing backs off along the lane', () => {
+  const planner = new DrivePlanner({ feed: true });
+  const robot = robotAt(gate + .92, (HUB.size + BUMP.width) / 2);
+  let control;
+  for (let i = 0; i <= 7; i++) {
+    const state = planner.observe(observation(i / 6, .90, robot.pos.x, robot.pos.z, { clock_s: 84 }));
+    control = planner.command(robot, { ...idle, vx: -2.5, omega: 3 }, state);
+    if (i === 0) assert.ok(control.executed.vx < -3);
+  }
+  assert.ok(control.reasons.includes('bump_backout'));
+  assert.ok(control.executed.vx > 1);
+  assert.equal(control.executed.vz, 0);
+  assert.equal(control.executed.omega, 0);
+});
+
+test('a jammed home sweep steers away from the rail while scoring', () => {
+  const planner = new DrivePlanner({ feed: true });
+  const robot = robotAt(-7.35, -3.18);
+  const fuel = Array.from({ length: 18 }, (_, i) => [-7.10 + .064 * i, -3.76 + .002 * i]);
+  let control;
+  for (let i = 0; i <= 6; i++) {
+    const state = planner.observe(observation(60 + i / 6, .28, robot.pos.x, robot.pos.z, {
+      inside_blue_zone: true, fuel, velocity_mps: [0, 0],
+    }));
+    control = planner.command(robot, idle, state);
+  }
+  assert.ok(control.reasons.includes('stalled_drive_escape'));
+  assert.ok(control.executed.vz > .5);
+  assert.equal(control.executed.shoot, true);
+  assert.equal(control.route, null);
+});
+
+test('FUEL under the tower gets an intake pose outside the tower footprint', () => {
+  const planner = new SoloPlanner({ feed: true });
+  const robot = robotAt(-5.6, .9);
+  const tower = towerRect(BLUE);
+  const fuel = Array.from({ length: 14 }, (_, i) => [tower.x + .49 + .004 * i, tower.z + .013 * i]);
+  const state = observation(75, .07, robot.pos.x, robot.pos.z, {
+    phase: 'transition', clock_s: 138, inside_blue_zone: true, fuel,
+  });
+  const plan = planner.collectHomeSupply(robot, state, fieldNavigation(false), scoringWindow(state));
+  assert.equal(plan.kind, 'collect_home_supply');
+  assert.ok(plan.target.x > tower.x + tower.hx + .40);
+  assert.ok(plan.expected_fuel >= 10);
+  assert.equal(plan.command.intake, true);
+  assert.equal(plan.command.shoot, true);
+});
+
+test('the solo shooter covers launch lead and closing grace from home', () => {
+  const planner = new DrivePlanner({ feed: true });
+  const robot = robotAt(-5.95, 1.4);
+  const view = (time, phase, clock, blue, red, inside = true) => planner.observe(observation(
+    time, .69, robot.pos.x, robot.pos.z, { phase, clock_s: clock,
+      hub_lights: { blue, red }, inside_blue_zone: inside, clock_age_s: .22 },
+  ));
+
+  planner.command(robot, idle, view(80, 'shift2', 81, true, false));
+  const after = planner.command(robot, idle, view(80.4, 'shift3', 80, false, true));
+  assert.equal(after.executed.shoot, true);
+  assert.ok(after.reasons.includes('shot_after_close'));
+  const expired = planner.command(robot, idle, view(82.25, 'shift3', 78, false, true));
+  assert.equal(expired.executed.shoot, false);
+
+  planner.command(robot, idle, view(104, 'shift3', 57, false, true));
+  const lead = planner.command(robot, idle, view(104.8, 'shift3', 56, false, null));
+  assert.equal(lead.executed.shoot, true);
+  assert.ok(lead.reasons.includes('shot_before_open'));
+  const outside = planner.command(robot, { ...idle, shoot: true }, view(104.9, 'shift3', 56, false, null, false));
+  assert.equal(outside.executed.shoot, false);
 });

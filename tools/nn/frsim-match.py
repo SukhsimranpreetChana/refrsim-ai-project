@@ -155,10 +155,15 @@ class LiveHud:
             for side, points in scores.items():
                 if points is not None:
                     prior = self.prior_scores.get(side)
-                    if (prior is not None and prior[0] == points and self.job_time - prior[1] <= 3.
-                            and points >= self.confirmed.get(side, 0)):
-                        self.confirmed[side] = points
-                        self.score_time[side] = self.job_time
+                    if prior is not None and self.job_time - prior[1] <= 3. and prior[0] >= self.confirmed.get(side, 0):
+                        if points == prior[0]:
+                            self.confirmed[side] = points
+                            self.score_time[side] = self.job_time
+                        elif not ending and side in self.confirmed:
+                            advance = 0 < points - prior[0] <= 32 * (self.job_time - prior[1]) + 3
+                            plausible = prior[0] - self.confirmed[side] <= 32 * (prior[1] - self.score_time[side]) + 3
+                            if advance and plausible:
+                                self.confirmed[side], self.score_time[side] = prior
                     self.prior_scores[side] = (points, self.job_time)
             self.job = None
         if self.job is None and timestamp - self.job_time >= .26:
@@ -170,6 +175,7 @@ class LiveHud:
 
         fresh = timestamp - self.updated <= HUD_MAX_AGE
         return {'phase': self.phase if fresh else None, 'clock_s': self.clock if fresh else None,
+                'clock_age_s': round(timestamp - self.updated, 3) if fresh else None,
                 'end_confirmed': fresh and (self.phase == 'final_scoring' or self.zero_end_reads >= 2),
                 'hub_lights': lights, 'blue_hub_lit': lights['blue'],
                 'score_age_s': round(timestamp - self.score_time['blue'], 3) if 'blue' in self.score_time else None,
@@ -205,7 +211,7 @@ def run_match(args, keyboard, policy, log):
                 if window is None:
                     if pressed and foreground and args.window_title.casefold() in foreground[1].casefold():
                         window = foreground
-                        driver = MatchDrive(keyboard, window, args.fps)
+                        driver = MatchDrive(keyboard, window, args.fps, solo_feed=args.solo_feed)
                         log.emit('armed', capture_s=round(timestamp, 3), window=foreground[1])
                         print('Armed. Waiting for a playable HUD and field localization.', file=sys.stderr, flush=True)
                     continue

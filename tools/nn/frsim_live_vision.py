@@ -100,7 +100,8 @@ class LiveVision:
             self.previous = (timestamp, x, z)
             measured_heading = rear_heading(rgb, self.tracker.projection, (x, z), rail)
             if measured_heading is None:
-                trim, measured_heading = body_rail(rgb, self.tracker.projection, (x, z), self.heading.angle)
+                predicted = self.heading.predict(timestamp, turn)
+                trim, measured_heading = body_rail(rgb, self.tracker.projection, (x, z), predicted)
                 if trim is not None:
                     marker = 'chassis_trim'
                     if rail is None:

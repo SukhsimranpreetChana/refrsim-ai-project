@@ -105,14 +105,14 @@ function toward(x, z, target, speed) {
   return { vx: gain * dx, vz: gain * dz };
 }
 
-function pickCrossing(x, z, gate, nav, projectedZ) {
+function pickCrossing(x, z, gate, nav, projectedZ, avoidZ) {
   const side = Math.sign(x - gate);
   const nearX = gate + side * span;
   const farX = gate - side * span;
   let chosen = null;
   for (const lane of [bumpZ, -bumpZ]) {
     if (!nav.los(nearX, lane, farX, lane)) continue;
-    const d = nav.distance(x, z, nearX, lane) + .25 * Math.abs(lane - projectedZ);
+    const d = nav.distance(x, z, nearX, lane) + .25 * Math.abs(lane - projectedZ) + (lane === avoidZ ? 4.5 : 0);
     if (Number.isFinite(d) && (!chosen || d < chosen.cost)) {
       chosen = { gate, side, z: lane, nearX, farX, cost: d };
     }
@@ -168,6 +168,7 @@ export class DrivePlanner {
     this.escape = null;
     this.progress = null;
     this.blocked = new Map();
+    this.bumpRetry = null;
     this.trenchApproach = new Map();
     this.lastTime = null;
     this.volley = null;
@@ -230,8 +231,12 @@ export class DrivePlanner {
     const approach = nearTrench(x, z, 1.12);
     if (approach && !mouth) this.trenchApproach.set(approach.x, [Math.sign(x - approach.x), time]);
     const localNav = fieldNavigation(input.trench_open);
+    const scoreTiming = this.solo?.scoreTiming(robot, input) ?? null;
+    if (scoreTiming) input = { ...input, score_timing: scoreTiming };
     const soloPlan = this.solo?.choose(robot, proposal, input);
     if (soloPlan) proposal = { ...proposal, pass: false, outtake: false, ...soloPlan.command };
+    const destination = soloPlan?.target;
+    const keepHome = Boolean(this.solo?.feed && input.inside_blue_zone && soloPlan?.command.shoot);
     const fuelRun = soloPlan ? null : this.finishVolley(robot, proposal, input, localNav);
     if (fuelRun) proposal = fuelRun;
     const v = Math.hypot(proposal.vx, proposal.vz);
@@ -257,12 +262,18 @@ export class DrivePlanner {
       goal.intake = false;
       reasons.push('trench_straight_exit');
     } else {
-      const gate = this.crossing?.gate ?? wallX.find(g => Math.abs(x - g) <= 2.5 && (g - x) * proposal.vx > .38);
+      const gate = this.crossing?.gate ?? wallX.find(g => Math.abs(x - g) <= 2.5 && (
+        destination ? (x - g) * (destination.x - g) < 0 && Math.abs(destination.x - g) > .62
+          : (g - x) * proposal.vx > .38));
       const clear = input.trench_open && !(gate != null && this.blocked.get(gate) > time);
       const nav = fieldNavigation(clear);
       let plan = this.crossing;
-      if (plan && ((x - plan.farX) * plan.side < .10
-                    || time - plan.started > 5. || (stalled && time - plan.started > 1.45))) {
+      const done = plan && (plan.backing
+        ? (x - plan.nearX) * plan.side >= -.13 || time > plan.backing
+        : (x - plan.farX) * plan.side < .10 || time - plan.started > 5.);
+      const retarget = plan && !plan.entered && destination && (destination.x - plan.gate) * plan.side > .1;
+      if (plan && (done || retarget || keepHome)) {
+        if (plan.backing) this.bumpRetry = { gate: plan.gate, z: plan.z, until: time + 5. };
         plan = null;
         this.crossing = null;
       }
@@ -272,43 +283,65 @@ export class DrivePlanner {
       } else if (plan) {
         plan.reversing = null;
       }
-      if (!plan && !clear && gate != null && Math.abs(x - gate) >= .18 && (gate - x) * proposal.vx > .38) {
-        const desired = clamp(z + proposal.vz * .5, -HALF_W + .52, HALF_W - .52);
-        if (Math.abs(desired) >= 2.62 && (input.carrying_fuel || this.blocked.get(gate) > time)) {
-          const chosen = pickCrossing(x, z, gate, nav, desired);
-          if (chosen) plan = { ...chosen, started: time };
+      const crossingIntent = destination ? (x - gate) * (destination.x - gate) < 0 : (gate - x) * proposal.vx > .38;
+      if (!plan && !keepHome && gate != null && Math.abs(x - gate) >= .18 && crossingIntent) {
+        const desired = destination?.z ?? clamp(z + proposal.vz * .5, -HALF_W + .52, HALF_W - .52);
+        const wantsBump = destination && Math.abs(Math.abs(desired) - bumpZ) < .25;
+        if (wantsBump || (!clear && Math.abs(desired) >= 2.62 && (input.carrying_fuel || this.blocked.get(gate) > time))) {
+          const avoidZ = this.bumpRetry?.gate === gate && this.bumpRetry.until > time ? this.bumpRetry.z : null;
+          const chosen = pickCrossing(x, z, gate, nav, desired, avoidZ);
+          if (chosen) plan = { ...chosen, started: time, progressX: x, progressAt: time };
         }
       }
       this.crossing = plan;
       if (plan) {
-        const aligned = Math.abs(z - plan.z) < .42;
-        plan.entered ||= aligned && (x - plan.nearX) * plan.side < .47;
-        const direct = aligned && nav.los(x, z, plan.farX, plan.z);
-        const target = direct || plan.entered ? { x: plan.farX, z: plan.z } : { x: plan.nearX, z: plan.z };
-        const next = nav.plan(x, z, target.x, target.z).find(p => Math.hypot(p.x - x, p.z - z) > .16) ?? target;
-        Object.assign(goal, toward(x, z, next, speed * .87));
-        reasons.push('committed_bump_crossing');
+        const aligned = Math.abs(z - plan.z) < .30;
+        const direct = aligned && nav.los(x, z, plan.farX, z);
+        plan.entered ||= direct && (x - plan.nearX) * plan.side < .30;
+        if ((plan.progressX - x) * plan.side >= .19) {
+          plan.progressX = x;
+          plan.progressAt = time;
+        }
+        if (!plan.backing && plan.entered && time - plan.progressAt >= 1.0) plan.backing = time + 1.45;
+        if (plan.backing) {
+          Object.assign(goal, { vx: plan.side * .85 * speed, vz: 0, omega: 0, intake: false, pass: false });
+          reasons.push('bump_backout');
+        } else if (direct) {
+          Object.assign(goal, { vx: -plan.side * speed, vz: 0, omega: 0 });
+          reasons.push('committed_bump_crossing');
+          if (!plan.entered) plan.progressAt = time;
+        } else {
+          const target = { x: plan.entered ? plan.farX : plan.nearX, z: plan.z };
+          const next = nav.plan(x, z, target.x, target.z).find(p => Math.hypot(p.x - x, p.z - z) > .16) ?? target;
+          Object.assign(goal, toward(x, z, next, speed * .79));
+          reasons.push('committed_bump_crossing');
+          if (!plan.entered) plan.progressAt = time;
+        }
       } else if (!proposal.shoot && v > .32 * speed && v < .66 * speed) {
         const ahead = [x + 1.06 * proposal.vx / v, z + 1.06 * proposal.vz / v];
         if (!input.fuel.some(p => Math.hypot(p[0] - ahead[0], p[1] - ahead[1]) < .71)
             && nav.los(x, z, x + 1.55 * proposal.vx / v, z + 1.55 * proposal.vz / v)) {
-          goal.vx *= .67 * speed / v;
-          goal.vz *= .67 * speed / v;
+          const pace = (this.solo?.feed ? .83 : .67) * speed / v;
+          goal.vx *= pace;
+          goal.vz *= pace;
           reasons.push('open_field_pace');
         }
       }
       input = { ...input, trench_open: clear };
     }
-    const options = { escape: this.escape?.side, analog: this.analog, feed: soloPlan?.kind === 'feed_stockpile' };
+    const options = { escape: this.escape?.side, analog: this.analog,
+      feed: soloPlan?.kind === 'feed_stockpile', keepHome, scoreTiming,
+      keyboardTurnRate: this.solo?.feed && !this.analog ? 4.8 : undefined };
     let control = keyboardCommand(robot, goal, input, options);
     if (this.unstick && (time >= this.unstick.until || Math.hypot(this.unstick.x - x, this.unstick.z - z) < .40)) {
       this.unstick = null;
     }
-    if (this.escape || this.crossing || goal.shoot || v < .45) {
+    if (this.escape || this.crossing || (goal.shoot && !keepHome) || v < .45) {
       this.unstick = null;
     } else {
       const nav = fieldNavigation(input.trench_open);
-      if (!this.unstick && stalled && control.reasons.includes('no_clear_motion')) {
+      if (!this.unstick && stalled && (control.reasons.includes('no_clear_motion') || (this.solo?.feed
+          && input.velocity_mps && Math.hypot(...input.velocity_mps) < .32 && v > 1.1))) {
         const target = clearOfBlockage(x, z, goal, input, nav);
         if (target) this.unstick = { ...target, until: time + .70 };
       }
@@ -322,7 +355,7 @@ export class DrivePlanner {
       }
     }
     this.previous = control.executed;
-    return { ...control, solo_plan: soloPlan ?? null, reasons: [...reasons, ...control.reasons], route: this.crossing ? {
+    return { ...control, solo_plan: soloPlan ?? null, score_timing: scoreTiming, reasons: [...reasons, ...control.reasons], route: this.crossing ? {
       lane_z_m: this.crossing.z, crossing_x_m: this.crossing.gate, type: 'bump',
     } : null };
   }

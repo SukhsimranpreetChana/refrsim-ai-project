@@ -544,6 +544,52 @@ Transition FUEL with zero fouls. Use
 `--adapter tools/nn/frsim-4414-replay-heads.json` to reproduce that arm.
 The standard solo feed launch uses the bundled transfer heads.
 
+#### Solo feed control and shift timing
+
+The Windows solo feed controller continues the opening sweep after
+clearing its crossing. It lines up before a BUMP, drives straight over
+it, and can back up along the lane if it stops making forward progress.
+Home scoring sweeps keep the robot in its scoring zone and can steer
+away from a blockage while holding Score. The plan can approach FUEL
+under the TOWER from outside its footprint.
+
+During inactive shifts, the robot uses clear feed lanes and steers a
+loaded robot away from the center line before passing. It can drive
+faster between piles and slow while it rotates the intake toward nearby
+FUEL. Hopper fullness comes from the live image estimate.
+
+The HUB planner estimates ball flight time so the trigger can open
+before activation and stay down briefly after closing. It checks the
+observed clock and HUB lights, and only uses these shots from the
+scoring zone. The log records `shot_before_open` and
+`shot_after_close`. During camera recovery, the launcher tries V
+sooner and resumes movement when it has a fresh field pose.
+
+The live match log from commit `a4ebe12` last confirmed 381 points.
+Replay of its 902 policy inputs found 79 BUMP overrides during home
+scoring sweeps. Replaying those inputs through this update produced
+zero such overrides. The same replay exercised three lead and ten
+grace decisions. This playback compares controls for identical
+observations. Closed-loop scores are measured in the benchmarks below.
+
+The six pairs on seeds 64321–64326 compared the previous and updated
+`--solo-feed` with the same checkpoint and transfer heads. The starts
+were right trench with hopper occlusion, left trench, left bump with
+hopper occlusion, hub, right bump with `--pose=-1.33,1.92,1.26`, and
+right trench with hopper occlusion and `--pose=-3.512,-3.500,-1.0`.
+
+| Project simulator result | Previous solo feed | Updated solo feed |
+| --- | ---: | ---: |
+| Mean match points | 340.7 | 389.2 |
+| Mean AUTO FUEL | 91.7 | 91.5 |
+| Mean Transition FUEL | 24.0 | 46.3 |
+| Mean FUEL passed | 173.0 | 262.0 |
+| Mean seconds commanding drive while nearly stationary | 9.5 | 9.4 |
+| Fouls across six matches | 0 | 0 |
+
+The updated controller scored higher in every pair. A new Windows
+match will measure the live effect.
+
 ### Run the driver in the project simulator
 
 To run a trained checkpoint through a full match, start this repository's

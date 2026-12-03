@@ -228,24 +228,32 @@ class Heading:
         self.angle = None
         self.last_seen = -math.inf
 
+    def predict(self, timestamp, turn):
+        dt = min(.40, max(0., timestamp - self.last)) if self.last is not None else 0.
+        return wrap(self.angle + turn * 4.8 * dt) if self.angle is not None else None
+
     def observe(self, timestamp, observed, turn, marker='rear_rail'):
         dt = min(.40, max(0., timestamp - self.last)) if self.last is not None else 0.
+        predicted = self.predict(timestamp, turn)
         self.last = timestamp
         prior = self.angle
-        if observed is not None and prior is not None and abs(wrap(observed - prior)) > .42 + 7.5 * dt:
+        tracking = timestamp - self.last_seen <= 1.6
+        if observed is not None and tracking and prior is not None and abs(wrap(observed - prior)) > .42 + 7.5 * dt:
             observed = None
         if observed is not None:
             self.angle = observed
             self.last_seen = timestamp
             source = marker
-        elif self.angle is not None and timestamp - self.last_seen <= 1.6:
-            self.angle = wrap(self.angle + turn * 4.8 * dt)
+        elif tracking and predicted is not None:
+            self.angle = predicted
             source = 'turn_estimate'
         else:
-            self.angle = None
-            source = 'unknown'
+            # Keep the last estimate as a search seed for the dark chassis trim.
+            # Driving receives no heading until a marker confirms one again.
+            self.angle = predicted
+            return None, None, 'unknown'
         omega = (wrap(self.angle - prior) / dt
-                 if self.angle is not None and prior is not None and dt >= .07 else None)
+                 if tracking and self.angle is not None and prior is not None and dt >= .07 else None)
         if omega is not None and abs(omega) > 12:
             omega = None
         return self.angle, omega, source
