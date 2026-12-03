@@ -24,6 +24,7 @@ const RAYS = 16, RAY_MAX = 4;
 const EGO_N = 12, EGO_CELL = 0.4;          // FUEL around the robot (robot frame), 4.8 m square
 const GX = 16, GZ = 8;                     // FUEL over the whole field (alliance frame)
 const NEAR = 8;                            // nearest FUEL positions
+export const FUEL_OBS_GRID = { egoWidth: EGO_N, egoCell: EGO_CELL, fieldX: GX, fieldZ: GZ };
 
 // which robot (one-hot): the 11 robots of v3, in their v3 order, then (v4) the ones added since
 export const V3_ROBOTS = ['2910', '4414', '8793', '971', '1678', '1690', '4946', '3928', '341', '4930', '1706'];

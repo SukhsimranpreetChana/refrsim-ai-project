@@ -47,8 +47,9 @@ class Input(ctypes.Structure):
 
 
 class WindowsKeyboard:
-    def __init__(self, score_key='space'):
+    def __init__(self, score_key='space', on_event=None):
         self.score_key = score_key
+        self.on_event = on_event
         self.user32 = ctypes.WinDLL('user32', use_last_error=True)
         self.user32.GetForegroundWindow.argtypes = ()
         self.user32.GetForegroundWindow.restype = ctypes.c_void_p
@@ -88,6 +89,8 @@ class WindowsKeyboard:
             events[index] = Input(INPUT_KEYBOARD, InputEvent(keyboard=keyboard))
         if self.user32.SendInput(len(events), events, ctypes.sizeof(Input)) != len(events):
             raise OSError(f'Windows rejected game input (Win32 error {ctypes.get_last_error()})')
+        if self.on_event is not None:
+            self.on_event([KEY_LABELS[key] for key in keys], not bool(flags & KEY_UP))
 
     def score_event(self, flags):
         self.key_events((SCORE_KEYS[self.score_key],), flags)
@@ -181,6 +184,7 @@ class BumpReturn:
         self.pose_guard = None
         self.park_anchor = None
         self.collection_pose_gap = False
+        self.collection_exit = None
         self.return_decision = None
         self.return_release = None
 
@@ -338,6 +342,9 @@ class BumpReturn:
         if self.drive is not None:
             start_time, start_x, _ = self.start
             outbound = self.state == 'collecting'
+            collection = row.get('collection_action')
+            learned_exit = collection == 'return' and x <= .55
+            last_pickup_x = -.48 if collection == 'collect' else .20
             progress = start_x - x if outbound else x - start_x
             # In v52 the chassis continued well past the first safe position
             # after releasing S. Release earlier when two strong poses show
@@ -365,8 +372,9 @@ class BumpReturn:
                 self.stop('drive_direction_mismatch')
             elif captured - start_time >= 1.35 and progress < .23:
                 self.stop('collection_not_advancing' if outbound else 'return_not_advancing')
-            elif outbound and x <= .20:
-                self.finish_drive('turnaround', 'reached_fuel')
+            elif outbound and (learned_exit or x <= last_pickup_x):
+                self.collection_exit = 'checkpoint_return' if learned_exit else 'pickup_limit'
+                self.finish_drive('turnaround', self.collection_exit if collection else 'reached_fuel')
                 self.turnaround_started = captured
             elif not outbound and release_reason:
                 self.finish_drive('settling' if self.verify_cycle else 'parked', 'released_at_home')

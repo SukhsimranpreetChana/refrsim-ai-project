@@ -14,6 +14,7 @@ from PIL import Image
 
 from frsim_braking import load_model
 from frsim_camera import FIELD_SIZE, ZoneTracker, rail_pixel
+from frsim_capture import CAPTURE_SIZE, HUD_CROP, screen_images as capture_screen
 from frsim_hud import (
     HEIGHT as HUD_HEIGHT,
     HUB_BADGE_X,
@@ -30,10 +31,6 @@ from frsim_space_test import PLAYING_PHASES, PULSE_SECONDS, SCORE_KEYS, SpaceTes
 from frsim_video import crop_arg, video_frames
 
 
-# Calibration for the 2560 x 1384 4414 third-person recording. The game
-# viewport starts below the browser toolbar, so its center is below frame center.
-CAPTURE_SIZE = (2560, 1384)
-HUD_CROP = (1074, 118, 1484, 200)
 SCORE_READBACK_SECONDS = 5.0
 SCORE_BASELINE_WAIT_SECONDS = 1.25
 CYCLE_ROUTE_RESERVE_SECONDS = 10.0
@@ -168,24 +165,11 @@ def announce_armed(timestamp, space_test):
 
 
 def screen_images(rect, fps, seconds, *, space_test=None):
-    from PIL import ImageGrab
-
-    left, top, width, height = rect
-    start = time.monotonic()
-    next_frame = start
-    while True:
-        delay = next_frame - time.monotonic()
-        if delay > 0:
-            time.sleep(delay)
-        captured = time.monotonic()
-        timestamp = captured - start
-        if seconds is not None and timestamp >= seconds:
-            return
+    def on_capture(timestamp, captured):
         if space_test is not None and space_test.before_capture(captured):
             announce_armed(timestamp, space_test)
-        image = ImageGrab.grab(bbox=(left, top, left + width, top + height))
-        yield timestamp, image.convert('RGB').resize(CAPTURE_SIZE, Image.Resampling.BICUBIC)
-        next_frame = captured + 1 / fps
+
+    return capture_screen(rect, fps, seconds, on_capture=on_capture)
 
 
 def observe_frames(frames, fps, *, alliance='red', space_test=None, diagnostic_frame=None,

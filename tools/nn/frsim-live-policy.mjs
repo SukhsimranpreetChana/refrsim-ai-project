@@ -1,0 +1,131 @@
+// Evaluate the simulator's actual policy on each live vision observation.
+import { createHash } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { createInterface } from 'node:readline';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { BLUE, HALF_L, HALF_W, TIMING } from '../../js/constants.js';
+import { ROBOTS } from '../../js/robotConfigs.js';
+import { ACT_BIN, FUEL_OBS_GRID, OBS_LAYOUT, actionToCmd, buildObs } from '../../js/nn/obs.js';
+import { Policy } from '../../js/nn/policy.js';
+
+const phases = ['transition', 'shift1', 'shift2', 'shift3', 'shift4', 'endgame'];
+const ends = [130, 105, 80, 55, 30, 0];
+const robotCfg = ROBOTS['4414'];
+let offset = 0;
+const blocks = Object.fromEntries(OBS_LAYOUT.map(([name, size]) => {
+  const start = offset;
+  offset += size;
+  return [name, { start, size }];
+}));
+
+const dot = (a, b) => a.reduce((sum, n, i) => sum + n * b[i], 0);
+function seen(x, z, camera) {
+  if (!camera || Math.abs(x) > HALF_L || Math.abs(z) > HALF_W) return false;
+  const v = [x - camera.center[0], .075 - camera.center[1], z - camera.center[2]];
+  const depth = dot(v, camera.basis[2]);
+  if (depth < .4) return false;
+  const u = camera.optical_center[0] + camera.focal * dot(v, camera.basis[0]) / depth;
+  const w = camera.optical_center[1] + camera.focal * dot(v, camera.basis[1]) / depth;
+  const [left, top, right, bottom] = camera.mask;
+  return u >= 6 && u < camera.size[0] - 6 && w >= 120 && w < camera.size[1] - 6
+    && (u < left || u > right || w < top || w > bottom);
+}
+
+export function liveObservation(input, policy) {
+  const { position_x_m: x, position_z_m: z, velocity_mps: velocity, hopper_fill: fill,
+    inside_blue_zone: inside, phase, clock_s: clock, hub_lights: lights, scores, fuel, camera } = input;
+  if (!Number.isFinite(x) || !Number.isFinite(z) || !lights || !scores
+    || !Array.isArray(fuel) || (phase !== 'auto' && !phases.includes(phase))) {
+    throw new Error('Live inference requires a playing phase, pose and HUD observation');
+  }
+  const cap = robotCfg.storage.capacity;
+  const robot = { cfg: robotCfg, alliance: BLUE, pos: { x, z }, yaw: 0, omega: 0,
+    vel: { x: velocity?.[0] ?? 0, z: velocity?.[1] ?? 0 },
+    stored: { length: (fill ?? 0) * cap }, maxCapacity: () => cap, capacity: () => cap,
+    inAllianceZone: () => inside === true };
+  const auto = phase === 'auto', shift = phases.indexOf(phase);
+  const duration = auto ? TIMING.auto : TIMING.teleop;
+  const phaseTime = Number.isFinite(clock) ? duration - Math.min(duration, clock) : 0;
+  const match = {
+    phase: auto ? 'auto' : 'teleop', phaseTime, shiftIndex: () => shift,
+    hubActive: side => lights[side] === true, total: side => scores[side] ?? 0,
+    hubNextChange: (side) => {
+      if (auto || shift === 0 || clock == null) return null;
+      // The last active HUB stays lit when the match moves into End Game.
+      const end = shift === 4 && lights[side] === true ? 0 : ends[shift];
+      return Math.max(0, clock - end);
+    },
+  };
+  const field = { balls: fuel.map(([x, z]) => ({ state: 'field', pos: { x, y: .075, z } })) };
+  const obs = buildObs(robot, null, match, field);
+
+  // Mechanism internals and effective/retracted capacity are unavailable to a screen reader.
+  const missing = new Set([9, 10, 11, 12, 13, 14, 16, 17]);
+  if (!velocity) [4, 5].forEach(i => missing.add(i));
+  if (fill == null) [7, 8].forEach(i => missing.add(i));
+  if (inside == null) missing.add(15);
+  const m = blocks.match.start;
+  if (clock == null) [2, 3].forEach(i => missing.add(m + i));
+  if (lights.blue == null) missing.add(m + 10);
+  if (lights.red == null) missing.add(m + 11);
+  if (clock == null || shift === 0 || lights.blue == null) missing.add(m + 12);
+  if (clock == null || shift === 0 || lights.red == null) missing.add(m + 13);
+  if (scores.blue == null || scores.red == null) missing.add(m + 14);
+  if (scores.blue == null) missing.add(m + 15);
+
+  // Never encode the unseen half of the field as empty FUEL bins.
+  const { egoWidth, egoCell, fieldX, fieldZ } = FUEL_OBS_GRID;
+  for (let i = 0; i < egoWidth; i++) for (let j = 0; j < egoWidth; j++) {
+    if (!seen(x + (i + .5 - egoWidth / 2) * egoCell, z + (j + .5 - egoWidth / 2) * egoCell, camera)) {
+      missing.add(blocks.fuelEgo.start + i * egoWidth + j);
+    }
+  }
+  for (let i = 0; i < fieldX; i++) for (let j = 0; j < fieldZ; j++) {
+    if (!seen(((i + .5) / fieldX * 2 - 1) * HALF_L, ((j + .5) / fieldZ * 2 - 1) * HALF_W, camera)) {
+      missing.add(blocks.fuelField.start + i * fieldZ + j);
+    }
+  }
+  for (let i = Math.min(blocks.fuelNear.size, fuel.length * 2); i < blocks.fuelNear.size; i++) {
+    missing.add(blocks.fuelNear.start + i);
+  }
+  for (let i = 0; i < blocks.fuelZones.size; i++) missing.add(blocks.fuelZones.start + i);
+  for (const i of missing) if (i < policy.inDim) obs[i] = policy.mean[i];
+  return { obs, robot, imputed: Object.fromEntries(Object.entries(blocks)
+    .filter(([, b]) => b.start < policy.inDim)
+    .map(([name, b]) => [name, Array.from(missing).filter(i =>
+      i >= b.start && i < Math.min(policy.inDim, b.start + b.size)).length])) };
+}
+
+export function decide(input, policy) {
+  const { obs, robot, imputed } = liveObservation(input, policy);
+  const { mu, logits } = policy.forward(obs);
+  if (![...mu, ...logits].every(Number.isFinite)) throw new Error('Checkpoint produced a non-finite action');
+  const probabilities = Object.fromEntries(ACT_BIN.map((key, i) => [key, 1 / (1 + Math.exp(-logits[i]))]));
+  return { action: [...mu, ...Array.from(logits, v => Number(v > 0))],
+    probabilities, cmd: actionToCmd(robot, [...mu, ...Array.from(logits, v => Number(v > 0))]), imputed };
+}
+
+async function main() {
+  const file = resolve(process.argv[2]);
+  const raw = await readFile(file);
+  const json = JSON.parse(raw.toString('utf8').replace(/^\uFEFF/, ''));
+  if (json.format !== 'rebuilt-nn-policy' || !Number.isInteger(json.obsDim)
+    || json.obsDim < blocks.fuelZones.start + blocks.fuelZones.size
+    || json.obsMean?.length !== json.obsDim || json.obsStd?.length !== json.obsDim) {
+    throw new Error('Pass an exported REBUILT policy with the FUEL observation blocks');
+  }
+  const policy = new Policy(json);
+  if (policy.recurrent) throw new Error('The live vision adapter currently supports exported MLP policies');
+  console.log(JSON.stringify({ checkpoint: file, sha256: createHash('sha256').update(raw).digest('hex'),
+    version: policy.version, obs_version: json.obsVersion, obs_dim: policy.inDim,
+    info: policy.info, architecture: policy.arch }));
+  const lines = createInterface({ input: process.stdin });
+  for await (const line of lines) {
+    if (line.trim()) console.log(JSON.stringify(decide(JSON.parse(line), policy)));
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  main().catch(error => { console.error(error.message); process.exitCode = 1; });
+}

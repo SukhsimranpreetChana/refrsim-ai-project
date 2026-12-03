@@ -75,7 +75,7 @@ def read_text(frame, box, whitelist=None, *, threshold=145, psm=7):
     if whitelist:
         cmd += ['-c', f'tessedit_char_whitelist={whitelist}']
     result = subprocess.run(cmd, check=True, capture_output=True, env=OCR_ENV,
-                            input=f'P5\n{width} {height}\n255\n'.encode() + mask)
+                            input=f'P5\n{width} {height}\n255\n'.encode() + mask, timeout=1.5)
     return result.stdout.decode('utf-8').strip()
 
 

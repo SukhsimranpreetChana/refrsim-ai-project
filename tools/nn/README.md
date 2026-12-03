@@ -307,10 +307,62 @@ The FRSim v42.1 robot picker lists about 115 FUEL for 4414 and 100 for 4946.
 The local controllers use capacity estimates of 62 and 96, respectively.
 The 4414 physical hopper can hold more than its planning estimate. Measure
 actual hopper fill and net clearance when comparing the games. The local
-controllers read pose, FUEL, and shooter state from our simulator. A live
-trial needs those observations and a way to send inputs in FRSim.
+controllers read pose, FUEL, and shooter state from our simulator. The
+live match runner below uses inputs it can obtain from the FRSim screen.
 
-### Port the driver to FRSim
+### Run the trained checkpoint in FRSim v52
+
+On Windows, prepare a fresh **Singleplayer Normal** match with Blue 4414
+and no opponent. Use the same BUMP start and fixed third-person view as the
+practice pilot. Face midfield with the intake. Maximize the game over the
+capture area, set Speed 2 to 50%, and use the W, S, F, 2, and Space bindings.
+The capture needs Pillow, NumPy, SciPy, and Tesseract. The policy process
+uses the Node installation from the training tools.
+
+```powershell
+python tools/nn/frsim-match.py --screen '0,0,2560,1384' --policy js/nn/shared/all-robot-model.json --log runs/frsim-4414-full-match.jsonl --seconds 240
+```
+
+Focus the game and hold F8 once for about a second. Start from the prepared
+match lobby or arm during the opening countdown so the pilot sees AUTO.
+It plays through End Game and reads the scoreboard after play ends. F8
+again or loss of game focus stops the session. If a drive loses its visual
+fix, it releases the keys and checks for a stationary pose in the same
+lane before it can resume.
+
+The local simulator resolves exported JSON through `js/nn/library.js`.
+`NNDriver.update` passes `buildObs` into `Policy.act`, then
+`actionToCmd` sets the robot's velocity and mechanism requests. The
+live process uses the same observation builder, forward pass, and action
+decoder. It loads the published All Robot Model by default. The intake,
+longitudinal velocity, and shoot outputs choose when to collect, return,
+and shoot. The practiced BUMP controller executes those requests at
+Speed 2 and handles braking and settling. This mode uses one lane, with
+strafe, turn, pass, and outtake held out of the live controls.
+
+The model accepts a v3 observation with 482 values. The camera supplies
+position, approximate velocity, visible FUEL projected onto the carpet,
+and hopper fill estimated from the yellow area above 4414's green rail.
+Heading and angular velocity use the fixed midfield-facing start and the
+straight driving constraint. Field rays and nominal robot properties come
+from the training simulator. The live score and HUB state come from the
+game HUD. The roster is empty apart from 4414 for this solo setup.
+
+The screen cannot read effective hopper capacity, intake deployment,
+hopper deployment, flywheel speed, shooter ready, shot, feeding, or
+turret yaw. These use their checkpoint means. The same applies to
+unseen FUEL cells, missing nearest FUEL entries, full-zone FUEL totals,
+and temporarily unreadable HUD or tracking channels. The log records
+the inferred observations and imputation counts with every proposal.
+
+The JSONL starts with the checkpoint path, hash, and version. It includes
+the model proposals, executed decisions, actual key down/up events, and
+reasons for any fallback or recovery. Its final `match_result` records
+whether the match end was seen, how many collect, return, and shoot actions
+came from the checkpoint, and the final score when confirmed after the
+end. `last_confirmed_score` is available when the final display is unreadable.
+
+### Run the driver in the project simulator
 
 To run a trained checkpoint through a full match, start this repository's
 browser game with `python serve.py --open`. Restart the local server if it

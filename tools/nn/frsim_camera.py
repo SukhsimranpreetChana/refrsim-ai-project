@@ -129,24 +129,24 @@ def fit_adjusted(landmarks, pixel, previous, side_sign=1):
     while len(working) >= 2:
         center, params, errors = adjusted_camera(working, previous, side_sign)
         if errors is None:
-            return None, None
+            return None, None, None
         if errors.max() <= 2.2:
             break
         del working[list(working)[int(np.argmax(errors))]]
     else:
-        return None, None
+        return None, None, None
 
     # Use the robot itself when the calibrated camera offset is unreliable.
     yaw, pitch, focal = params
     basis = camera_basis(yaw, pitch)
     ray = np.r_[(pixel - OPTICAL_CENTER) / focal, 1.] @ basis
     if ray[1] >= -.16:
-        return None, None
+        return None, None, None
     robot = center + (.58 - center[1]) / ray[1] * ray
     chase_distance = np.linalg.norm((robot - center)[[0, 2]])
     if not 2.0 <= chase_distance <= 5.8 or abs(robot[0]) > 8 or abs(robot[2]) > 3.8:
-        return None, None
-    return robot, params
+        return None, None, None
+    return robot, params, center
 
 
 def classify_zone(home_x, margin):
@@ -162,15 +162,21 @@ class ZoneTracker:
         self.side_sign = side_sign
         self.last_multi_tag = None
         self.adjusted_params = (YAW, PITCH, FOCAL_LENGTH_PX)
+        self.projection = None
+
+    def set_projection(self, center, yaw, pitch, focal):
+        signs = (self.side_sign, 1., self.side_sign)
+        self.projection = (center * signs, camera_basis(yaw, pitch) * signs, focal)
 
     def recover_camera(self, landmarks, gray, rgb):
         rail = rail_pixel(rgb)
         if rail is None:
             return None, len(landmarks)
         if len(landmarks) >= 2:
-            robot, params = fit_adjusted(landmarks, rail, self.adjusted_params, self.side_sign)
+            robot, params, center = fit_adjusted(landmarks, rail, self.adjusted_params, self.side_sign)
             if robot is not None:
                 self.adjusted_params = params
+                self.set_projection(center, *params)
                 return robot, len(landmarks)
 
         # Small distant tags can merge into a few pixels at the normal size.
@@ -179,19 +185,22 @@ class ZoneTracker:
         detected = detect_tags(np.asarray(enlarged))
         landmarks = {**{tag: corners / scale for tag, corners in detected.items()}, **landmarks}
         if len(landmarks) >= 2:
-            robot, params = fit_adjusted(landmarks, rail, self.adjusted_params, self.side_sign)
+            robot, params, center = fit_adjusted(landmarks, rail, self.adjusted_params, self.side_sign)
             if robot is not None:
                 self.adjusted_params = params
+                self.set_projection(center, *params)
                 return robot, len(landmarks)
         return None, len(landmarks)
 
     def observe(self, gray, timestamp, *, rgb=None):
+        self.projection = None
         landmarks = detect_tags(gray)
         robot, count = fit_calibrated(landmarks, self.side_sign)
         if robot is not None:
             x, _, z = robot
             if count >= 2:
                 self.last_multi_tag = (timestamp, x)
+                self.set_projection(robot + FOLLOW_OFFSET, YAW, PITCH, FOCAL_LENGTH_PX)
                 return classify_zone(x, .30), x * self.side_sign, z * self.side_sign, 'multiple_tags', count
             return classify_zone(x, .50), x * self.side_sign, z * self.side_sign, 'one_tag', count
 
