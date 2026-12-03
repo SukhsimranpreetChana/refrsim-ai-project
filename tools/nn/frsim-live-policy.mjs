@@ -8,6 +8,7 @@ import { BLUE, HALF_L, HALF_W, TIMING } from '../../js/constants.js';
 import { ROBOTS } from '../../js/robotConfigs.js';
 import { ACT_BIN, FUEL_OBS_GRID, OBS_LAYOUT, actionToCmd, buildObs } from '../../js/nn/obs.js';
 import { Policy } from '../../js/nn/policy.js';
+import { keyboardCommand } from './frsim-controls.mjs';
 
 const phases = ['transition', 'shift1', 'shift2', 'shift3', 'shift4', 'endgame'];
 const ends = [130, 105, 80, 55, 30, 0];
@@ -20,7 +21,7 @@ const blocks = Object.fromEntries(OBS_LAYOUT.map(([name, size]) => {
 }));
 
 const dot = (a, b) => a.reduce((sum, n, i) => sum + n * b[i], 0);
-function seen(x, z, camera) {
+export function seen(x, z, camera) {
   if (!camera || Math.abs(x) > HALF_L || Math.abs(z) > HALF_W) return false;
   const v = [x - camera.center[0], .075 - camera.center[1], z - camera.center[2]];
   const depth = dot(v, camera.basis[2]);
@@ -34,13 +35,14 @@ function seen(x, z, camera) {
 
 export function liveObservation(input, policy) {
   const { position_x_m: x, position_z_m: z, velocity_mps: velocity, hopper_fill: fill,
+    yaw_rad: yaw, omega_rad_s: omega,
     inside_blue_zone: inside, phase, clock_s: clock, hub_lights: lights, scores, fuel, camera } = input;
   if (!Number.isFinite(x) || !Number.isFinite(z) || !lights || !scores
     || !Array.isArray(fuel) || (phase !== 'auto' && !phases.includes(phase))) {
     throw new Error('Live inference requires a playing phase, pose and HUD observation');
   }
   const cap = robotCfg.storage.capacity;
-  const robot = { cfg: robotCfg, alliance: BLUE, pos: { x, z }, yaw: 0, omega: 0,
+  const robot = { cfg: robotCfg, alliance: BLUE, pos: { x, z }, yaw: yaw ?? 0, omega: omega ?? 0,
     vel: { x: velocity?.[0] ?? 0, z: velocity?.[1] ?? 0 },
     stored: { length: (fill ?? 0) * cap }, maxCapacity: () => cap, capacity: () => cap,
     inAllianceZone: () => inside === true };
@@ -62,6 +64,8 @@ export function liveObservation(input, policy) {
 
   // Mechanism internals and effective/retracted capacity are unavailable to a screen reader.
   const missing = new Set([9, 10, 11, 12, 13, 14, 16, 17]);
+  if (!Number.isFinite(yaw)) [2, 3].forEach(i => missing.add(i));
+  if (!Number.isFinite(omega)) missing.add(6);
   if (!velocity) [4, 5].forEach(i => missing.add(i));
   if (fill == null) [7, 8].forEach(i => missing.add(i));
   if (inside == null) missing.add(15);
@@ -76,8 +80,10 @@ export function liveObservation(input, policy) {
 
   // Never encode the unseen half of the field as empty FUEL bins.
   const { egoWidth, egoCell, fieldX, fieldZ } = FUEL_OBS_GRID;
+  const c = Math.cos(robot.yaw), s = Math.sin(robot.yaw);
   for (let i = 0; i < egoWidth; i++) for (let j = 0; j < egoWidth; j++) {
-    if (!seen(x + (i + .5 - egoWidth / 2) * egoCell, z + (j + .5 - egoWidth / 2) * egoCell, camera)) {
+    const u = (i + .5 - egoWidth / 2) * egoCell, v = (j + .5 - egoWidth / 2) * egoCell;
+    if (!seen(x + c * u + s * v, z - s * u + c * v, camera)) {
       missing.add(blocks.fuelEgo.start + i * egoWidth + j);
     }
   }
@@ -91,7 +97,7 @@ export function liveObservation(input, policy) {
   }
   for (let i = 0; i < blocks.fuelZones.size; i++) missing.add(blocks.fuelZones.start + i);
   for (const i of missing) if (i < policy.inDim) obs[i] = policy.mean[i];
-  return { obs, robot, imputed: Object.fromEntries(Object.entries(blocks)
+  return { obs, robot, missing, imputed: Object.fromEntries(Object.entries(blocks)
     .filter(([, b]) => b.start < policy.inDim)
     .map(([name, b]) => [name, Array.from(missing).filter(i =>
       i >= b.start && i < Math.min(policy.inDim, b.start + b.size)).length])) };
@@ -102,12 +108,13 @@ export function decide(input, policy) {
   const { mu, logits } = policy.forward(obs);
   if (![...mu, ...logits].every(Number.isFinite)) throw new Error('Checkpoint produced a non-finite action');
   const probabilities = Object.fromEntries(ACT_BIN.map((key, i) => [key, 1 / (1 + Math.exp(-logits[i]))]));
-  return { action: [...mu, ...Array.from(logits, v => Number(v > 0))],
-    probabilities, cmd: actionToCmd(robot, [...mu, ...Array.from(logits, v => Number(v > 0))]), imputed };
+  const action = [...mu, ...Array.from(logits, v => Number(v > 0))];
+  const cmd = actionToCmd(robot, action);
+  return { action, probabilities, cmd, imputed, controls: keyboardCommand(robot, cmd, input) };
 }
 
-async function main() {
-  const file = resolve(process.argv[2]);
+export async function loadLivePolicy(path, adapter) {
+  const file = resolve(path);
   const raw = await readFile(file);
   const json = JSON.parse(raw.toString('utf8').replace(/^\uFEFF/, ''));
   if (json.format !== 'rebuilt-nn-policy' || !Number.isInteger(json.obsDim)
@@ -115,11 +122,31 @@ async function main() {
     || json.obsMean?.length !== json.obsDim || json.obsStd?.length !== json.obsDim) {
     throw new Error('Pass an exported REBUILT policy with the FUEL observation blocks');
   }
+  const sha256 = createHash('sha256').update(raw).digest('hex');
+  let transfer = null;
+  if (adapter) {
+    const heads = JSON.parse(await readFile(adapter, 'utf8'));
+    const tail = Buffer.from(heads.weights, 'base64');
+    if (heads.format !== 'frsim-mlp-heads' || heads.base_sha256 !== sha256
+        || (json.arch || 'mlp') !== 'mlp' || tail.length !== 4 * 7 * (json.hidden.at(-1) + 1)) {
+      throw new Error('The transfer heads need their original MLP checkpoint');
+    }
+    const weights = Buffer.from(json.weights, 'base64');
+    tail.copy(weights, weights.length - tail.length);
+    json.weights = weights.toString('base64');
+    transfer = { path: resolve(adapter), sha256: createHash('sha256').update(tail).digest('hex'),
+      samples: heads.training.samples };
+  }
   const policy = new Policy(json);
   if (policy.recurrent) throw new Error('The live vision adapter currently supports exported MLP policies');
-  console.log(JSON.stringify({ checkpoint: file, sha256: createHash('sha256').update(raw).digest('hex'),
+  return { policy, metadata: { checkpoint: file, sha256, transfer,
     version: policy.version, obs_version: json.obsVersion, obs_dim: policy.inDim,
-    info: policy.info, architecture: policy.arch }));
+    info: policy.info, architecture: policy.arch } };
+}
+
+async function main() {
+  const { policy, metadata } = await loadLivePolicy(process.argv[2], process.argv[3]);
+  console.log(JSON.stringify(metadata));
   const lines = createInterface({ input: process.stdin });
   for await (const line of lines) {
     if (line.trim()) console.log(JSON.stringify(decide(JSON.parse(line), policy)));

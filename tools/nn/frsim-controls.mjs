@@ -1,0 +1,95 @@
+// Field-relative keyboard controls for a continuous robot command.
+import { BLUE, HALF_L, HALF_W } from '../../js/constants.js';
+import { Field } from '../../js/field.js';
+import { NavGrid, underTrench } from '../../js/nav.js';
+
+const open = new NavGrid(.43);
+const tall = new NavGrid(.43, { trench: false });
+const directions = [
+  [1, 0, ['w']], [1, 1, ['w', 'd']], [0, 1, ['d']], [-1, 1, ['s', 'd']],
+  [-1, 0, ['s']], [-1, -1, ['s', 'a']], [0, -1, ['a']], [1, -1, ['w', 'a']],
+];
+
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+
+export function blueBumperEdge(yaw) {
+  const reach = Number.isFinite(yaw) ? .40 * Math.abs(Math.cos(yaw)) + .48 * Math.abs(Math.sin(yaw)) : .40;
+  return Field.allianceLineX(BLUE) + reach;
+}
+
+export function keyboardCommand(robot, command, input) {
+  const { x, z } = robot.pos;
+  const speed = robot.cfg.drive.maxSpeed;
+  const velocity = input.velocity_mps ?? [0, 0];
+  const nav = input.hopper_fill != null && input.hopper_fill < .27 ? open : tall;
+  const axes = input.drive_frame === 'robot'
+    ? (Number.isFinite(input.yaw_rad) ? [Math.cos(robot.yaw), -Math.sin(robot.yaw)] : null)
+    : input.camera?.basis[2] && [input.camera.basis[2][0], input.camera.basis[2][2]];
+  const reasons = [];
+  let vx = command.vx, vz = command.vz;
+  const wantsMove = Math.hypot(vx, vz) > .15;
+  const nearClear = nav.free(x, z), outsideSafe = !nearClear && wantsMove;
+  if (outsideSafe) {
+    const target = nav.center(nav.nearestFree(nav.cell(x, z)));
+    const d = Math.hypot(target.x - x, target.z - z);
+    if (d > .02) {
+      const step = Math.min(.58 * speed, Math.max(speed / 3, 3.5 * d));
+      vx = step * (target.x - x) / d;
+      vz = step * (target.z - z) / d;
+      reasons.push('get_clear_of_obstacle');
+    }
+  } else if (wantsMove && !nav.los(x, z, x + .36 * vx, z + .36 * vz)) {
+    const path = nav.plan(x, z, clamp(x + .80 * vx, -HALF_L + .48, HALF_L - .48),
+      clamp(z + .80 * vz, -HALF_W + .48, HALF_W - .48));
+    const point = path.find(p => Math.hypot(p.x - x, p.z - z) > .22) ?? path.at(-1);
+    if (point) {
+      const d = Math.hypot(point.x - x, point.z - z);
+      if (d > .10) {
+        const s = Math.min(Math.hypot(vx, vz), Math.max(.55, 3.6 * d));
+        vx = (point.x - x) * s / d;
+        vz = (point.z - z) * s / d;
+        reasons.push('obstacle_detour');
+      }
+    }
+  }
+
+  let motion = { keys: [], vx: 0, vz: 0 };
+  let cost = vx * vx + vz * vz;
+  if (axes && wantsMove && Math.hypot(...axes) > .2) {
+    const norm = Math.hypot(...axes), fx = axes[0] / norm, fz = axes[1] / norm;
+    for (const [forward, right, keys] of directions) {
+      const diagonal = Math.hypot(forward, right);
+      const dx = (forward * fx - right * fz) / diagonal, dz = (forward * fz + right * fx) / diagonal;
+      for (let gear = 1; gear <= 4; gear++) {
+        const effective = (gear / 4) * speed;
+        const u = dx * effective, v = dz * effective;
+        const error = (u - vx) ** 2 + (v - vz) ** 2;
+        if (error >= cost) continue;
+        const tx = x + .38 * u + .08 * velocity[0], tz = z + .38 * v + .08 * velocity[1];
+        const free = nearClear ? nav.los(x, z, tx, tz) : (u * vx + v * vz > 0 && nav.free(tx, tz));
+        if (!free) continue;
+        cost = error;
+        motion = { keys: gear < 4 ? [String(gear), ...keys] : keys, vx: u, vz: v };
+      }
+    }
+  }
+  if (wantsMove && !motion.keys.length) reasons.push(axes ? 'no_clear_motion' : 'drive_axes_unavailable');
+  const rotation = clamp(command.omega / robot.cfg.drive.maxOmega, -1, 1);
+  const turn = Math.abs(rotation) >= .07 && !underTrench(x, z, .05) ? rotation : 0;
+  if (!turn && Math.abs(rotation) >= .07) reasons.push('trench_clearance');
+  // The key remains down between decisions. Allow for travel and residual velocity toward the line.
+  const edge = blueBumperEdge(input.yaw_rad);
+  const onDeparture = Math.max(velocity[0], motion.vx) > .45
+    && x + .26 * Math.max(velocity[0], motion.vx) > edge - .10;
+  const shoot = command.shoot && input.inside_blue_zone === true && input.hub_lights.blue === true && !onDeparture;
+  if (command.shoot && !shoot) reasons.push('score_window');
+  if (command.pass) reasons.push('pass_binding_unavailable');
+  const mechanism = [];
+  if (command.intake) mechanism.push('f');
+  if (command.outtake) mechanism.push('o');
+  if (shoot) mechanism.push('space');
+  return { keys: [...motion.keys, ...mechanism], turn, reasons, executed: {
+    vx: motion.vx, vz: motion.vz, omega: turn * robot.cfg.drive.maxOmega,
+    intake: command.intake, shoot, pass: false, outtake: command.outtake,
+  } };
+}

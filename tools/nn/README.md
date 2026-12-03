@@ -313,40 +313,43 @@ live match runner below uses inputs it can obtain from the FRSim screen.
 ### Run the trained checkpoint in FRSim v52
 
 On Windows, prepare a fresh **Singleplayer Normal** match with Blue 4414
-and no opponent. Use the same BUMP start and fixed third-person view as the
-practice pilot. Face midfield with the intake. Maximize the game over the
-capture area, set Speed 2 to 50%, and use the W, S, F, 2, and Space bindings.
-The capture needs Pillow, NumPy, SciPy, and Tesseract. The policy process
-uses the Node installation from the training tools.
+and no opponent. Choose a normal spawn or any position you can reach in
+practice. Use the follow camera used for the captures and maximize it over
+the capture area. The default controls use camera-relative driving,
+W/A/S/D, J/L, F, Space, O, and the 25%, 50%, and 75% speed keys 1/2/3.
+For robot-relative movement settings, add `--drive-frame robot`. The
+capture needs Pillow, NumPy, SciPy, and Tesseract. Inference uses Node.
 
 ```powershell
 python tools/nn/frsim-match.py --screen '0,0,2560,1384' --policy js/nn/shared/all-robot-model.json --log runs/frsim-4414-full-match.jsonl --seconds 240
 ```
 
-Focus the game and hold F8 once for about a second. Start from the prepared
-match lobby or arm during the opening countdown so the pilot sees AUTO.
-It plays through End Game and reads the scoreboard after play ends. F8
-again or loss of game focus stops the session. If a drive loses its visual
-fix, it releases the keys and checks for a stationary pose in the same
-lane before it can resume.
+Focus the game and hold F8 once. Arm during the opening countdown to play
+AUTO, or while a match is already running. The controller runs through End
+Game and reads the scoreboard after play ends. F8 again or loss of game
+focus releases its keys. If tracking drops, it can flip the view with V to
+reacquire field tags. Robot movement waits for a fresh pose.
 
 The local simulator resolves exported JSON through `js/nn/library.js`.
 `NNDriver.update` passes `buildObs` into `Policy.act`, then
 `actionToCmd` sets the robot's velocity and mechanism requests. The
 live process uses the same observation builder, forward pass, and action
-decoder. It loads the published All Robot Model by default. The intake,
-longitudinal velocity, and shoot outputs choose when to collect, return,
-and shoot. The practiced BUMP controller executes those requests at
-Speed 2 and handles braking and settling. This mode uses one lane, with
-strafe, turn, pass, and outtake held out of the live controls.
+decoder. The default All Robot Model includes a separately trained set
+of 4414 output heads. Each inference supplies field X/Z velocity, turn
+rate, intake, shoot, and outtake. The keyboard adapter chooses a
+direction and speed, routes around known field obstacles, and gates
+shooting on the observed scoring window. The model's pass output has no
+separate binding in this adapter. Use `--base-policy` to compare the
+original heads with the same controls.
 
-The model accepts a v3 observation with 482 values. The camera supplies
-position, approximate velocity, visible FUEL projected onto the carpet,
-and hopper fill estimated from the yellow area above 4414's green rail.
-Heading and angular velocity use the fixed midfield-facing start and the
-straight driving constraint. Field rays and nominal robot properties come
-from the training simulator. The live score and HUB state come from the
-game HUD. The roster is empty apart from 4414 for this solo setup.
+The model accepts a v3 observation with 482 values. Field tags supply
+position and camera orientation. 4414's rear rail can supply chassis
+heading, with a short turn estimate between visible measurements. The
+camera also supplies approximate velocity, visible FUEL projected onto
+the carpet, and a hopper-fill estimate. Velocity, heading, and hopper
+estimates can become unavailable during occlusion. Field rays and nominal
+robot properties come from the training simulator. Score and HUB state
+come from the game HUD. This mode uses the single-robot roster.
 
 The screen cannot read effective hopper capacity, intake deployment,
 hopper deployment, flywheel speed, shooter ready, shot, feeding, or
@@ -358,9 +361,39 @@ the inferred observations and imputation counts with every proposal.
 The JSONL starts with the checkpoint path, hash, and version. It includes
 the model proposals, executed decisions, actual key down/up events, and
 reasons for any fallback or recovery. Its final `match_result` records
-whether the match end was seen, how many collect, return, and shoot actions
-came from the checkpoint, and the final score when confirmed after the
+whether the match end was seen, how many drive, strafe, turn, intake,
+and shoot frames came from the checkpoint, and the final score when confirmed after the
 end. `last_confirmed_score` is available when the final display is unreadable.
+
+#### Train and compare the 4414 output heads
+
+`frsim-transfer.mjs` produces demonstrations from Tactical Hybrid in the
+project simulator. Its partial observations include modeled camera
+visibility, missed FUEL detections, and variation in pose and hopper
+readings. With `--benchmark --relabel`, it also collects coaching actions
+from positions visited by the learner. `train-frsim-transfer.py` fits new
+movement and button heads over the original frozen hidden layers and
+validates on separate matches. The resulting heads include the hash of
+the checkpoint they require.
+
+```powershell
+node --import ./tools/node-env.mjs tools/nn/frsim-transfer.mjs --seed 61001 --start leftBump --out runs/61001.bin
+node --import ./tools/node-env.mjs tools/nn/frsim-transfer.mjs --seed 61101 --start hub --out runs/61101.bin
+python tools/nn/train-frsim-transfer.py --train runs/61001.bin --validation runs/61101.bin --blend 0.6 --out runs/4414-heads.json
+node --import ./tools/node-env.mjs tools/nn/frsim-transfer.mjs --benchmark --seed 61401 --start hub --adapter runs/4414-heads.json
+```
+
+The bundled adapter was fit on 24,978 observations from 12 demonstrations
+and six learner rollouts. Use fresh runs for comparisons after tuning.
+The benchmark runs the complete physics match with the live vision
+observation builder and keyboard command adapter. It reports project
+simulator scores. The Windows launcher records the actual FRSim scores.
+
+The bundled heads won all six paired practice benchmarks on fresh seeds
+61401–61406. The original heads averaged 149 match points and 32 AUTO
+FUEL. The trained heads averaged 281 match points and 46 AUTO FUEL.
+The starts included Hub, Right Trench, Left Bump, and three other field
+poses with different headings.
 
 ### Run the driver in the project simulator
 

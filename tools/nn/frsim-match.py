@@ -15,18 +15,18 @@ import time
 
 from PIL import Image
 
-from frsim_braking import load_model
 from frsim_capture import HUD_CROP, screen_images
 from frsim_hud import (HEIGHT, HUB_BADGE_X, WIDTH, badge_light, phase_from_teleop_clock,
                        read_clock, read_phase, read_score, tesseract_executable)
 from frsim_live_vision import LiveVision
 from frsim_match_drive import MatchDrive
-from frsim_space_test import CAMERA_FIXES, PLAYING_PHASES, VK_F8, WindowsKeyboard
+from frsim_space_test import PLAYING_PHASES, VK_F8, WindowsKeyboard
 from frsim_video import crop_arg
 
 
 ROOT = Path(__file__).resolve().parents[2]
 CHECKPOINT = ROOT / 'js/nn/shared/all-robot-model.json'
+TRANSFER = ROOT / 'tools/nn/frsim-4414-transfer-heads.json'
 SIDES = ('blue', 'red')
 END_READBACK_SECONDS = 4.0
 HUD_MAX_AGE = 1.45
@@ -49,8 +49,9 @@ class MatchLog:
 
 
 class LivePolicy:
-    def __init__(self, path):
+    def __init__(self, path, adapter=None):
         self.path = path
+        self.adapter = adapter
         self.process = None
         self.responses = SimpleQueue()
 
@@ -69,9 +70,12 @@ class LivePolicy:
         self.responses.put(None)
 
     def __enter__(self):
+        command = ['node', '--import', (ROOT / 'tools/node-env.mjs').as_uri(),
+                   str(ROOT / 'tools/nn/frsim-live-policy.mjs'), str(self.path.resolve())]
+        if self.adapter:
+            command.append(str(self.adapter.resolve()))
         self.process = subprocess.Popen(
-            ['node', '--import', (ROOT / 'tools/node-env.mjs').as_uri(),
-             str(ROOT / 'tools/nn/frsim-live-policy.mjs'), str(self.path.resolve())],
+            command,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding='utf-8', bufsize=1)
         self.reader = threading.Thread(target=self.read_responses, daemon=True)
         self.reader.start()
@@ -194,9 +198,9 @@ def run_match(args, keyboard, policy, log):
                 if window is None:
                     if pressed and foreground and args.window_title.casefold() in foreground[1].casefold():
                         window = foreground
-                        driver = MatchDrive(keyboard, window, load_model())
+                        driver = MatchDrive(keyboard, window, args.fps)
                         log.emit('armed', capture_s=round(timestamp, 3), window=foreground[1])
-                        print('Armed. Waiting for a playable HUD and a settled BUMP start.', file=sys.stderr, flush=True)
+                        print('Armed. Waiting for a playable HUD and field localization.', file=sys.stderr, flush=True)
                     continue
                 if foreground != window or pressed:
                     finish = 'focus_lost' if foreground != window else 'disarmed'
@@ -217,21 +221,29 @@ def run_match(args, keyboard, policy, log):
                         break
                     continue
 
-                row = pose.observe(frame, timestamp) | state
+                row = pose.observe(frame, timestamp, turn=driver.last_turn) | state | {'drive_frame': args.drive_frame}
                 network = None
-                if phase in PLAYING_PHASES and (row['position_source'] in CAMERA_FIXES or driver.park_fix(row)):
+                if phase in PLAYING_PHASES and row['position_x_m'] is not None:
                     network = policy.decide(row)
                     proposals += 1
                 row['frame_age_ms'] = round((time.monotonic() - captured) * 1000)
                 action = driver.observe(row, network, captured)
-                if action['source'] == 'checkpoint' and action['action'] in ('collect', 'return', 'shoot'):
-                    executed[action['action']] += 1
-                if action['source'] == 'fallback':
-                    fallbacks[action['reason']] += 1
+                keys = driver.keys()
+                if action['source'] == 'checkpoint':
+                    if set(keys) & set('wasd'):
+                        executed['drive'] += 1
+                    if 'a' in keys or 'd' in keys:
+                        executed['strafe'] += 1
+                    if 'j' in keys or 'l' in keys:
+                        executed['turn'] += 1
+                    if 'space' in keys:
+                        executed['shoot'] += 1
+                    if 'f' in keys:
+                        executed['intake'] += 1
+                fallbacks.update(action.get('guards', []))
+                fallbacks.update(action['events'])
                 log.emit('frame', capture_s=round(timestamp, 3), observation=row, proposal=network,
-                         execution=action, requested_keys=driver.keys(),
-                         route_state=driver.route.state if driver.route else None,
-                         return_brake=driver.route.return_decision if driver.route else None)
+                         execution=action, held_keys=keys)
                 if driver.abort_reason:
                     finish = driver.abort_reason
                     break
@@ -245,10 +257,9 @@ def run_match(args, keyboard, policy, log):
             finish, reason_detail = 'capture_or_policy_error', str(error)
         finally:
             if driver is not None:
-                try:
-                    driver.close(finish)
-                except OSError as error:
-                    finish, reason_detail = 'input_release_error', str(error)
+                driver.close(finish)
+                if driver.abort_reason == 'input_release_error':
+                    finish = driver.abort_reason
     last_score = {side: board.confirmed.get(side) for side in SIDES}
     final_score = {side: last_score[side] if ending is not None and board.score_time.get(side, -1) >= ending
                    else None for side in SIDES}
@@ -267,6 +278,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--screen', required=True, type=crop_arg, metavar='LEFT,TOP,WIDTH,HEIGHT')
     parser.add_argument('--policy', type=Path, default=CHECKPOINT, help='exported REBUILT MLP checkpoint')
+    parser.add_argument('--adapter', type=Path, help='trained transfer heads for the selected checkpoint')
+    parser.add_argument('--base-policy', action='store_true', help='use the original output heads')
+    parser.add_argument('--drive-frame', choices=('camera', 'robot'), default='camera')
     parser.add_argument('--log', type=Path, default=Path('runs/frsim-4414-full-match.jsonl'),
                         help='single JSONL output for the session, controls and final scoreboard')
     parser.add_argument('--seconds', type=float, default=240., help='maximum time including the pre-match wait')
@@ -279,15 +293,20 @@ def main():
         parser.error('provide a window title and positive finite capture timing')
     if tesseract_executable() is None:
         parser.error('Tesseract is required for live scoreboard observations')
+    if args.base_policy and args.adapter:
+        parser.error('--base-policy and --adapter are mutually exclusive')
+    adapter = args.adapter
+    if not args.base_policy and adapter is None and args.policy.resolve() == CHECKPOINT:
+        adapter = TRANSFER
     args.log.parent.mkdir(parents=True, exist_ok=True)
     with args.log.open('w', encoding='utf-8', newline='\n') as file:
         log = MatchLog(file)
         try:
-            with LivePolicy(args.policy) as policy:
+            with LivePolicy(args.policy, adapter) as policy:
                 log.emit('session', robot='4414', alliance='blue', game_build='v52', **policy.metadata,
-                         driving='BUMP lane, forward/reverse and intake/score',
-                         restricted_outputs=['strafe', 'turn', 'pass', 'outtake'],
-                         observation='screen pose, visible FUEL, hopper estimate, HUD, training means for unseen fields')
+                         driving='continuous field velocity, turn, intake, score and outtake',
+                         drive_frame=args.drive_frame, restricted_outputs=['pass'],
+                         observation='screen pose and heading, visible FUEL, hopper estimate and HUD')
                 return run_match(args, WindowsKeyboard(on_event=log.input), policy, log)
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
             log.emit('match_result', reason='startup_error', checkpoint=str(args.policy), detail=str(error))
