@@ -73,6 +73,7 @@ async function main() {
     drive: { type: 'string', default: 'pace' },
     'hopper-occlusion': { type: 'boolean' },
     'solo-plan': { type: 'boolean' },
+    'solo-feed': { type: 'boolean' },
   } });
   const seed = Number(args.seed), pose = args.pose?.split(',').map(Number);
   if (!Number.isInteger(seed) || (pose && (pose.length !== 3 || !pose.every(Number.isFinite)))) {
@@ -81,16 +82,18 @@ async function main() {
   if ((!args.benchmark || args.relabel) && !args.out) throw new Error('Pass --out FILE to save one demonstration');
   if (args.relabel && !args.benchmark) throw new Error('--relabel needs --benchmark to collect learner states');
   if (!['legacy', 'pace', 'analog'].includes(args.drive)) throw new Error('--drive must be legacy, pace or analog');
-  if (args['solo-plan'] && (!args.benchmark || args.drive === 'legacy')) {
-    throw new Error('--solo-plan needs --benchmark with the pace or analog controller');
+  const feed = Boolean(args['solo-feed']);
+  const solo = feed || Boolean(args['solo-plan']);
+  if (solo && (!args.benchmark || args.drive === 'legacy')) {
+    throw new Error('Solo planning needs --benchmark with the pace or analog controller');
   }
   const { policy } = await loadLivePolicy(args.policy, args.adapter);
   const rnd = mulberry32(seed ^ 0x7ab32f4c);
   const rows = [];
   const interval = args.benchmark ? Math.round((1 / 6) / PHYSICS_DT) : tick;
-  const counts = { lateral: 0, turns: 0, shoot: 0, frames: 0 };
+  const counts = { lateral: 0, turns: 0, shoot: 0, feed: 0, frames: 0 };
   const planner = args.drive === 'legacy' ? null : new DrivePlanner({
-    analog: args.drive === 'analog', solo: args['solo-plan'],
+    analog: args.drive === 'analog', solo, feed,
   });
   const fuelByPhase = Object.fromEntries(['auto', ...shiftNames].map(shift => [shift, 0]));
   let teleopFuel = 0;
@@ -135,7 +138,9 @@ async function main() {
           robot.cmd = command;
           robot.passTarget = passTarget;
         }
-        Object.assign(game.robot.cmd, controls.executed);
+        const { pass, ...command } = controls.executed;
+        // The live key is Space in both cases. The game selects its target from the zone.
+        Object.assign(game.robot.cmd, command, { shoot: command.shoot || pass, pass: false });
         for (const reason of controls.reasons) guards[reason] = (guards[reason] ?? 0) + 1;
         const { x, z } = game.robot.pos;
         if (game.robot.stored.length >= .65 * game.robot.cfg.storage.capacity && underTrench(x, z, .12)) loadedTrench++;
@@ -146,7 +151,8 @@ async function main() {
         if (controls.keys.includes('a') || controls.keys.includes('d')
             || (controls.keys.includes('analog') && Math.abs(controls.executed.vz) > .25)) counts.lateral++;
         if (controls.turn) counts.turns++;
-        if (controls.keys.includes('space')) counts.shoot++;
+        if (controls.executed.shoot) counts.shoot++;
+        if (controls.executed.pass) counts.feed++;
         return;
       }
       const { obs } = liveObservation(state, policy);
@@ -157,7 +163,7 @@ async function main() {
   if (args.out) await writeFile(args.out, Buffer.concat(rows));
   if (args.benchmark) {
     console.log(JSON.stringify({ seed, start: args.start, pose, drive: args.drive, hopper_occlusion: Boolean(args['hopper-occlusion']),
-      solo_plan: Boolean(args['solo-plan']), fuel_by_phase: fuelByPhase, controls: counts, guards,
+      solo_plan: solo, solo_feed: feed, fuel_by_phase: fuelByPhase, controls: counts, guards,
       traveled_m: +distance.toFixed(1), commanded_still_s: +(stopped / 6).toFixed(1),
       loaded_trench_s: +(loadedTrench / 6).toFixed(1), blue: result.blue, robot: result.robots[0] }));
     return;

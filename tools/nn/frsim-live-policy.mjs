@@ -151,11 +151,12 @@ export async function loadLivePolicy(path, adapter) {
 
 async function main() {
   const files = process.argv.slice(2);
-  const solo = files.at(-1) === '--solo-plan';
+  const feed = files.at(-1) === '--solo-feed';
+  const solo = feed || files.at(-1) === '--solo-plan';
   if (solo) files.pop();
   const { policy, metadata } = await loadLivePolicy(files[0], files[1]);
-  const planner = new DrivePlanner({ solo });
-  console.log(JSON.stringify({ ...metadata, solo_plan: solo }));
+  const planner = new DrivePlanner({ solo, feed });
+  console.log(JSON.stringify({ ...metadata, solo_plan: solo, solo_feed: feed }));
   const lines = createInterface({ input: process.stdin });
   for await (const line of lines) {
     if (line.trim()) console.log(JSON.stringify(decide(JSON.parse(line), policy, planner)));

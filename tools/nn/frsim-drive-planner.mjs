@@ -35,7 +35,7 @@ class HopperMemory {
     this.samples = this.samples.filter(([time]) => now - time <= .48);
     const values = this.samples.map(([, value]) => value).sort((a, b) => a - b);
     const fill = values.length ? values[Math.floor(values.length / 2)] : null;
-    const feeding = previous?.shoot || previous?.outtake;
+    const feeding = previous?.shoot || previous?.pass || previous?.outtake;
     const score = input.scores.blue;
     if (score != null && this.score != null && score > this.score && now - this.lastDischarge < 1.7) {
       this.lastGain = now;
@@ -159,9 +159,9 @@ function clearOfBlockage(x, z, proposal, input, nav) {
 }
 
 export class DrivePlanner {
-  constructor({ analog = false, solo = false } = {}) {
+  constructor({ analog = false, solo = false, feed = false } = {}) {
     this.analog = analog;
-    this.solo = solo ? new SoloPlanner() : null;
+    this.solo = solo || feed ? new SoloPlanner({ feed }) : null;
     this.load = new HopperMemory();
     this.previous = null;
     this.crossing = null;
@@ -299,7 +299,8 @@ export class DrivePlanner {
       }
       input = { ...input, trench_open: clear };
     }
-    let control = keyboardCommand(robot, goal, input, { escape: this.escape?.side, analog: this.analog });
+    const options = { escape: this.escape?.side, analog: this.analog, feed: soloPlan?.kind === 'feed_stockpile' };
+    let control = keyboardCommand(robot, goal, input, options);
     if (this.unstick && (time >= this.unstick.until || Math.hypot(this.unstick.x - x, this.unstick.z - z) < .40)) {
       this.unstick = null;
     }
@@ -313,7 +314,7 @@ export class DrivePlanner {
       }
       if (this.unstick && nav.los(x, z, this.unstick.x, this.unstick.z)) {
         const move = toward(x, z, this.unstick, .56 * speed);
-        const trial = keyboardCommand(robot, { ...goal, ...move }, input, { analog: this.analog });
+        const trial = keyboardCommand(robot, { ...goal, ...move }, input, options);
         if (Math.hypot(trial.executed.vx, trial.executed.vz) > .35) {
           control = trial;
           reasons.push('stalled_drive_escape');

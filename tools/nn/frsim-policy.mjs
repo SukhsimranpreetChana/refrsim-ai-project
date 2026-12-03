@@ -1,5 +1,7 @@
 // Evaluate an existing checkpoint on state recorded by FRSim REBUILT.
 import { readFile } from 'node:fs/promises';
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { BLUE, RED, TIMING } from '../../js/constants.js';
 import { Field } from '../../js/field.js';
@@ -27,7 +29,7 @@ function requireLayout(condition, message) {
   if (!condition) throw new Error(message);
 }
 
-function readReplay(buffer) {
+export function readReplay(buffer) {
   requireLayout(buffer.length >= 13 && buffer.toString('ascii', 0, 4) === 'RBRP' && buffer[4] === 2,
                 'Expected an RBRP v2 replay');
   const headerEnd = 9 + buffer.readUInt32LE(5);
@@ -101,7 +103,7 @@ function decodeKeyframe(frame, roster, fuelCount) {
   return { robots, fuel: { balls } };
 }
 
-function* snapshots({ buffer, header, roster, fuelCount, count, offset }) {
+export function* snapshots({ buffer, header, roster, fuelCount, count, offset }) {
   const timeline = header.metas;
   const autoStart = timeline.find(([, meta]) => meta.phase === 'auto')?.[0];
   const teleopStart = timeline.find(([, meta]) => meta.phase === 'transition')?.[0];
@@ -236,7 +238,9 @@ async function main() {
   console.error(ACT_BIN.map(key => `${key} ${rollout[key]}`).join(', '));
 }
 
-main().catch(error => {
-  console.error(error.message);
-  process.exitCode = 1;
-});
+if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
+  main().catch(error => {
+    console.error(error.message);
+    process.exitCode = 1;
+  });
+}

@@ -49,10 +49,11 @@ class MatchLog:
 
 
 class LivePolicy:
-    def __init__(self, path, adapter=None, *, solo_plan=False):
+    def __init__(self, path, adapter=None, *, solo_plan=False, solo_feed=False):
         self.path = path
         self.adapter = adapter
         self.solo_plan = solo_plan
+        self.solo_feed = solo_feed
         self.process = None
         self.responses = SimpleQueue()
 
@@ -75,7 +76,9 @@ class LivePolicy:
                    str(ROOT / 'tools/nn/frsim-live-policy.mjs'), str(self.path.resolve())]
         if self.adapter:
             command.append(str(self.adapter.resolve()))
-        if self.solo_plan:
+        if self.solo_feed:
+            command.append('--solo-feed')
+        elif self.solo_plan:
             command.append('--solo-plan')
         self.process = subprocess.Popen(
             command,
@@ -244,7 +247,7 @@ def run_match(args, keyboard, policy, log):
                     if 'j' in keys or 'l' in keys:
                         counts['turn'] += 1
                     if 'space' in keys:
-                        counts['shoot'] += 1
+                        counts['feed' if network['controls']['executed']['pass'] else 'shoot'] += 1
                     if 'f' in keys:
                         counts['intake'] += 1
                 fallbacks.update(action.get('guards', []))
@@ -290,6 +293,9 @@ def main():
     parser.add_argument('--adapter', type=Path, help='trained transfer heads for the selected checkpoint')
     parser.add_argument('--base-policy', action='store_true', help='use the original output heads')
     parser.add_argument('--solo-plan', action='store_true', help='use the replay-informed 4414 scoring planner')
+    parser.add_argument('--solo-feed', action='store_true',
+                        help='stockpile in a Blue 4414 solo match where Space feeds outside the zone')
+    parser.add_argument('--game-build', default=None, help='FRSim build shown in the game menu, for the log')
     parser.add_argument('--drive-frame', choices=('camera', 'robot'), default='camera')
     parser.add_argument('--log', type=Path, default=Path('runs/frsim-4414-full-match.jsonl'),
                         help='single JSONL output for the session, controls and final scoreboard')
@@ -312,11 +318,12 @@ def main():
     with args.log.open('w', encoding='utf-8', newline='\n') as file:
         log = MatchLog(file)
         try:
-            with LivePolicy(args.policy, adapter, solo_plan=args.solo_plan) as policy:
-                log.emit('session', robot='4414', alliance='blue', game_build='v52', **policy.metadata,
+            with LivePolicy(args.policy, adapter, solo_plan=args.solo_plan, solo_feed=args.solo_feed) as policy:
+                log.emit('session', robot='4414', alliance='blue', game_build=args.game_build, **policy.metadata,
                          driving='continuous field velocity, turn, intake, score and outtake',
                          drive_controller='carry_aware_keyboard',
                          drive_frame=args.drive_frame, restricted_outputs=['pass'],
+                         planned_space_feed=args.solo_feed,
                          observation='screen pose and heading, visible FUEL, hopper estimate and HUD')
                 return run_match(args, WindowsKeyboard(on_event=log.input), policy, log)
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:

@@ -1,5 +1,5 @@
 // Field-relative keyboard controls for a continuous robot command.
-import { BLUE, HALF_L, HALF_W } from '../../js/constants.js';
+import { BLUE, HALF_L, HALF_W, HUB, RED } from '../../js/constants.js';
 import { Field } from '../../js/field.js';
 import { NavGrid, underTrench } from '../../js/nav.js';
 
@@ -18,7 +18,20 @@ export function blueBumperEdge(yaw) {
   return Field.allianceLineX(BLUE) + reach;
 }
 
-export function keyboardCommand(robot, command, input, { escape = 0, analog = false } = {}) {
+export function feedLane(x, z) {
+  // Short or misaligned passes near the center can drop into the HUB.
+  if (Math.abs(z) < 1.12) return false;
+  const targetX = -HALF_L + 1.7, targetZ = (z < 0 ? -1 : 1) * (HALF_W - 1.8);
+  if (Math.hypot(targetX - x, targetZ - z) > 9.4) return false;
+  return [BLUE, RED].every(side => {
+    const hub = Field.hubCenter(side).x;
+    if (hub < targetX || hub > x) return true;
+    const crossingZ = z + (targetZ - z) * ((x - hub) / (x - targetX));
+    return Math.abs(crossingZ) > HUB.size / 2 + .38;
+  });
+}
+
+export function keyboardCommand(robot, command, input, { escape = 0, analog = false, feed = false } = {}) {
   const { x, z } = robot.pos;
   const speed = robot.cfg.drive.maxSpeed;
   const velocity = input.velocity_mps ?? [0, 0];
@@ -89,13 +102,21 @@ export function keyboardCommand(robot, command, input, { escape = 0, analog = fa
     && x + .26 * Math.max(velocity[0], motion.vx) > edge - .10;
   const shoot = command.shoot && input.inside_blue_zone === true && input.hub_lights.blue === true && !onDeparture;
   if (command.shoot && !shoot) reasons.push('score_window');
-  if (command.pass) reasons.push('pass_binding_unavailable');
+  // The score trigger feeds toward home when safely outside its scoring zone.
+  // Keep it released during the crossing, including motion left over from the last press.
+  const feedX = x + .42 * Math.min(0, velocity[0], motion.vx);
+  const feedZ = z + .42 * (Math.abs(velocity[1]) > Math.abs(motion.vz) ? velocity[1] : motion.vz);
+  const pass = command.pass && feed && !escape && /^shift[1-4]$/.test(input.phase)
+    && input.hub_lights.blue === false && input.hub_lights.red === true
+    && input.inside_blue_zone === false && feedX > edge + .48
+    && z * feedZ > 0 && feedLane(x, z) && feedLane(feedX, feedZ);
+  if (command.pass && !pass) reasons.push(feed ? 'feed_window' : 'pass_binding_unavailable');
   const mechanism = [];
   if (command.intake) mechanism.push('f');
   if (command.outtake) mechanism.push('o');
-  if (shoot) mechanism.push('space');
+  if (shoot || pass) mechanism.push('space');
   return { keys: [...motion.keys, ...mechanism], turn, reasons, executed: {
     vx: motion.vx, vz: motion.vz, omega: turn * robot.cfg.drive.maxOmega,
-    intake: command.intake, shoot, pass: false, outtake: command.outtake,
+    intake: command.intake, shoot, pass, outtake: command.outtake,
   } };
 }

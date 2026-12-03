@@ -1,4 +1,4 @@
-"""Fit 4414 output heads on partial-observation simulator demonstrations."""
+"""Fit 4414 output heads on partial-observation demonstrations."""
 
 import argparse
 import base64
@@ -76,6 +76,7 @@ def metrics(samples, labels, weight):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--policy', type=Path, default=Path('js/nn/shared/all-robot-model.json'))
+    parser.add_argument('--prior-adapter', type=Path, help='start from existing heads for this checkpoint')
     parser.add_argument('--train', nargs='+', type=Path, required=True)
     parser.add_argument('--validation', nargs='+', type=Path, required=True)
     parser.add_argument('--penalty', type=float, default=8.)
@@ -98,7 +99,15 @@ def main():
     validation, expected = load_rows(args.validation, width)
     train, offset = features(data, checkpoint, weights)
     valid, _ = features(validation, checkpoint, weights)
-    prior = heads(weights[offset:], train.shape[1])
+    initial = weights[offset:]
+    if args.prior_adapter:
+        adapter = json.loads(args.prior_adapter.read_bytes())
+        if adapter.get('format') != 'frsim-mlp-heads' or adapter.get('base_sha256') != sha256(raw).hexdigest():
+            parser.error('prior adapter must match the checkpoint')
+        initial = np.frombuffer(base64.b64decode(adapter['weights'], validate=True), dtype='<f4')
+        if len(initial) != 7 * train.shape[1] or not np.isfinite(initial).all():
+            parser.error('invalid prior adapter output heads')
+    prior = heads(initial, train.shape[1])
     fitted = fit(train, target, prior, args.penalty)
     trained = (prior + args.blend * (fitted - prior)).T.astype('<f4')
     comparison = {'before': metrics(valid, expected, prior), 'after': metrics(valid, expected, trained.T)}

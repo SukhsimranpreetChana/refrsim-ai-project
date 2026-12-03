@@ -44,6 +44,32 @@ test('scoring follows the policy and the observed HUB window', () => {
   assert.deepEqual(keyboardCommand(robotAt(-4.05, 1), command, leaving).reasons, ['score_window']);
 });
 
+test('stockpiling uses Space only from a clear, inactive feed lane', () => {
+  const shot = { ...idle, pass: true };
+  const from = robotAt(-1.9, 1.7);
+  const view = { ...vision([1, -.5, 0]), phase: 'shift1', hub_lights: { blue: false, red: true } };
+  assert.equal(keyboardCommand(from, shot, view).executed.pass, false);
+  const feed = keyboardCommand(from, shot, view, { feed: true });
+  assert.deepEqual(feed.keys, ['space']);
+  assert.equal(feed.executed.pass, true);
+  assert.equal(feed.executed.shoot, false);
+  const closedLane = [
+    { ...view, hub_lights: { blue: null, red: true } },
+    { ...view, hub_lights: { blue: true, red: false } },
+    { ...view, inside_blue_zone: true },
+    { ...view, phase: 'transition' },
+  ];
+  for (const state of closedLane) {
+    assert.equal(keyboardCommand(from, shot, state, { feed: true }).executed.pass, false);
+  }
+  assert.equal(keyboardCommand(robotAt(-2.1, 0), shot, view, { feed: true }).executed.pass, false);
+  assert.equal(keyboardCommand(robotAt(.66, .27), shot, view, { feed: true }).executed.pass, false);
+  const towardCenter = { ...view, velocity_mps: [0, -2.4] };
+  assert.equal(keyboardCommand(from, shot, towardCenter, { feed: true }).executed.pass, false);
+  const crossing = { ...view, velocity_mps: [-3.9, 0] };
+  assert.equal(keyboardCommand(robotAt(-2.65, 1.52), shot, crossing, { feed: true }).executed.pass, false);
+});
+
 const gate = Field.hubCenter(BLUE).x;
 const trenchZ = 3.38;
 const observation = (time, fill, x, z, extra) => ({

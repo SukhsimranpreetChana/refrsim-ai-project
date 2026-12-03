@@ -467,6 +467,83 @@ points from 247.0 to 327.3, AUTO FUEL from 40.0 to 80.0, and
 Transition FUEL from 17.3 to 22.8. All four pairs improved in total score
 and every run had zero fouls. These are project simulator matches.
 
+#### 4414 solo stockpiling experiment
+
+Two official solo 4414 replays scored 1,282 and 1,266 in Normal mode.
+They record 20 seconds of AUTO and 140 seconds of Teleop. The replay
+headers identify the robot and replay format and omit the FRSim build.
+Both players gathered FUEL in the neutral zone and sent it home during
+the inactive shifts. The replay with 1,282 points records 226 passes in
+Shift 1 and 214 in Shift 3. The other records 188 and 200. Both then
+scored more than 290 FUEL in each of the two active shifts.
+
+`--solo-feed` tries that approach with the saved checkpoint. It looks
+for a clear lane to feed FUEL home, budgets time for the loaded return,
+and collects inside the alliance zone while scoring. The JSONL records
+checkpoint proposals, chosen plans, actual key events, separate feed
+and score requests, and the scoreboard readback.
+
+Use this mode in a private Blue 4414 solo practice match with Space bound
+to Score, where pressing it outside the alliance zone feeds FUEL home.
+Arm once with F8. You can add `--game-build` with the version displayed in
+the FRSim menu.
+
+```powershell
+python tools/nn/frsim-match.py --screen '0,0,2560,1384' --solo-feed --log runs/frsim-4414-feed-match.jsonl
+```
+
+Evaluate both modes from the same starting pose and seed in the project
+simulator.
+
+```powershell
+node --import ./tools/node-env.mjs tools/nn/frsim-transfer.mjs --benchmark --seed 63421 --start rightTrench --hopper-occlusion --adapter tools/nn/frsim-4414-transfer-heads.json --solo-plan
+node --import ./tools/node-env.mjs tools/nn/frsim-transfer.mjs --benchmark --seed 63421 --start rightTrench --hopper-occlusion --adapter tools/nn/frsim-4414-transfer-heads.json --solo-feed
+```
+
+The six comparison starts used seeds 63421–63426. After the right
+trench with hopper occlusion, they used left trench, left bump with
+hopper occlusion, hub, right bump with `--pose=-1.33,1.92,1.26`, and
+left bump. Both modes used the bundled transfer heads.
+
+| Project simulator result | Solo plan | Solo feed |
+| --- | ---: | ---: |
+| Mean match points | 364.0 | 380.8 |
+| Mean AUTO FUEL | 80.0 | 84.3 |
+| Mean Transition FUEL | 41.0 | 38.7 |
+| Mean FUEL passed | 0.0 | 186.2 |
+| Fouls across six matches | 0 | 0 |
+
+Solo feed won two of the six comparisons. The official FRSim client on
+Windows still needs a fresh match to measure live scoring.
+
+The replay importer fits the first sweep and return timing for the
+stockpiling profile. It can also export examples for the same observation
+builder used on Windows. Motion targets come from recorded pose and
+velocity. Mechanism labels are estimates from hopper and feed counters
+and score credits, with an estimated ball flight delay.
+
+```powershell
+node --import ./tools/node-env.mjs tools/nn/frsim-replay-learn.mjs --replay official-4414-1282.frcreplay --profile runs/4414-feed-profile.json --out runs/replay-1282.bin
+node --import ./tools/node-env.mjs tools/nn/frsim-replay-learn.mjs --replay official-4414-1266.frcreplay --out runs/replay-1266.bin
+python tools/nn/train-frsim-transfer.py --prior-adapter tools/nn/frsim-4414-transfer-heads.json --train runs/replay-1282.bin --validation runs/replay-1266.bin --penalty 18 --blend 0.5 --out runs/4414-replay-heads.json
+```
+
+Each replay generates four views per sampled position. Keep all views
+from a replay together when splitting training and validation. Use
+`--adapter runs/4414-replay-heads.json` to try fitted heads in a paired
+benchmark.
+
+The saved trial heads combine 24,978 simulator examples with 424 examples
+from the 1,282-point replay at 14 times the example weight. The fitter
+uses the bundled transfer heads as its prior, a penalty of 18, and a
+blend of 0.5. On 424 examples from the separate 1,266-point replay, F1
+against inferred mechanisms went from 0.88 to 0.93 for shooting and
+from 0.08 to 0.49 for passing. With solo feed on the same six simulator
+starts, the trial averaged 355.2 points, 79.0 AUTO FUEL, and 43.7
+Transition FUEL with zero fouls. Use
+`--adapter tools/nn/frsim-4414-replay-heads.json` to reproduce that arm.
+The standard solo feed launch uses the bundled transfer heads.
+
 ### Run the driver in the project simulator
 
 To run a trained checkpoint through a full match, start this repository's

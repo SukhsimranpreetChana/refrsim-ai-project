@@ -1,0 +1,21 @@
+{
+  "format": "frsim-4414-solo-feed",
+  "source_score": 1282,
+  "source_auto_fuel": 199,
+  "windows": [
+    {
+      "phase": "shift1",
+      "fed": 226,
+      "return_lead_s": 2.4
+    },
+    {
+      "phase": "shift3",
+      "fed": 214,
+      "return_lead_s": 4.67
+    }
+  ],
+  "retreat_s": 3.54,
+  "sweep_mps": 2.2,
+  "opening_width_m": 6.27,
+  "opening_x_m": -0.05
+}
