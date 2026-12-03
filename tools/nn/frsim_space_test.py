@@ -162,12 +162,14 @@ class KeyHold:
 class BumpReturn:
     """Use one BUMP lane for the return and an optional trip to midfield."""
 
-    def __init__(self, side_sign, *, require_return=False, collect_first=False, verify_cycle=False, pilot=None):
+    def __init__(self, side_sign, *, require_return=False, collect_first=False, verify_cycle=False, pilot=None,
+                 staging_anchor=None):
         self.side_sign = side_sign
         self.require_return = require_return
         self.collect_first = collect_first
         self.verify_cycle = verify_cycle
         self.pilot = pilot
+        self.staging_anchor = staging_anchor
         self.state = 'staging'
         self.previous = None
         self.drive = None
@@ -213,15 +215,18 @@ class BumpReturn:
     def in_lane(self, z):
         return abs(z - self.start[2]) <= .45 and 1.0 <= abs(z) <= 2.13
 
-    def parked_pose(self, row, inside):
-        if self.park_anchor is None or not inside or row['position_source'] not in SCORE_HOLD_FIXES:
+    def near_park(self, row, inside, anchor):
+        if anchor is None or not inside or row['position_source'] not in SCORE_HOLD_FIXES:
             return False
         x, z = row.get('position_x_m'), row.get('position_z_m')
         if x is None or z is None:
             return False
-        px, pz = self.park_anchor
+        px, pz = anchor
         x *= self.side_sign
         return 5.04 <= x <= 7.8 and abs(x - px) <= .25 and abs(z - pz) <= .20
+
+    def parked_pose(self, row, inside):
+        return self.near_park(row, inside, self.park_anchor)
 
     def predict_return(self, row, x, speed):
         if self.pilot is None or speed is None:
@@ -250,6 +255,12 @@ class BumpReturn:
         follow = (source == 'one_tag' and self.drive is not None and self.previous is not None
                   and self.last_strong is not None and captured - self.last_strong <= ONE_TAG_FOLLOW_SECONDS)
         parked_fix = self.state == 'parked' and self.parked_pose(row, inside)
+        if ((self.state == 'parked' and self.park_anchor is not None and not parked_fix)
+                or (self.state == 'staging' and self.staging_anchor is not None
+                    and not self.near_park(row, inside, self.staging_anchor))):
+            self.pose_guard = 'park_anchor_mismatch'
+            self.previous = None
+            return False
         if (not strong and not follow and not parked_fix) or x is None or z is None:
             if (self.verify_cycle and source == 'recent_tags' and self.state == 'collecting'
                     and self.previous is not None and self.previous[0] == self.last_strong
@@ -291,9 +302,10 @@ class BumpReturn:
             in_start_lane = 1.18 <= abs(z) <= 1.90
             if self.collect_first:
                 start_x = 5.10 if self.verify_cycle else 5.20
+                max_x = 7.8 if self.staging_anchor is not None else 7.20
                 window_ready = (row.get('cycle_start_block', 'clock_unreadable') is None if self.verify_cycle
                                 else row['phase'] in PLAYING_PHASES)
-                if inside is True and start_x <= x <= 7.20 and in_start_lane and window_ready:
+                if inside is True and start_x <= x <= max_x and in_start_lane and window_ready:
                     self.start_drive(keyboard, window, captured, x, z, outbound=True)
                 return False
             if ready_to_score and not self.require_return:
@@ -379,7 +391,8 @@ class BumpReturn:
 
 class SpaceTest:
     def __init__(self, keyboard, window_title, hold_seconds=PULSE_SECONDS, *, auto_return=False,
-                 alliance='red', require_return=False, auto_cycle=False, audit_inputs=False, pilot=None):
+                 alliance='red', require_return=False, auto_cycle=False, audit_inputs=False, pilot=None,
+                 repeat=False):
         self.keyboard = keyboard
         self.window_title = window_title.strip().casefold()
         self.hold_seconds = hold_seconds
@@ -389,6 +402,7 @@ class SpaceTest:
         self.alliance = alliance
         self.audit_inputs = audit_inputs
         self.pilot = pilot
+        self.repeat = repeat
         self.zone_key = f'inside_{alliance}_zone'
         self.hub_key = f'{alliance}_hub_lit'
         self.route = None
@@ -435,6 +449,26 @@ class SpaceTest:
             if self.route is not None:
                 self.route.stop('capture_ended')
 
+    def stage_next(self):
+        """Reuse the original arming and the last confirmed park for the next cycle."""
+        if self.abort_reason is not None:
+            return self.abort_reason
+        if self.release_result is None or self.release_result[1] not in ('duration', 'scoring_window_closed'):
+            return 'shot_incomplete'
+        if not self.focus_ok or self.keyboard.foreground() != self.hold.window:
+            return 'focus_lost'
+        if self.keyboard.key_down(VK_F8):
+            return 'disarmed'
+        anchor = self.route.park_anchor
+        if anchor is None or anchor[0] < 5.10 or not 1.18 <= abs(anchor[1]) <= 1.90:
+            return 'park_outside_start_lane'
+        self.armed_window = self.hold.window
+        self.hold = None
+        self.hold_phase = None
+        self.route = BumpReturn(self.route.side_sign, collect_first=True, verify_cycle=True, pilot=self.pilot,
+                                staging_anchor=anchor)
+        return None
+
     def disarm(self, reason='disarmed'):
         if self.armed_window is not None and self.hold is None:
             self.abort_reason = reason
@@ -456,16 +490,22 @@ class SpaceTest:
             self.capture_requested = self.requested_keys()
             self.capture_keys = ([KEY_LABELS[key] for key in sorted(keys) if self.keyboard.key_down(key)]
                                  if self.focus_ok else None)
-        if (self.sent and not self.holding) or (self.audit_inputs and self.route_aborted):
+        if (self.sent and not self.holding and not self.repeat) or (self.audit_inputs and self.route_aborted):
             return False
         arm_pressed = self.keyboard.key_down(VK_F8)
         toggled = arm_pressed and not self.arm_key_was_down
         self.arm_key_was_down = arm_pressed
         if self.hold is not None:
             if window != self.hold.window:
-                self.hold.stop('focus_lost')
+                reason = 'focus_lost'
             elif toggled:
-                self.hold.stop('disarmed')
+                reason = 'disarmed'
+            else:
+                return False
+            if self.holding:
+                self.hold.stop(reason)
+            else:
+                self.abort_reason = reason
             return False
         if self.armed_window is not None and window != self.armed_window:
             self.disarm('focus_lost')
@@ -494,9 +534,8 @@ class SpaceTest:
             if self.hold.error is not None:
                 raise self.hold.error
             if self.holding:
-                score_fix = row['position_source'] in CAMERA_FIXES
-                if row['position_source'] == 'one_tag':
-                    score_fix = not self.audit_inputs or (self.route is not None and self.route.parked_pose(row, inside))
+                score_fix = (self.route.parked_pose(row, inside) if self.audit_inputs
+                             else row['position_source'] in SCORE_HOLD_FIXES)
                 if time.monotonic() - self.captured > MAX_FRAME_AGE:
                     self.hold.stop('stale_tracking')
                 elif inside is False or hub_lit is False or (phase is not None and phase != self.hold_phase):

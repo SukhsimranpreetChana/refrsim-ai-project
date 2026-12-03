@@ -615,11 +615,25 @@ lacks two agreeing reads.
 
 The checkpoint `frsim-4414-v52-braking.json` was fit on three complete
 returns from the five v52 retry logs. Leave-one-return-out stopping error
-averaged 0.069 m and reached 0.106 m. This tests predicted coast along the
-recorded route. The earlier release still needs a live practice trial.
+averaged 0.069 m and reached 0.106 m. In the first live trial, the model
+released S at 4.682 m, predicted a stop at 6.893 m, and the camera confirmed
+the park at 7.237 m. All three key holds were confirmed, and the visible
+score increased from 11 to 55.
 Fit again with additional runs using
 `python tools/nn/frsim_braking.py attempt-02.jsonl attempt-03.jsonl attempt-05.jsonl --out runs/braking.json`.
 The published pilot uses the bundled checkpoint.
+
+Add `--cycles 2` to attempt two trips in the same match. Arm with F8 once.
+After cycle one, the pilot checks the parked pose and uses the same BUMP
+lane. It can start the second collection with 8 to 10 seconds left in a
+closed HUB shift. Shooting still requires a visible open HUB. A second F8
+press or lost focus ends the run. Each cycle has its own score verification.
+
+```powershell
+$log = 'runs/frsim-4414-two-cycles.jsonl'
+python tools/nn/frsim-practice.py --screen '0,0,2560,1384' --seconds 180 --alliance blue --pilot --cycles 2 --game-build v52 --diagnostic-frame runs/frsim-4414-two-cycles.png | Set-Content -Encoding utf8 $log
+Get-Content $log | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object type -eq cycle_result | Format-Table cycle, outcome, reason, score_delta, departure_phase, departure_shift_left_s, departure_hub_lit
+```
 
 For a timed match, export a completed `.frcreplay` from the results or Replays.
 The report also accepts a local `eval-paired.mjs --trace-shifts` JSONL and
