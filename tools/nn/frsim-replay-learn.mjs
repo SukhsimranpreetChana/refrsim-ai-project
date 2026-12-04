@@ -64,7 +64,7 @@ function fitFeedProfile(data, frames) {
   };
 }
 
-function observation(snap, mirror, direction, rnd) {
+function observation(snap, mirror, direction, rnd, yawOffset) {
   const robot = snap.robots[0];
   const x = robot.pos.x, z = mirror * robot.pos.z;
   const c = Math.cos(.5063), s = Math.sin(.5063);
@@ -85,7 +85,7 @@ function observation(snap, mirror, direction, rnd) {
   return {
     capture_s: snap.time,
     position_x_m: x + noise(.08), position_z_m: z + noise(.08),
-    yaw_rad: rnd() < .08 ? null : mirror * robot.yaw + noise(.16),
+    yaw_rad: rnd() < .08 ? null : mirror * yawDelta(0, robot.yaw + yawOffset) + noise(.16),
     velocity_mps: rnd() < .12 ? null : [robot.vel.x + noise(.15), mirror * robot.vel.z + noise(.15)],
     omega_rad_s: null,
     hopper_fill: rnd() < .16 ? null : Math.max(0, Math.min(1, fill + noise(.055))),
@@ -100,7 +100,26 @@ function yawDelta(a, b) {
   return Math.atan2(Math.sin(b - a), Math.cos(b - a));
 }
 
-function appendTargets(frames, timeline, policy, seed) {
+function intakeHeading(frames) {
+  // Replay builds can record chassis yaw with the intake on either local X axis.
+  // On closed shifts, increased hopper and pass counts identify intake intervals.
+  let samples = 0, reversed = 0;
+  for (let i = 1; i < frames.length; i++) {
+    const snap = frames[i], prior = frames[i - 1], robot = snap.robots[0], last = prior.robots[0];
+    if (snap.meta.phase !== prior.meta.phase || !feedPhases.includes(snap.meta.phase)
+        || snap.meta.hubs.blue.active || Math.abs(yawDelta(last.yaw, robot.yaw)) > .85) continue;
+    const before = prior.meta.drivers[0], after = snap.meta.drivers[0];
+    const added = robot.stored.length - last.stored.length + after.fed - before.fed + after.fuel - before.fuel;
+    const speed = Math.hypot(robot.vel.x, robot.vel.z);
+    if (added < 4 || speed <= 1) continue;
+    samples++;
+    if ((robot.vel.x * Math.cos(robot.yaw) - robot.vel.z * Math.sin(robot.yaw)) / speed <= -.55) reversed++;
+  }
+  return { yaw_offset_rad: samples >= 6 && reversed / samples >= .70 ? Math.PI : 0,
+    pickup_intervals: samples, opposite_axis_intervals: reversed };
+}
+
+function appendTargets(frames, timeline, policy, seed, yawOffset) {
   const rnd = mulberry32(seed);
   const rows = [];
   const counts = { samples: 0, shoot: 0, pass: 0 };
@@ -126,7 +145,7 @@ function appendTargets(frames, timeline, policy, seed) {
     const turn = yawDelta(last.robots[0].yaw, next.robots[0].yaw) / (next.time - last.time);
     for (const mirror of [-1, 1]) {
       for (const direction of [-1, 1]) {
-        const view = observation(snap, mirror, direction, rnd);
+        const view = observation(snap, mirror, direction, rnd, yawOffset);
         const { obs } = liveObservation(view, policy);
         const cfg = ROBOTS['4414'];
         const inSim = cfg.drive.maxSpeed / (14.1 * .3048);
@@ -155,18 +174,20 @@ async function main() {
     throw new Error('Use an official Blue 4414 solo replay');
   }
   const frames = [...snapshots(data)];
+  const alignment = intakeHeading(frames);
   const sourceScore = data.header.metas.at(-1)[1].score.blue.total;
   const profile = args.profile ? fitFeedProfile(data, frames) : null;
   if (args.profile) await writeFile(args.profile, JSON.stringify(profile, null, 2) + '\n');
   let samples = null;
   if (args.out) {
     const { policy } = await loadLivePolicy(args.policy);
-    const targets = appendTargets(frames, data.header.metas, policy, sourceScore);
+    const targets = appendTargets(frames, data.header.metas, policy, sourceScore, alignment.yaw_offset_rad);
     if (!targets.counts.samples) throw new Error('Replay has no consecutive playable keyframes');
     await writeFile(args.out, Buffer.concat(targets.rows));
     samples = targets.counts;
   }
-  console.log(JSON.stringify({ source_score: sourceScore, ...profile, replay_keyframes: frames.length, targets: samples }));
+  console.log(JSON.stringify({ source_score: sourceScore, ...profile, replay_keyframes: frames.length,
+    intake_heading: alignment, targets: samples }));
 }
 
 await main();

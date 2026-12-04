@@ -774,6 +774,55 @@ personal FUEL, alliance FUEL, and alliance total. A candidate with
 At least four of those five need at least 1,000 personal FUEL to
 verify the milestone.
 
+#### Intake heading and off-shift collection
+
+The live net-recovery pair completed at 396 and 422 HUD points.
+The baseline results screen confirmed 388 personal FUEL and 100
+FUEL fed. The candidate's final personal breakdown was unavailable.
+The two comparable 4414 replays fed 388 and 440 FUEL in the same
+off-shift windows. At capture 56.737 in the candidate run, the intake
+heading was estimated at about 109 degrees from a nearby pickup.
+The planner used the direction of its original approach and executed
+a strafe with zero turn. The revised planner uses the visible pile
+to turn back toward it before driving through it.
+
+Live vision can use either the green or violet rear indicator. It
+updates hidden heading with actual J/L hold times. On 29 pairs of
+rear-rail readings from the live log, a 2.0 rad/s key rate reduced
+median prediction error from 37.0 to 14.9 degrees compared with 4.8
+rad/s applied to the same hold times. The pass guard uses that
+keyboard rate and checks measured rotation and lane clearance.
+Dense piles can select a longer intake-width path. A loaded return
+can push a strip straight home when the robot is already aligned
+with the BUMP. In a short test with 80 loaded and 21 loose FUEL,
+the new controller moved 21 loose FUEL home compared with 14.
+
+Replay export checks the recorded yaw axis against pickup intervals.
+The two top solo replays needed a half-turn to express the intake
+heading. Training corrected heads improved agreement with inferred
+replay actions but lowered match scores in the four development
+simulations, so the live test uses the existing v5805 transfer heads.
+
+Mean results from six paired project-simulator matches
+with seeds 68101–68106 and the same robot starts
+
+| Measure | `b76b0b5` | Intake update |
+| --- | ---: | ---: |
+| Personal FUEL | 392.3 | 392.8 |
+| FUEL passed | 179.7 | 233.8 |
+| FUEL intaked | 639.5 | 701.2 |
+| Shift 2 personal FUEL | 133.0 | 112.7 |
+| End Game personal FUEL | 18.5 | 31.8 |
+
+The next live pair starts with `b76b0b5` and records the score,
+FUEL fed, and off-shift timing. Keep FRSim focused through the results
+readback for both runs. Use the same Blue 4414 Singleplayer Normal
+start and arm once with F8.
+
+```powershell
+python tools/nn/frsim-match.py --screen '0,0,2560,1384' --solo-feed --compare-baseline --rounds 1 --target-fuel 1000 --log runs/frsim-4414-intake-alignment.jsonl
+```
+
 ### Run the driver in the project simulator
 
 To run a trained checkpoint through a full match, start this repository's

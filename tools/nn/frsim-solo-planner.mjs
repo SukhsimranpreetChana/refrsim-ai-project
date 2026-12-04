@@ -55,8 +55,15 @@ function collectMotion(robot, target, input, nav, speed, midfield = false) {
       : target;
     return motion(robot, safe, nav, safe === target ? speed : .42);
   }
-  const aim = remaining > .62 ? Math.atan2(z - target.pickup.z, target.pickup.x - x) : target.face;
+  const targetBearing = Math.atan2(z - target.pickup.z, target.pickup.x - x);
+  const offShift = midfield && input.hub_lights.blue === false;
+  const missedSide = offShift && remaining > .38 && Math.abs(angleError(targetBearing, target.face)) > .62
+    && input.fuel.some(([bx, bz]) => Math.hypot(bx - target.pickup.x, bz - target.pickup.z) < .31);
+  const aim = remaining > .62 || missedSide ? targetBearing : target.face;
   const error = Math.abs(angleError(aim, robot.yaw));
+  if (missedSide && error > .72 && (input.hopper_fill ?? 0) < .70) {
+    return motion(robot, robot.pos, nav, 0, aim);
+  }
   if (midfield && target.x > x && x > -.20 && remaining < 1.25 && error > .95) {
     return motion(robot, robot.pos, nav, 0, aim);
   }
@@ -145,6 +152,78 @@ function sweepCandidates(robot, input, nav, atHome, minX = -7.70, maxX = 2.8) {
   return candidates.sort((a, b) => b.merit - a.merit).slice(0, 5);
 }
 
+function stockpileSweep(robot, model, input, nav, maxX) {
+  const { x, z } = robot.pos;
+  const reach = .40 + robot.cfg.intake.reach;
+  const halfWidth = robot.cfg.intake.width / 2 + .06;
+  const points = input.fuel.filter(([bx, bz]) => bx >= midfieldX && bx <= maxX + reach
+    && Math.hypot(bx - x, bz - z) <= 4.5);
+  const yaw = input.yaw_rad;
+  let best = null;
+  // Compare complete intake-width strips. A pile can span several of the cells
+  // used to find a single pickup, especially along a wall or behind the HUB.
+  for (let i = 0; i < 32; i++) {
+    const face = (yaw ?? 0) + i * Math.PI / 16;
+    const ux = Math.cos(face), uz = -Math.sin(face);
+    const along = [];
+    for (const [bx, bz] of points) {
+      const dx = bx - x, dz = bz - z;
+      const forward = ux * dx + uz * dz;
+      if (forward >= .28 && forward < 4.5 && Math.abs(dx * uz - dz * ux) <= halfWidth) along.push(forward);
+    }
+    if (along.length < 5) continue;
+    const align = Number.isFinite(yaw) ? Math.abs(angleError(face, yaw)) / 2.1 : .65;
+    for (const run of [.65, 1.18, 1.95, 2.85, 3.65]) {
+      const at = { x: x + run * ux, z: z + run * uz };
+      if (at.x < midfieldX || at.x > maxX || Math.abs(at.z) > 3.49 || !nav.los(x, z, at.x, at.z)) continue;
+      const lane = feedLane(at.x, at.z) && z * at.z > 0;
+      const fuel = along.filter(v => v < run + reach).length;
+      if (fuel < 5) continue;
+      const value = fuel / (.65 + run / 2.3 + .75 * align)
+        + (lane ? 1.8 : 0) - .85 * Math.max(0, at.x - x - .35)
+        + modelPreference(robot, model, at);
+      if (!best || value > best.value) best = { ...at, face, fuel, value };
+    }
+  }
+  return best;
+}
+
+function stockpileMotion(robot, target, input, nav, speed) {
+  const { x, z } = robot.pos;
+  const direction = Math.atan2(z - target.z, target.x - x);
+  const ux = Math.cos(direction), uz = -Math.sin(direction);
+  let nextFuel = Infinity;
+  const width = robot.cfg.intake.width / 2 + .08;
+  for (const [bx, bz] of input.fuel) {
+    const dx = bx - x, dz = bz - z;
+    const along = dx * ux + dz * uz;
+    if (along > .25 && Math.abs(dx * uz - dz * ux) < width) nextFuel = Math.min(nextFuel, along);
+  }
+  const yaw = input.yaw_rad;
+  const error = Number.isFinite(yaw) ? Math.abs(angleError(direction, yaw)) : Math.PI;
+  // Brake before first contact so a wide swerve chassis does not shove the pile sideways.
+  const misaligned = error > .88 && nextFuel < 1.05;
+  const command = motion(robot, target, nav, speed, Number.isFinite(yaw) ? direction : null);
+  if (misaligned) {
+    const { omega } = command;
+    return { vx: 0, vz: 0, omega: Number.isFinite(yaw) ? omega : 4.2 };
+  }
+  if (error < .30) command.omega = 0;
+  return command;
+}
+
+function pushOnReturn(robot, input, nav, home, fill) {
+  const { x, z } = robot.pos;
+  if (home.trench || fill < .82 || Math.abs(home.z - z) > .24 || !Number.isFinite(input.yaw_rad)
+      || Math.abs(angleError(Math.PI, robot.yaw)) > .48) return null;
+  const loose = input.fuel.filter(([bx, bz]) => bx > line + .05 && bx < x - .24
+    && Math.abs(bz - home.z) < robot.cfg.frame.width / 2);
+  const target = { x: line - .90, z: home.z };
+  if (loose.length < 9 || x - Math.max(...loose.map(([bx]) => bx)) > 1.06
+      || !nav.los(x, z, target.x, target.z)) return null;
+  return { ...target, fuel: loose.length };
+}
+
 function railSweep(robot, input, nav) {
   const { x, z } = robot.pos;
   const rails = [
@@ -186,6 +265,7 @@ export class SoloPlanner {
     this.secondTrip = null;
     this.collection = null;
     this.feeding = null;
+    this.pushing = null;
     this.homeSupply = null;
     this.homeSearch = null;
     this.rail = null;
@@ -222,9 +302,9 @@ export class SoloPlanner {
   }
 
   stockpile(robot, model, input, window, fill) {
-    if (!this.feed || window.open <= feedProfile.retreat_s || !/^shift[1-4]$/.test(input.phase)
+    if (!this.feed || !/^shift[1-4]$/.test(input.phase)
         || input.hub_lights.blue !== false || input.hub_lights.red !== true) {
-      this.feeding = null;
+      this.feeding = this.pushing = null;
       return null;
     }
     const { x, z } = robot.pos, now = input.capture_s;
@@ -233,6 +313,23 @@ export class SoloPlanner {
     const returnLead = Math.max(feedProfile.retreat_s, home.distance / (.81 * robot.cfg.drive.maxSpeed) + 1.15);
     const secondsToOpen = window.open - (input.clock_age_s ?? 0);
     const reserving = secondsToOpen - returnLead <= reserveSeconds;
+    if (this.pushing && (x <= this.pushing.target.x + .22 || now >= this.pushing.expires || secondsToOpen < .65)) {
+      this.pushing = null;
+    }
+    if (!this.pushing && reserving && secondsToOpen >= returnLead + .65 && input.inside_blue_zone === false) {
+      const target = pushOnReturn(robot, input, nav, home, fill);
+      if (target) this.pushing = { target, expires: now + returnLead + .6 };
+    }
+    if (this.pushing) {
+      this.feeding = null;
+      const { target } = this.pushing;
+      return { kind: 'push_fuel_home', target, expected_fuel: target.fuel,
+        command: { ...motion(robot, target, nav, .62), intake: true, shoot: false } };
+    }
+    if (window.open <= feedProfile.retreat_s) {
+      this.feeding = null;
+      return null;
+    }
     if (reserving && input.inside_blue_zone === true) {
       this.feeding = null;
       const pickup = fill < .64 ? this.collectHomeSupply(robot, input, nav, window) : null;
@@ -254,8 +351,8 @@ export class SoloPlanner {
         ...motion(robot, target, nav, .97), intake: Math.abs(target.z) === bump, shoot: false,
       } };
     }
-    const loaded = fill >= .47;
     const safeToFeed = feedLane(x, z);
+    const loaded = fill >= .57;
     const collectionMaxX = reserving ? clamp(x + .32, midfieldX + .35, 1.65) : maxFeedX;
     if (this.feeding?.kind !== 'sweep' || now >= this.feeding.until
         || distance(robot.pos, this.feeding.target) < .36
@@ -272,11 +369,14 @@ export class SoloPlanner {
           + (reserving ? -.34 * Math.abs(target.z - home.z) : clearLane ? 1.25 : 0);
         if (!best || value > best.value) best = { target: { ...target, model_preference: preference }, value };
       }
-      if (best) this.feeding = { kind: 'sweep', target: best.target, until: now + 1.15, reserving };
+      const wide = !loaded && stockpileSweep(robot, model, input, nav, collectionMaxX);
+      if (wide && wide.fuel >= Math.max(16, 1.18 * (best?.target.fuel ?? 0))) {
+        this.feeding = { kind: 'sweep', target: wide, until: now + clamp(distance(robot.pos, wide) / 2.2 + .8, 1.4, 2.5), reserving };
+      } else if (best) this.feeding = { kind: 'sweep', target: best.target, until: now + 1.15, reserving };
       else this.feeding = null;
     }
     const target = this.feeding?.target;
-    const speed = clamp(feedProfile.sweep_mps / robot.cfg.drive.maxSpeed, .48, .83);
+    const speed = clamp(Math.max(2.5, feedProfile.sweep_mps) / robot.cfg.drive.maxSpeed, .48, .83);
     const projectedX = x + .68 * model.vx;
     const moving = !reserving && !loaded && Math.hypot(model.vx, model.vz) > .75
       && model.vx <= .15 && projectedX >= midfieldX && projectedX <= maxFeedX;
@@ -286,7 +386,8 @@ export class SoloPlanner {
       : { x: -.64, z: Math.abs(z) > 2.45 ? -Math.sign(z) * 1.65 : Math.sign(z || 1) * 2.9 };
     const aim = reserving && Number.isFinite(input.yaw_rad)
       ? Math.atan2(z - search.z, search.x - x) : null;
-    const travel = target ? collectMotion(robot, target, input, nav, speed, true)
+    const travel = target ? (target.pickup ? collectMotion(robot, target, input, nav, speed, true)
+      : stockpileMotion(robot, target, input, nav, speed))
       : moving ? { vx: model.vx, vz: model.vz, omega: model.omega }
       : motion(robot, search, nav, !reserving && loaded && !safeToFeed ? .84 : speed, aim);
     return { kind: reserving ? 'collect_return_load' : 'feed_stockpile',

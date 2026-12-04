@@ -158,7 +158,7 @@ class WorldPose:
         return inside, x, z, source, used
 
 
-def rear_heading(rgb, projection, robot, rail):
+def rear_heading(rgb, projection, robot, rail, *, violet=False):
     if rail is None or projection is None:
         return None
     center, basis, focal = projection
@@ -169,7 +169,8 @@ def rear_heading(rgb, projection, robot, rail):
     x, y = np.round(rail).astype(int)
     rgb = rgb[y - 34:y + 35, x - 77:x + 78].astype(np.int16)
     r, g, b = rgb.transpose(2, 0, 1)
-    py, px = np.nonzero((g >= 105) & (g - r >= 36) & (g - b >= 28))
+    lit = violet_led(r, g, b) if violet else (g >= 105) & (g - r >= 36) & (g - b >= 28)
+    py, px = np.nonzero(lit)
     if len(px) < 24:
         return None
     uv = np.column_stack((px + x - 77, py + y - 34))
@@ -190,6 +191,25 @@ def rear_heading(rgb, projection, robot, rail):
     if front @ back > 0:
         front *= -1
     return math.atan2(-front[1], front[0])
+
+
+def violet_led(red, green, blue):
+    return (red >= 100) & (blue >= 140) & (red - green >= 23) & (blue - green >= 62)
+
+
+def violet_rail(rgb, projection, robot):
+    """The same rear indicator can glow violet when the Blue HUB is closed."""
+    if projection is None:
+        return None
+    px, _ = project(np.array([[robot[0], .56, robot[1]]]), *projection)
+    x, y = np.round(px[0]).astype(int)
+    if not 120 <= x < rgb.shape[1] - 120 or not 75 <= y < rgb.shape[0] - 75:
+        return None
+    r, g, b = rgb[y - 66:y + 67, x - 108:x + 109].astype(np.int16).transpose(2, 0, 1)
+    ys, xs = np.nonzero(violet_led(r, g, b))
+    if len(xs) < 24 or np.ptp(xs) > 140 or np.ptp(ys) > 104:
+        return None
+    return np.array([x - 108 + np.median(xs), y - 66 + np.median(ys)])
 
 
 def body_rail(rgb, projection, robot, previous):
@@ -233,24 +253,47 @@ def body_rail(rgb, projection, robot, previous):
 
 
 class Heading:
-    def __init__(self):
+    def __init__(self, *, measured_turns=True):
         self.last = None
         self.angle = None
         self.last_seen = -math.inf
+        self.measured_turns = measured_turns
+        self.turn_keys = None
+        self.pending = None
 
-    def predict(self, timestamp, turn):
+    def predict(self, timestamp, turn, turn_keys=None):
         dt = min(.40, max(0., timestamp - self.last)) if self.last is not None else 0.
-        return wrap(self.angle + turn * 4.8 * dt) if self.angle is not None else None
+        delta = turn * dt
+        rate = 4.8
+        if self.measured_turns:
+            rate = 2.0  # Calibrated against rear-rail headings and actual J/L hold time.
+            if turn_keys is not None and self.turn_keys is not None:
+                left = turn_keys['j'] - self.turn_keys['j']
+                right = turn_keys['l'] - self.turn_keys['l']
+                if min(left, right) >= 0 and left + right <= timestamp - self.last + .05:
+                    delta = left - right
+        return wrap(self.angle + rate * delta) if self.angle is not None else None
 
-    def observe(self, timestamp, observed, turn, marker='rear_rail'):
+    def observe(self, timestamp, observed, turn, marker='rear_rail', turn_keys=None):
         dt = min(.40, max(0., timestamp - self.last)) if self.last is not None else 0.
-        predicted = self.predict(timestamp, turn)
+        predicted = self.predict(timestamp, turn, turn_keys)
+        self.turn_keys = turn_keys
         self.last = timestamp
         prior = self.angle
         tracking = timestamp - self.last_seen <= 1.6
-        if observed is not None and tracking and prior is not None and abs(wrap(observed - prior)) > .42 + 7.5 * dt:
+        if self.measured_turns and observed is not None and predicted is not None:
+            residual = abs(wrap(observed - predicted))
+            if marker == 'chassis_trim' and residual > .38:
+                observed = None
+            elif marker != 'chassis_trim' and residual > .76:
+                pending, self.pending = self.pending, (timestamp, observed)
+                if (pending is None or timestamp - pending[0] > .45
+                        or abs(wrap(observed - pending[1])) > .30 + 3.5 * dt):
+                    observed = None
+        elif observed is not None and tracking and prior is not None and abs(wrap(observed - prior)) > .42 + 7.5 * dt:
             observed = None
         if observed is not None:
+            self.pending = None
             self.angle = observed
             self.last_seen = timestamp
             source = marker

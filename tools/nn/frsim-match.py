@@ -33,7 +33,7 @@ from frsim_video import crop_arg
 ROOT = Path(__file__).resolve().parents[2]
 CHECKPOINT = ROOT / 'js/nn/shared/all-robot-model.json'
 TRANSFER = ROOT / 'tools/nn/frsim-4414-transfer-heads.json'
-LIVE_BASELINE = '53c89c21651ab600a58d1c2c3ad3653943b7e565'
+LIVE_BASELINE = 'b76b0b51ec84f2f8896c42c01195ecc340cd8afd'
 PERSONAL_FUEL = 'game_personal_breakdown'
 SIDES = ('blue', 'red')
 END_READBACK_SECONDS = 4.0
@@ -212,8 +212,8 @@ class LiveHud:
                 'scores': {side: self.confirmed.get(side) for side in SIDES}}
 
 
-def run_match(args, keyboard, policy, log, *, window=None, fresh=False, recover_markings=True):
-    pose = LiveVision(recover_markings=recover_markings)
+def run_match(args, keyboard, policy, log, *, window=None, fresh=False, intake_heading=True):
+    pose = LiveVision(intake_heading=intake_heading)
     pose_lost_at = None
     saved_outage = False
     driver = None
@@ -289,7 +289,7 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False, recover_
                 if pregame_focus_lost_at is not None:
                     pregame_focus_lost_at = None
                     start_state = None
-                    board, pose = LiveHud(pool), LiveVision(recover_markings=recover_markings)
+                    board, pose = LiveHud(pool), LiveVision(intake_heading=intake_heading)
                     armed_at = timestamp
                     retried_restart = False
                     log.emit('pregame_focus_recovered', capture_s=round(timestamp, 3))
@@ -333,7 +333,7 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False, recover_
                         break
                     continue
 
-                row = pose.observe(frame, timestamp, turn=driver.last_turn if driver else 0.) | state | {
+                row = pose.observe(frame, timestamp, turn=driver.last_turn if driver else 0., turn_keys=turn_keys) | state | {
                     'drive_frame': args.drive_frame, 'capture_s': timestamp, 'turn_key_s': turn_keys,
                 }
                 if start_state is None and phase == 'auto' and (row['clock_s'] or 0) >= 17 and row['position_x_m'] is not None:
@@ -350,7 +350,7 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False, recover_
                                 finish = stopped
                                 break
                             resetting, armed_at = True, timestamp
-                            board, pose = LiveHud(pool), LiveVision(recover_markings=recover_markings)
+                            board, pose = LiveHud(pool), LiveVision(intake_heading=intake_heading)
                             continue
                     if resetting and timestamp - armed_at > 12.:
                         finish = 'restart_unconfirmed'
@@ -548,6 +548,7 @@ def paired_deltas(results):
         personal = round_result['personal_score'] or {}
         return {
             'total_points': round_result['final_score']['blue'], 'personal_fuel': round_result['fuel_points'],
+            'fed_fuel': personal.get('fed_fuel'),
             'shift4_fuel': personal.get('fuel_by_period', {}).get('shift4'),
             'endgame_fuel': personal.get('fuel_by_period', {}).get('endgame'),
             'endgame_turn_key_s': endgame.get('turn_key_s'),
@@ -584,7 +585,8 @@ def run_batch(args, adapter, keyboard, log, baseline_root):
             heads = source / TRANSFER.relative_to(ROOT) if baseline else adapter
             with LivePolicy(checkpoint, heads, solo_feed=True, code_root=source) as policy:
                 revision = LIVE_BASELINE if baseline else saved
-                log_policy(args, policy, log, group=kind, commit=revision, field_markings=not baseline)
+                log_policy(args, policy, log, group=kind, commit=revision, field_markings=True,
+                           measured_intake_heading=not baseline)
                 if window:
                     print(f'Restarting for match {log.round_number} ({kind}).', file=sys.stderr, flush=True)
                     restart_error = wait_for_batch_focus(args, keyboard, window, log)
@@ -594,7 +596,7 @@ def run_batch(args, adapter, keyboard, log, baseline_root):
                         reason = restart_error
                         break
                 outcome, window = run_match(args, keyboard, policy, log, window=window, fresh=True,
-                                            recover_markings=not baseline)
+                                            intake_heading=not baseline)
             comparable = same_start(reference, outcome)
             if reference is None and comparable:
                 reference = outcome['start_pose']
@@ -606,6 +608,8 @@ def run_batch(args, adapter, keyboard, log, baseline_root):
             phases = outcome['telemetry']['phases']
             result['shift4_timing'] = phases.get('shift4')
             result['endgame_timing'] = phases.get('endgame')
+            result['off_shift_timing'] = {name: phase for name, phase in phases.items()
+                                          if name.startswith('shift') and 'hub_open_seen_s' not in phase}
             result['tracking'] = {
                 'pose_missing_s': round(sum(phase.get('pose_missing_s', 0.) for phase in phases.values()), 2),
                 'field_markings_pose_s': round(sum(phase.get('field_markings_pose_s', 0.) for phase in phases.values()), 2),
@@ -615,6 +619,7 @@ def run_batch(args, adapter, keyboard, log, baseline_root):
             result['estimated_pickup_turn_frames'] = fallback_counts.get('turn_at_visible_pickup', 0)
             result['endgame_refill_frames'] = {name: count for name, count in fallback_counts.items()
                                               if name.endswith('_endgame_refill')}
+            result['homeward_push_frames'] = fallback_counts.get('push_fuel_home', 0)
             result.update(round=log.round_number, group=kind, same_setup=comparable)
             result['weights'] = {'commit': revision, 'checkpoint_sha256': policy.metadata['sha256'],
                                  'transfer': policy.metadata['transfer'], 'version': policy.metadata['version']}

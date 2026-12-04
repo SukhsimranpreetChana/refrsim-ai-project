@@ -73,6 +73,15 @@ test('stockpiling uses Space only from a clear, inactive feed lane', () => {
   assert.equal(keyboardCommand(robotAt(.97, -2.57), turning, view, { feed: true }).executed.pass, false);
 });
 
+test('a keyboard turn can feed from a clear lane while measured rotation is settled', () => {
+  const robot = robotAt(.97, -2.57);
+  const shot = { ...idle, pass: true, omega: -4.7 };
+  const view = { ...vision([1, -.5, 0]), phase: 'shift1', hub_lights: { blue: false, red: true } };
+  const pace = { feed: true, keyboardTurnRate: 4.8 };
+  assert.equal(keyboardCommand(robot, shot, { ...view, omega_rad_s: -.85 }, pace).executed.pass, true);
+  assert.equal(keyboardCommand(robot, shot, { ...view, omega_rad_s: -4.3 }, pace).executed.pass, false);
+});
+
 const gate = Field.hubCenter(BLUE).x;
 const trenchZ = 3.38;
 const observation = (time, fill, x, z, extra) => ({
@@ -339,6 +348,44 @@ test('the last off-shift pickup goes in the hopper instead of into a pass', () =
   const back = planner.command(robot, idle, view(105, 58));
   assert.equal(back.solo_plan.kind, 'return_with_load');
   assert.equal(back.executed.pass, false);
+});
+
+test('a drifted approach turns toward the visible pile before moving across it', () => {
+  const planner = new DrivePlanner({ feed: true });
+  const x = -.527, z = 2.36, robot = { ...robotAt(x, z), yaw: .94 };
+  const pickup = { x: -1.06, z: 2.195 };
+  // The original approach crossed the pickup from a different direction.
+  planner.solo.feeding = { kind: 'sweep', reserving: false, until: 58,
+    target: { x: -.68, z: 1.67, face: .944, fuel: 12, pickup } };
+  const state = planner.observe(observation(56.737, .598, x, z, {
+    phase: 'shift1', clock_s: 116, hub_lights: { blue: false, red: true }, yaw_rad: robot.yaw,
+    fuel: [[pickup.x, pickup.z], [pickup.x - .15, pickup.z], [pickup.x, pickup.z + .18]],
+  }));
+  const output = planner.command(robot, idle, state);
+  assert.equal(output.solo_plan.kind, 'feed_stockpile');
+  assert.equal(Math.hypot(output.executed.vx, output.executed.vz), 0);
+  assert.ok(output.turn > .8);
+  assert.equal(output.executed.intake, true);
+});
+
+test('a loaded return can push a dense strip directly toward its alliance', () => {
+  const x = -1.65, z = (HUB.size + BUMP.width) / 2;
+  const view = observation(58, .9, x, z, {
+    phase: 'shift1', clock_s: 110, hub_lights: { blue: false, red: true }, yaw_rad: Math.PI,
+    fuel: Array.from({ length: 21 }, (_, i) => [-2.28 - .16 * Math.floor(i / 3), z + .15 * ((i % 3) - 1)]),
+  });
+  for (const yaw of [Math.PI, 0]) {
+    const planner = new DrivePlanner({ feed: true });
+    const robot = { ...robotAt(x, z), yaw };
+    const output = planner.command(robot, idle, planner.observe({ ...view, yaw_rad: yaw }));
+    if (yaw === Math.PI) {
+      assert.equal(output.solo_plan.kind, 'push_fuel_home');
+      assert.ok(output.executed.vx < -1);
+      assert.equal(output.executed.pass, false);
+    } else {
+      assert.notEqual(output.solo_plan.kind, 'push_fuel_home');
+    }
+  }
 });
 
 test('a second AUTO trip reaches midfield before acting on a large hopper reading', () => {
