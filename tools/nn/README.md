@@ -671,22 +671,51 @@ ordinary paired matches at seeds 65101–65106 reproduced the previous
 validation measures whether the earlier returns improve FUEL over the
 full match.
 
-Prepare a Blue 4414 Singleplayer Normal match with the same starting
-position. Focus FRSim and arm once with F8. The pair starts with
-`8faa91b` and uses the same screen and input pipeline for both versions.
-The runner releases keys on focus loss and waits briefly for the
-original game window between matches.
+#### End Game refill
+
+The completed live pair recorded 345 Blue points from `8faa91b` and
+371 from `5e55b13`. Both robots were home at the Shift 4 opening, and
+the new Shift 4 return sweep never ran. The baseline results screen
+confirmed 339 personal FUEL, including 86 in Shift 4 and 24 in End
+Game. The second results capture saw the terminal after the match,
+so its 371 points are a HUD total.
+
+In the second run, 143.77 seconds after the first AUTO frame, the
+robot was shooting while strafing at 363 points. The observations
+showed 13 nearby FUEL detections at home and 53 in neutral. The updated
+planner chose a reachable 13-detection pickup across the BUMP on the
+same frame. The two top 4414 replays also left once nearly empty in
+End Game and returned on their last trips with 106 and 108 FUEL.
+
+The new planner keeps one time-budgeted refill for End Game. It
+requires low hopper readings, stalled scoring with a recent HUD read,
+and a viable pickup with time to return and shoot. It uses a BUMP
+route and resumes the normal scoring policy in the alliance zone.
+
+Eleven short project-simulator starts at sparse late positions from
+the two live logs used seeds 66401–66411 and initial loads of 0–14.
+Mean robot FUEL rose from 2.1 to 6.5, with no fouls. The six ordinary
+paired matches at seeds 65101–65106 and two false-full regressions at
+65201–65202 reproduced their previous scores. The new refill was
+unneeded on those full-match trajectories.
+
+Prepare a Blue 4414 Singleplayer Normal match at the same start and
+arm once with F8. The pair starts with `5e55b13`, using the same
+checkpoint and the same screen and input pipeline for both versions.
+The runner releases keys on focus loss and waits for the original
+game window between matches.
 
 ```powershell
-python tools/nn/frsim-match.py --screen '0,0,2560,1384' --solo-feed --compare-baseline --rounds 1 --target-fuel 1000 --log runs/frsim-4414-shift4-pair.jsonl
+python tools/nn/frsim-match.py --screen '0,0,2560,1384' --solo-feed --compare-baseline --rounds 1 --target-fuel 1000 --log runs/frsim-4414-endgame-refill.jsonl
 ```
 
-The single log includes shift timing from arrival through scoring and
-moving intake, paired differences, and the results screen. The
-verified results distinguish personal FUEL, alliance FUEL, and
-alliance total. A candidate with 1,000 confirmed personal FUEL
-qualifies for five fresh matches. At least four of those five need at
-least 1,000 personal FUEL to verify the milestone.
+The single log includes Shift 4 and End Game timing, refill actions,
+and the FUEL breakdown. The capture holds onto verified results
+frames during the post-match readback. The results distinguish
+personal FUEL, alliance FUEL, and alliance total. A candidate with
+1,000 confirmed personal FUEL qualifies for five fresh matches.
+At least four of those five need at least 1,000 personal FUEL to
+verify the milestone.
 
 ### Run the driver in the project simulator
 

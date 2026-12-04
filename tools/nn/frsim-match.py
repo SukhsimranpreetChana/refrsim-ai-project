@@ -30,10 +30,11 @@ from frsim_video import crop_arg
 ROOT = Path(__file__).resolve().parents[2]
 CHECKPOINT = ROOT / 'js/nn/shared/all-robot-model.json'
 TRANSFER = ROOT / 'tools/nn/frsim-4414-transfer-heads.json'
-LIVE_BASELINE = '8faa91b0af690bebb434c8ae3d503a306b81d966'
+LIVE_BASELINE = '5e55b13590a4d92819b294547e8528195657ee4d'
 PERSONAL_FUEL = 'game_personal_breakdown'
 SIDES = ('blue', 'red')
 END_READBACK_SECONDS = 4.0
+RESULTS_WAIT_SECONDS = 10.0
 HUD_MAX_AGE = 1.45
 BATCH_FOCUS_WAIT = 25.
 
@@ -215,7 +216,9 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
     armed_at = 0. if window else None
     start_state = None
     terminal_frame = None
-    breakdown_frame = None
+    first_results_frame = None
+    results_at = None
+    readback_focus_lost = False
     resetting = window is not None
     requested_breakdown = False
     retried_restart = False
@@ -254,10 +257,21 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
                     finish = 'disarmed'
                     break
                 if not game_window_matches(window, foreground, args.window_title):
-                    finish = 'focus_lost' if ending is None else 'match_end'
-                    log.emit('focus_lost', capture_s=round(timestamp, 3), after_match=ending is not None,
-                             same_window=foreground is not None and foreground[0] == window[0])
-                    break
+                    if not readback_focus_lost:
+                        log.emit('focus_lost', capture_s=round(timestamp, 3), after_match=ending is not None,
+                                 same_window=foreground is not None and foreground[0] == window[0])
+                    if ending is None:
+                        finish = 'focus_lost'
+                        break
+                    readback_focus_lost = True
+                    elapsed = timestamp - ending
+                    if elapsed >= RESULTS_WAIT_SECONDS or (elapsed >= END_READBACK_SECONDS and terminal_frame is not None):
+                        finish = 'match_end'
+                        break
+                    continue
+                if readback_focus_lost:
+                    readback_focus_lost = False
+                    log.emit('results_focus_recovered', capture_s=round(timestamp, 3))
 
                 hud = frame.crop(HUD_CROP).resize((WIDTH, HEIGHT), Image.Resampling.BICUBIC).tobytes()
                 state = board.observe(hud, timestamp, ending is not None)
@@ -268,18 +282,23 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
                     log.emit('end_observed', capture_s=round(timestamp, 3), phase=phase, clock_s=state['clock_s'])
                     print('Match ended. Reading the scoreboard.', file=sys.stderr, flush=True)
                 if ending is not None:
-                    terminal_frame = frame
-                    if fresh and requested_breakdown and breakdown_frame is None and timestamp - ending >= 1.25:
-                        breakdown_frame = frame
+                    elapsed = timestamp - ending
+                    if fresh and blue_results_anchor(results_crop(frame)):
+                        if results_at is None:
+                            log.emit('results_panel_seen', capture_s=round(timestamp, 3))
+                            first_results_frame = frame
+                        results_at = timestamp
+                        terminal_frame = frame
                     if (fresh and not requested_breakdown and args.breakdown_key == 'b'
-                            and phase == 'final_scoring' and 1. >= timestamp - ending >= .55):
+                            and phase == 'final_scoring' and 1. >= elapsed >= .55):
                         requested_breakdown = True
                         log.emit('breakdown_requested', capture_s=timestamp)
                         stopped = press_game_key(keyboard, window, args.window_title, ord('B'), .09)
                         if stopped:
                             finish = stopped
                             break
-                    if timestamp - ending >= END_READBACK_SECONDS:
+                    finished_readback = elapsed >= END_READBACK_SECONDS and (not fresh or terminal_frame is not None)
+                    if finished_readback or elapsed >= RESULTS_WAIT_SECONDS:
                         finish = 'match_end'
                         break
                     continue
@@ -367,13 +386,17 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
         personal = evidence.get('personal')
         robot_counters = evidence.get('robot_counters')
         log.emit('score_evidence', capture='results', score_components=components, **evidence)
-        if components is None and breakdown_frame is not None:
-            components, evidence = read_score_evidence(breakdown_frame, final_score['blue'])
-            personal = personal or evidence.get('personal')
+        if (components is None or personal is None) and first_results_frame is not terminal_frame:
+            first_components, evidence = read_score_evidence(first_results_frame, final_score['blue'])
+            components = components or first_components
+            if components is None or first_components == components:
+                personal = personal or evidence.get('personal')
             robot_counters = robot_counters or evidence.get('robot_counters')
-            log.emit('score_evidence', capture='breakdown', score_components=components, **evidence)
+            log.emit('score_evidence', capture='earlier_results', score_components=first_components, **evidence)
         if components is not None:
             final_score['blue'] = components['total_points']
+    elif fresh and ending is not None:
+        log.emit('results_panel_unseen', last_hud_score=last_score)
     result = {
         'reason': finish, 'detail': reason_detail, 'checkpoint': policy.metadata['checkpoint'],
         'final_score': final_score, 'last_confirmed_score': last_score, 'last_phase': board.phase,
@@ -381,6 +404,7 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
         'fuel_source': PERSONAL_FUEL if personal else None,
         'alliance_fuel_points': components['fuel_points'] if components else None, 'score_components': components,
         'personal_score': personal, 'robot_counters': robot_counters,
+        'results_frame_s': round(results_at, 3) if results_at is not None else None,
         'start_pose': start_state, 'match_end_observed': ending is not None, 'model_frames': proposals,
         'observed_match_s': round(ending - start_state['capture_s'], 2)
         if ending is not None and start_state is not None else None,
@@ -474,6 +498,7 @@ def paired_deltas(results):
         return {
             'total_points': round_result['final_score']['blue'], 'personal_fuel': round_result['fuel_points'],
             'shift4_fuel': personal.get('fuel_by_period', {}).get('shift4'),
+            'endgame_fuel': personal.get('fuel_by_period', {}).get('endgame'),
             **{key: shift4.get(key) for key in ('score_trigger_after_observed_open_s', 'home_to_score_trigger_s',
                                                 'trigger_to_first_credit_seen_s', 'trigger_to_moving_intake_s')},
         }
@@ -521,8 +546,13 @@ def run_batch(args, adapter, keyboard, log, baseline_root):
             result = {key: outcome.get(key) for key in ('reason', 'final_score', 'fuel_points', 'fuel_source',
                                                      'alliance_fuel_points', 'personal_score', 'score_components',
                                                      'robot_counters', 'uncredited_nonpass_launches',
-                                                     'last_confirmed_score', 'start_pose', 'observed_match_s')}
-            result['shift4_timing'] = outcome['telemetry']['phases'].get('shift4')
+                                                     'last_confirmed_score', 'start_pose', 'observed_match_s',
+                                                     'results_frame_s')}
+            phases = outcome['telemetry']['phases']
+            result['shift4_timing'] = phases.get('shift4')
+            result['endgame_timing'] = phases.get('endgame')
+            result['endgame_refill_frames'] = {name: count for name, count in outcome.get('scripted_fallbacks', {}).items()
+                                              if name.endswith('_endgame_refill')}
             result.update(round=log.round_number, group=kind, same_setup=comparable)
             result['weights'] = {'commit': revision, 'checkpoint_sha256': policy.metadata['sha256'],
                                  'transfer': policy.metadata['transfer'], 'version': policy.metadata['version']}

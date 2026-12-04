@@ -383,3 +383,51 @@ test('Shift 4 collects a reachable pile on the way home, then ends the detour', 
   assert.ok(returning.solo_plan.target.x < gate);
   assert.equal(returning.executed.shoot, false);
 });
+
+test('an empty End Game robot can make one timed BUMP refill and resume scoring', () => {
+  const planner = new DrivePlanner({ feed: true });
+  const home = robotAt(-5.15, -1.524);
+  const fuel = Array.from({ length: 30 }, (_, i) =>
+    [-1.39 + (i % 6) * .12, -1.85 + Math.floor(i / 6) * .13]);
+  const decideAt = (time, robot, fill, inside, clock = 20) => {
+    const state = planner.observe(observation(time, fill, robot.pos.x, robot.pos.z, {
+      phase: 'endgame', clock_s: clock, fuel, inside_blue_zone: inside,
+    }));
+    return planner.command(robot, idle, state);
+  };
+  let departing;
+  for (let i = 0; i < 23; i++) {
+    departing = decideAt(i / 6, home, .04, true);
+    if (departing.solo_plan?.kind === 'depart_for_endgame_refill') break;
+  }
+  assert.equal(departing.solo_plan.kind, 'depart_for_endgame_refill');
+  assert.equal(departing.route.type, 'bump');
+  assert.equal(departing.executed.intake, true);
+  assert.equal(departing.executed.shoot, false);
+  const exit = departing.solo_plan.target;
+  const collecting = decideAt(4.5, robotAt(exit.x, exit.z), .04, false, 18);
+  assert.equal(collecting.solo_plan.kind, 'collect_endgame_refill');
+  assert.ok(collecting.executed.vx > 0);
+  const bite = collecting.solo_plan.target;
+  const returning = decideAt(5.5, robotAt(bite.x, bite.z), .46, false, 17);
+  assert.equal(returning.solo_plan.kind, 'return_endgame_refill');
+  assert.equal(returning.executed.shoot, false);
+  const scored = decideAt(7, home, .46, true, 15);
+  assert.equal(scored.executed.shoot, true);
+});
+
+test('an End Game refill requires time to return and a recent HUD score', () => {
+  const robot = robotAt(-5.15, -1.524);
+  const fuel = Array.from({ length: 28 }, (_, i) =>
+    [-1.28 + (i % 7) * .12, -1.82 + Math.floor(i / 7) * .13]);
+  for (const [clock_s, score_age_s] of [[5, 0], [20, 5]]) {
+    const planner = new DrivePlanner({ feed: true });
+    for (let i = 0; i < 24; i++) {
+      const state = planner.observe(observation(i / 6, .04, robot.pos.x, robot.pos.z, {
+        phase: 'endgame', clock_s, score_age_s, fuel, inside_blue_zone: true,
+      }));
+      const result = planner.command(robot, idle, state);
+      assert.notEqual(result.solo_plan?.kind, 'depart_for_endgame_refill');
+    }
+  }
+});

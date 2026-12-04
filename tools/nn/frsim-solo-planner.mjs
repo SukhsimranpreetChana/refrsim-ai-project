@@ -189,6 +189,8 @@ export class SoloPlanner {
     this.homeSupply = null;
     this.homeSearch = null;
     this.rail = null;
+    this.endgameRefill = null;
+    this.endgameRefillUsed = false;
     this.lastLit = null;
     this.lastInactive = null;
   }
@@ -426,6 +428,70 @@ export class SoloPlanner {
       command: { ...motion(robot, target, nav, .64, face), intake: true, shoot: true } };
   }
 
+  planEndgameRefill(robot, model, input, window, rate) {
+    const nav = fieldNavigation(false);
+    const { x, z } = robot.pos;
+    const travelSpeed = .72 * robot.cfg.drive.maxSpeed;
+    const close = window.close - (input.clock_age_s ?? 0);
+    let best;
+    for (const lane of [bump, -bump]) {
+      const exit = { x: gate + 1.42, z: lane };
+      const outbound = nav.distance(x, z, exit.x, exit.z);
+      const fromExit = { ...robot, pos: exit };
+      for (const target of sweepCandidates(fromExit, input, nav, false, midfieldX, 1.30)) {
+        const sweep = distance(exit, target);
+        if (sweep > 3.5 || !nav.los(exit.x, exit.z, target.x, target.z)) continue;
+        const returnRoute = homeRoute({ ...robot, pos: target }, true, false);
+        const travel = (outbound + sweep + returnRoute.distance) / travelSpeed + 1.25;
+        const shots = predictedShots(.72 * target.fuel, travel, { ...window, close }, rate);
+        if (shots < 5.5 || close - travel < 2.8) continue;
+        const value = shots - 1.15 * travel + modelPreference(robot, model, target);
+        if (!best || value > best.value) best = { exit, target, travel, value };
+      }
+    }
+    if (!best) return null;
+    this.endgameRefillUsed = true;
+    this.endgameRefill = { ...best, stage: 'depart', started: input.capture_s };
+    return this.followEndgameRefill(robot, input, window);
+  }
+
+  followEndgameRefill(robot, input, window) {
+    const trip = this.endgameRefill;
+    const now = input.capture_s;
+    const inside = input.inside_blue_zone === true;
+    const nav = fieldNavigation(false);
+    if (trip.stage !== 'return') {
+      const route = homeRoute(robot, true, false);
+      const returnTime = route.distance / (.70 * robot.cfg.drive.maxSpeed) + 2.;
+      const left = window.close - (input.clock_age_s ?? 0);
+      if (left <= returnTime || now - trip.started >= 5.8) {
+        trip.stage = 'return';
+      } else if (trip.stage === 'depart') {
+        if (robot.pos.x < trip.exit.x - .18) return {
+          kind: 'depart_for_endgame_refill', target: trip.exit, expected_fuel: trip.target.fuel,
+          predicted_travel_s: trip.travel,
+          command: { ...motion(robot, trip.exit, nav, .96), intake: true, shoot: false },
+        };
+        trip.stage = 'collect';
+        trip.collectUntil = now + clamp(distance(robot.pos, trip.target) / (robot.cfg.drive.maxSpeed * .52) + .33, .7, 2.4);
+      }
+      if (trip.stage === 'collect') {
+        if (distance(robot.pos, trip.target) > .36 && now < trip.collectUntil) return {
+          kind: 'collect_endgame_refill', target: trip.target, expected_fuel: trip.target.fuel,
+          command: { ...collectMotion(robot, trip.target, input, nav, .70, true), intake: true, shoot: false },
+        };
+        trip.stage = 'return';
+      }
+    }
+    if (inside) {
+      this.endgameRefill = null;
+      return null;
+    }
+    trip.home ??= homeRoute(robot, true, false);
+    return { kind: 'return_endgame_refill', target: trip.home,
+      command: { ...motion(robot, trip.home, nav, .96), intake: true, shoot: false } };
+  }
+
   choose(robot, model, input) {
     const time = input.capture_s, inside = input.inside_blue_zone === true;
     const active = input.hub_lights.blue === true;
@@ -445,6 +511,10 @@ export class SoloPlanner {
     }
     const window = scoringWindow(input);
     if (!window) return null;
+    if (this.endgameRefill && input.phase === 'endgame' && active) {
+      const refill = this.followEndgameRefill(robot, input, window);
+      if (refill) return refill;
+    }
     const opening = this.openingSweep(robot, input, window, fill);
     if (opening) return opening;
     const stockpile = this.stockpile(robot, model, input, window, fill);
@@ -538,6 +608,15 @@ export class SoloPlanner {
         this.volley.score = score;
         this.volley.gainAt = time;
       }
+      if (this.feed && input.phase === 'endgame') {
+        const lowRead = input.observed_hopper_fill != null && input.observed_hopper_fill <= .20;
+        if (lowRead) {
+          if (time - this.volley.last > 1.5) this.volley.lowSince = time;
+          this.volley.lowSince ??= time;
+        } else {
+          this.volley.lowSince = null;
+        }
+      }
       this.volley.last = time;
     } else if (this.volley && time - this.volley.last > .9) {
       this.volley = null;
@@ -579,6 +658,12 @@ export class SoloPlanner {
         command: { vx: 0, vz: 0, omega: 0, intake: model.intake, shoot: true } };
     }
     const homeSupply = this.collectHomeSupply(robot, input, nav, window);
+    if (input.phase === 'endgame' && stalledScoring && !this.endgameRefillUsed
+        && (input.score_age_s ?? Infinity) <= 2.5 && time - (this.volley.lowSince ?? time) >= .55
+        && (homeSupply?.expected_fuel ?? 0) <= 5) {
+      const refill = this.planEndgameRefill(robot, model, input, window, rate);
+      if (refill) return refill;
+    }
     if (homeSupply) return homeSupply;
     if (input.phase === 'auto' && window.close >= 3.5 && window.close <= 11 && (load < 7 || stalledScoring)) {
       const target = departure(robot, input.trench_open);

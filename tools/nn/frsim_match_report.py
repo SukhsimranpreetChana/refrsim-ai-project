@@ -258,23 +258,29 @@ def read_solo_results(pane, total):
     alliance = None
     if re.search(r'Auto\s+FUEL.*Tele\s*op\s+FUEL', alliance_text, re.I | re.S):
         banner = banner_text.replace(',', '').strip()
-        confirmed = total if total is not None else int(banner) if banner.isdecimal() else None
-        alliance = alliance_breakdown(digits_text, confirmed)
-        if alliance is None and confirmed is not None:
+        banner_score = int(banner) if banner.isdecimal() else None
+        if total is not None and banner_score is not None and banner_score < total:
+            banner_score = None
+        alliance = alliance_breakdown(digits_text, total) or alliance_breakdown(digits_text, banner_score)
+        if alliance is None and (total is not None or banner_score is not None):
             split = '\n'.join(ocr_image(region(389, mid - 11, 426, mid + 11), threshold=165,
                                         psm=7, digits=True) for mid in (280, 327, 374, 422, 478))
             ocr.append(split)
-            alliance = alliance_breakdown(split, confirmed)
+            alliance = alliance_breakdown(split, total) or alliance_breakdown(split, banner_score)
     if personal is not None:
         limit = alliance['fuel_points'] if alliance else total
         if ((limit is not None and personal['fuel_points'] > limit) or
                 (alliance and any(personal[k] > alliance[k] for k in ('auto_fuel', 'teleop_fuel')))):
             return alliance, None, ocr
-        period = ocr_image(region(-425, 506, -18, 523), threshold=65, psm=7, digits=True)
-        ocr.append(period)
-        values = [int(v.replace(',', '')) for v in re.findall(r'\d[\d,]*', period)]
-        if len(values) == len(PLAYING) and values[0] == personal['auto_fuel'] and sum(values) == personal['fuel_points']:
-            personal['fuel_by_period'] = dict(zip(PLAYING, values))
+        chart = region(-425, 506, -18, 523)
+        for threshold in (65, 73):
+            period = ocr_image(chart, threshold=threshold, psm=7, digits=True)
+            ocr.append(period)
+            values = [int(v.replace(',', '')) for v in re.findall(r'\d[\d,]*', period)]
+            if (len(values) == len(PLAYING) and values[0] == personal['auto_fuel']
+                    and sum(values) == personal['fuel_points']):
+                personal['fuel_by_period'] = dict(zip(PLAYING, values))
+                break
     return alliance, personal, ocr
 
 
