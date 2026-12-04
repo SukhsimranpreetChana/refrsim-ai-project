@@ -18,11 +18,11 @@ from zipfile import ZipFile
 from PIL import Image
 
 from frsim_capture import HUD_CROP, screen_images
-from frsim_hud import (HEIGHT, HUB_BADGE_X, WIDTH, badge_light, phase_from_teleop_clock,
+from frsim_hud import (CONSOLE_FLAGS, HEIGHT, HUB_BADGE_X, WIDTH, badge_light, phase_from_teleop_clock,
                        read_clock, read_phase, read_score, tesseract_executable)
 from frsim_live_vision import LiveVision
-from frsim_match_drive import MatchDrive
-from frsim_match_report import MatchMetrics, read_score_evidence
+from frsim_match_drive import MatchDrive, game_window_matches
+from frsim_match_report import MatchMetrics, blue_results_anchor, read_score_evidence, results_crop
 from frsim_space_test import KEY_UP, PLAYING_PHASES, VK_F8, WindowsKeyboard
 from frsim_video import crop_arg
 
@@ -30,10 +30,12 @@ from frsim_video import crop_arg
 ROOT = Path(__file__).resolve().parents[2]
 CHECKPOINT = ROOT / 'js/nn/shared/all-robot-model.json'
 TRANSFER = ROOT / 'tools/nn/frsim-4414-transfer-heads.json'
-LIVE_BASELINE = 'a4ebe12311bb79e9bec34f460a2f93ced8ed3e70'
+LIVE_BASELINE = '8faa91b0af690bebb434c8ae3d503a306b81d966'
+PERSONAL_FUEL = 'game_personal_breakdown'
 SIDES = ('blue', 'red')
 END_READBACK_SECONDS = 4.0
 HUD_MAX_AGE = 1.45
+BATCH_FOCUS_WAIT = 25.
 
 
 class MatchLog:
@@ -50,7 +52,9 @@ class MatchLog:
                 phase = fields['observation']['phase']
                 action = fields['execution']
                 guards = tuple(action.get('events', []))
-                sample = (self.round_number, phase, action['source'], action['reason'])
+                controls = (fields['proposal'] or {}).get('controls', {})
+                plan = (controls.get('solo_plan') or {}).get('kind')
+                sample = (self.round_number, phase, action['source'], action['reason'], plan)
                 capture_s = fields['capture_s']
                 if not guards and self.last_sample and self.last_sample[0] == sample:
                     if capture_s - self.last_sample[1] < 1.2:
@@ -101,7 +105,8 @@ class LivePolicy:
             command.append('--solo-plan')
         self.process = subprocess.Popen(
             command,
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding='utf-8', bufsize=1)
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding='utf-8', bufsize=1,
+            creationflags=CONSOLE_FLAGS)
         self.reader = threading.Thread(target=self.read_responses, daemon=True)
         self.reader.start()
         try:
@@ -201,9 +206,10 @@ class LiveHud:
                 'scores': {side: self.confirmed.get(side) for side in SIDES}}
 
 
-def run_match(args, keyboard, policy, log, *, window=None, fresh=False, baseline=False):
+def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
     pose = LiveVision()
-    driver = MatchDrive(keyboard, window, args.fps, solo_feed=args.solo_feed and not baseline) if window else None
+    driver = MatchDrive(keyboard, window, args.fps, solo_feed=args.solo_feed,
+                        window_title=args.window_title) if window else None
     f8_down = keyboard.key_down(VK_F8) if window else False
     metrics = MatchMetrics()
     armed_at = 0. if window else None
@@ -238,13 +244,19 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False, baseline
                 if window is None:
                     if pressed and foreground and args.window_title.casefold() in foreground[1].casefold():
                         window = foreground
-                        driver = MatchDrive(keyboard, window, args.fps, solo_feed=args.solo_feed and not baseline)
+                        driver = MatchDrive(keyboard, window, args.fps, solo_feed=args.solo_feed,
+                                            window_title=args.window_title)
                         armed_at = timestamp
                         log.emit('armed', capture_s=round(timestamp, 3), window=foreground[1])
                         print('Armed. Waiting for a playable HUD and field localization.', file=sys.stderr, flush=True)
                     continue
-                if foreground != window or pressed:
-                    finish = 'focus_lost' if foreground != window else 'disarmed'
+                if pressed:
+                    finish = 'disarmed'
+                    break
+                if not game_window_matches(window, foreground, args.window_title):
+                    finish = 'focus_lost' if ending is None else 'match_end'
+                    log.emit('focus_lost', capture_s=round(timestamp, 3), after_match=ending is not None,
+                             same_window=foreground is not None and foreground[0] == window[0])
                     break
 
                 hud = frame.crop(HUD_CROP).resize((WIDTH, HEIGHT), Image.Resampling.BICUBIC).tobytes()
@@ -263,7 +275,7 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False, baseline
                             and phase == 'final_scoring' and 1. >= timestamp - ending >= .55):
                         requested_breakdown = True
                         log.emit('breakdown_requested', capture_s=timestamp)
-                        stopped = press_game_key(keyboard, window, ord('B'), .09)
+                        stopped = press_game_key(keyboard, window, args.window_title, ord('B'), .09)
                         if stopped:
                             finish = stopped
                             break
@@ -284,7 +296,7 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False, baseline
                     if phase in PLAYING_PHASES and (phase != 'auto' or (row['clock_s'] or 0) < 17):
                         if not resetting:
                             log.emit('restart_for_fresh_start', capture_s=timestamp)
-                            stopped = restart_game(keyboard, window, args.restart_key)
+                            stopped = restart_game(args, keyboard, window)
                             if stopped:
                                 finish = stopped
                                 break
@@ -295,10 +307,10 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False, baseline
                         finish = 'restart_unconfirmed'
                         break
                     if (resetting and args.restart_key == 'r' and not retried_restart and timestamp - armed_at >= 4.
-                            and state['phase'] == 'final_scoring' and state['clock_s'] == 0):
+                            and (phase == 'final_scoring' or (phase is None and blue_results_anchor(results_crop(frame))))):
                         retried_restart = True
                         log.emit('restart_retry', capture_s=timestamp)
-                        stopped = press_game_key(keyboard, window, ord('R'), 1.1)
+                        stopped = press_game_key(keyboard, window, args.window_title, ord('R'), 1.1)
                         if stopped:
                             finish = stopped
                             break
@@ -348,21 +360,27 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False, baseline
                    else None for side in SIDES}
     action_counts = {source: dict(counts) for source, counts in executed.items()}
     components = None
+    personal = None
     robot_counters = None
     if fresh and terminal_frame is not None:
         components, evidence = read_score_evidence(terminal_frame, final_score['blue'])
+        personal = evidence.get('personal')
         robot_counters = evidence.get('robot_counters')
         log.emit('score_evidence', capture='results', score_components=components, **evidence)
         if components is None and breakdown_frame is not None:
             components, evidence = read_score_evidence(breakdown_frame, final_score['blue'])
+            personal = personal or evidence.get('personal')
             robot_counters = robot_counters or evidence.get('robot_counters')
             log.emit('score_evidence', capture='breakdown', score_components=components, **evidence)
+        if components is not None:
+            final_score['blue'] = components['total_points']
     result = {
         'reason': finish, 'detail': reason_detail, 'checkpoint': policy.metadata['checkpoint'],
         'final_score': final_score, 'last_confirmed_score': last_score, 'last_phase': board.phase,
-        'fuel_points': components['fuel_points'] if components else None,
-        'fuel_source': 'game_score_breakdown' if components else None, 'score_components': components,
-        'robot_counters': robot_counters,
+        'fuel_points': personal['fuel_points'] if personal else None,
+        'fuel_source': PERSONAL_FUEL if personal else None,
+        'alliance_fuel_points': components['fuel_points'] if components else None, 'score_components': components,
+        'personal_score': personal, 'robot_counters': robot_counters,
         'start_pose': start_state, 'match_end_observed': ending is not None, 'model_frames': proposals,
         'observed_match_s': round(ending - start_state['capture_s'], 2)
         if ending is not None and start_state is not None else None,
@@ -386,14 +404,16 @@ def log_policy(args, policy, log, **settings):
              planned_space_feed=args.solo_feed, **settings)
 
 
-def press_game_key(keyboard, window, code, seconds):
-    if keyboard.foreground() != window:
+def press_game_key(keyboard, window, title, code, seconds):
+    if not game_window_matches(window, keyboard.foreground(), title):
         return 'focus_lost'
+    if keyboard.key_down(VK_F8):
+        return 'disarmed'
     try:
         keyboard.key_events((code,), 0)
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
-            if keyboard.foreground() != window:
+            if not game_window_matches(window, keyboard.foreground(), title):
                 return 'focus_lost'
             if keyboard.key_down(VK_F8):
                 return 'disarmed'
@@ -403,8 +423,27 @@ def press_game_key(keyboard, window, code, seconds):
     return None
 
 
-def restart_game(keyboard, window, key):
-    return press_game_key(keyboard, window, ord('R'), .12) if key == 'r' else press_game_key(keyboard, window, 0x08, 1.10)
+def restart_game(args, keyboard, window):
+    key, hold = (ord('R'), .12) if args.restart_key == 'r' else (0x08, 1.10)
+    return press_game_key(keyboard, window, args.window_title, key, hold)
+
+
+def wait_for_batch_focus(args, keyboard, window, log):
+    foreground = keyboard.foreground()
+    if game_window_matches(window, foreground, args.window_title):
+        return None
+    log.emit('batch_focus_wait', timeout_s=BATCH_FOCUS_WAIT,
+             same_window=foreground is not None and foreground[0] == window[0])
+    print('Controls released. Waiting for the FRSim window to regain focus.', file=sys.stderr, flush=True)
+    deadline = time.monotonic() + BATCH_FOCUS_WAIT
+    while time.monotonic() < deadline:
+        if keyboard.key_down(VK_F8):
+            return 'disarmed'
+        if game_window_matches(window, keyboard.foreground(), args.window_title):
+            log.emit('batch_focus_recovered')
+            return None
+        time.sleep(.08)
+    return 'focus_lost_between_matches'
 
 
 def same_start(reference, result):
@@ -422,6 +461,27 @@ def same_start(reference, result):
                                    or abs(math.remainder(yaw - previous_yaw, math.tau)) <= .42)
 
 
+def paired_deltas(results):
+    completed = [r for r in results if r['same_setup'] and r['reason'] == 'match_end']
+    baseline = next((r for r in completed if r['group'] == 'baseline'), None)
+    candidate = next((r for r in completed if r['group'] == 'candidate'), None)
+    if baseline is None or candidate is None:
+        return None
+
+    def measurements(round_result):
+        shift4 = round_result['shift4_timing'] or {}
+        personal = round_result['personal_score'] or {}
+        return {
+            'total_points': round_result['final_score']['blue'], 'personal_fuel': round_result['fuel_points'],
+            'shift4_fuel': personal.get('fuel_by_period', {}).get('shift4'),
+            **{key: shift4.get(key) for key in ('score_trigger_after_observed_open_s', 'home_to_score_trigger_s',
+                                                'trigger_to_first_credit_seen_s', 'trigger_to_moving_intake_s')},
+        }
+
+    a, b = measurements(baseline), measurements(candidate)
+    return {key: round(b[key] - a[key], 2) for key in a if a[key] is not None and b[key] is not None}
+
+
 def run_batch(args, adapter, keyboard, log, baseline_root):
     order = ['baseline'] if baseline_root else []
     order.extend(['candidate'] * args.rounds)
@@ -434,7 +494,7 @@ def run_batch(args, adapter, keyboard, log, baseline_root):
              baseline_commit=LIVE_BASELINE if baseline_root else None,
              match_settings={'mode': 'Singleplayer Normal', 'robot': 4414, 'alliance': 'blue',
                              'auto_seconds': 20, 'teleop_seconds': 140, 'restart_key': args.restart_key},
-             target_fuel=target, required_passes=4, verification_matches=5)
+             target_fuel=target, fuel_unit='personal_robot_fuel', required_passes=4, verification_matches=5)
     try:
         while order:
             kind = order.pop(0)
@@ -448,17 +508,21 @@ def run_batch(args, adapter, keyboard, log, baseline_root):
                 log_policy(args, policy, log, group=kind, commit=revision)
                 if window:
                     print(f'Restarting for match {log.round_number} ({kind}).', file=sys.stderr, flush=True)
-                    restart_error = restart_game(keyboard, window, args.restart_key)
+                    restart_error = wait_for_batch_focus(args, keyboard, window, log)
+                    if restart_error is None:
+                        restart_error = restart_game(args, keyboard, window)
                     if restart_error:
                         reason = restart_error
                         break
-                outcome, window = run_match(args, keyboard, policy, log, window=window, fresh=True, baseline=baseline)
+                outcome, window = run_match(args, keyboard, policy, log, window=window, fresh=True)
             comparable = same_start(reference, outcome)
             if reference is None and comparable:
                 reference = outcome['start_pose']
             result = {key: outcome.get(key) for key in ('reason', 'final_score', 'fuel_points', 'fuel_source',
-                                                     'score_components', 'robot_counters', 'uncredited_nonpass_launches',
+                                                     'alliance_fuel_points', 'personal_score', 'score_components',
+                                                     'robot_counters', 'uncredited_nonpass_launches',
                                                      'last_confirmed_score', 'start_pose', 'observed_match_s')}
+            result['shift4_timing'] = outcome['telemetry']['phases'].get('shift4')
             result.update(round=log.round_number, group=kind, same_setup=comparable)
             result['weights'] = {'commit': revision, 'checkpoint_sha256': policy.metadata['sha256'],
                                  'transfer': policy.metadata['transfer'], 'version': policy.metadata['version']}
@@ -469,7 +533,8 @@ def run_batch(args, adapter, keyboard, log, baseline_root):
             if not comparable:
                 reason = 'match_setup_changed'
                 break
-            if kind == 'candidate' and (outcome['fuel_points'] or 0) >= target and not qualified:
+            if (kind == 'candidate' and outcome['fuel_source'] == PERSONAL_FUEL
+                    and (outcome['fuel_points'] or 0) >= target and not qualified):
                 qualified = True
                 order = ['verification'] * 5
     except KeyboardInterrupt:
@@ -481,13 +546,14 @@ def run_batch(args, adapter, keyboard, log, baseline_root):
         log.round_number = None
         completed = [r for r in results if r['group'] == 'verification' and r['same_setup']
                      and r['reason'] == 'match_end']
-        verified = [r for r in completed if r['fuel_source'] == 'game_score_breakdown' and r['fuel_points'] is not None]
+        verified = [r for r in completed if r['fuel_source'] == PERSONAL_FUEL and r['fuel_points'] is not None]
         passes = sum(r['fuel_points'] >= target for r in verified)
         best = max((r for r in results if r['same_setup'] and r['fuel_points'] is not None),
                    key=lambda r: r['fuel_points'], default=None)
         log.emit('batch_result', reason=reason, matches=results, target_fuel=target, qualification_seen=qualified,
                  verification_matches=len(completed), verification_reads=len(verified), verification_passes=passes,
-                 best_verified=best, milestone_met=len(completed) == 5 and passes >= 4)
+                 best_verified=best, milestone_met=len(completed) == 5 and passes >= 4,
+                 candidate_minus_baseline=paired_deltas(results))
     print(f'Batch finished ({reason}). Report saved to {args.log}.', file=sys.stderr, flush=True)
     return 'match_end' if reason == 'batch_complete' else reason
 
@@ -524,7 +590,7 @@ def main():
     parser.add_argument('--compare-baseline', action='store_true', help='run the pinned live baseline first')
     parser.add_argument('--target-fuel', type=int, default=1000, help='FUEL qualification score for five extra matches')
     parser.add_argument('--restart-key', choices=('r', 'backspace'), default='r')
-    parser.add_argument('--breakdown-key', choices=('b', 'none'), default='b',
+    parser.add_argument('--breakdown-key', choices=('b', 'none'), default='none',
                         help='score breakdown binding to try during final scoring in a batch')
     args = parser.parse_args()
     if sys.platform != 'win32':

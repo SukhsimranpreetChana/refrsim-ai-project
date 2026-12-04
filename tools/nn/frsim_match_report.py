@@ -9,7 +9,7 @@ import subprocess
 
 from PIL import Image, ImageOps
 
-from frsim_hud import OCR_ENV, tesseract_executable
+from frsim_hud import CONSOLE_FLAGS, OCR_ENV, tesseract_executable
 
 
 PLAYING = ('auto', 'transition', 'shift1', 'shift2', 'shift3', 'shift4', 'endgame')
@@ -57,6 +57,11 @@ class MatchMetrics:
                 stat['time'][name] += dt
         if shooting and stat.get('first_score_trigger_s') is None:
             stat['first_score_trigger_s'] = now
+        if inside is True:
+            if 'first_home_s' not in stat:
+                stat.update(first_home_s=now, first_home_load_estimate=fill)
+            if driving and 'f' in keys and 'first_score_trigger_s' in stat:
+                stat.setdefault('first_moving_intake_after_trigger_s', now)
         if row['hub_lights']['blue'] is True:
             stat.setdefault('hub_open_seen_s', now)
         gained = max(0, score - self.last_score) if score is not None and self.last_score is not None else 0
@@ -65,6 +70,11 @@ class MatchMetrics:
         if gained:
             stat['score_credits_seen'] += gained
             stat.setdefault('first_score_credit_s', now)
+            age = row.get('score_age_s')
+            trigger = stat.get('first_score_trigger_s')
+            if trigger is not None and age is not None and now - age >= trigger:
+                if 'first_score_credit_after_trigger_s' not in stat:
+                    stat.update(first_score_credit_after_trigger_s=now, first_score_credit_age_s=age)
             if self.cycle is not None:
                 self.cycle['score_credits_seen'] += gained
         if elapsed > .6 or driving or gained or not shooting or speed is None or speed >= .25:
@@ -95,6 +105,13 @@ class MatchMetrics:
             if 'first_score_trigger_s' in stat and 'hub_open_seen_s' in stat:
                 values['score_trigger_after_observed_open_s'] = round(
                     stat['first_score_trigger_s'] - stat['hub_open_seen_s'], 2)
+            for label, start, end in (
+                ('home_to_score_trigger_s', 'first_home_s', 'first_score_trigger_s'),
+                ('trigger_to_first_credit_seen_s', 'first_score_trigger_s', 'first_score_credit_after_trigger_s'),
+                ('trigger_to_moving_intake_s', 'first_score_trigger_s', 'first_moving_intake_after_trigger_s'),
+            ):
+                if start in stat and end in stat:
+                    values[label] = round(stat[end] - stat[start], 2)
             phases[phase] = values
         return {'phases': phases, 'cycles': [*self.cycles, *([self.cycle] if self.cycle is not None else [])],
                 'longest_parked_score_attempt_without_credit_s': round(self.longest_empty_volley, 2)}
@@ -131,27 +148,152 @@ def robot_counters(text):
     return {'launched': launched, 'passed': passed, 'intaked': intaked}
 
 
-def read_score_evidence(image, total):
+def results_crop(image):
     width, height = image.size
-    # Keep the game results pane and omit the edges of the desktop.
     pane = image.crop((int(width * .16), int(height * .12), int(width * .84), int(height * .87)))
-    stream = BytesIO()
     pane.thumbnail((1450, 900))
+    return pane
+
+
+def blue_results_anchor(pane):
+    """Locate the wide solid Blue score banner on the solo results page."""
+    width, height = pane.size
+    pixels = pane.load()
+
+    def blue(x, y):
+        red, green, value = pixels[x, y]
+        return value >= 185 and value - red >= 105 and value - green >= 60
+
+    columns = [width * i // 100 for i in (52, 57, 62, 67, 72, 77)]
+    rows = [y for y in range(height // 14, height * 2 // 5)
+            if sum(blue(x, y) for x in columns) >= 5]
+    if not rows or len(rows) < height * .10 or len(rows) < .80 * (rows[-1] - rows[0] + 1):
+        return None
+    center = width // 2
+    y = rows[len(rows) // 4]
+    right = max((x for x in range(columns[-2], width * 9 // 10) if blue(x, y)), default=center)
+    scale = (right - center + 1) / 432
+    if not .7 <= scale <= 1.4 or not 143 <= (rows[-1] - rows[0] + 1) / scale <= 178:
+        return None
+    return center, rows[0], scale
+
+
+def ocr_image(image, *, threshold=None, psm=6, digits=False):
+    gray = ImageOps.grayscale(image)
+    if threshold is None:
+        ink = ImageOps.invert(ImageOps.autocontrast(gray))
+    else:
+        gray = gray.resize((gray.width * 3, gray.height * 3), Image.Resampling.LANCZOS)
+        ink = gray.point(lambda n: 0 if n >= threshold else 255)
+    cmd = [tesseract_executable(), 'stdin', 'stdout', '--psm', str(psm)]
+    if digits:
+        cmd.extend(('-c', 'tessedit_char_whitelist=0123456789, '))
+    data = f'P5\n{ink.width} {ink.height}\n255\n'.encode() + ink.tobytes()
+    try:
+        result = subprocess.run(cmd, input=data, capture_output=True, check=True,
+                                timeout=2., env=OCR_ENV, creationflags=CONSOLE_FLAGS)
+    except (OSError, subprocess.SubprocessError):
+        return ''
+    return result.stdout.decode('utf-8', errors='replace').strip()
+
+
+def personal_breakdown(text):
+    """Cross-check the player's scoring rows with the game's hit count."""
+    if not re.search(r'^Your\s+score\s+4414\b', text, re.I | re.M):
+        return None
+    auto = re.search(r'^Auto\s+(\d[\d,]*)\s+FUEL\b', text, re.I | re.M)
+    teleop = re.search(r'^Tele\s*op\s+(\d[\d,]*)\s+FUEL\b', text, re.I | re.M)
+    accuracy = re.search(r'^Accuracy\s+(\d[\d,]*)\s+[o0]f\s+(\d[\d,]*)\s+shots\b', text, re.I | re.M)
+    if not auto or not teleop or not accuracy:
+        return None
+    a, t, hits, attempts = (int(s.replace(',', '')) for s in (auto[1], teleop[1], *accuracy.groups()))
+    if a + t != hits or hits > attempts:
+        return None
+    card = {'auto_fuel': a, 'teleop_fuel': t, 'fuel_points': hits, 'zone_shots': attempts,
+            'zone_misses': attempts - hits, 'shot_accuracy_pct': round(100 * hits / attempts) if attempts else None}
+    fed = re.search(r'^Fed\s+(\d[\d,]*)\s+FUEL\b', text, re.I | re.M)
+    fouls = re.search(r'^Fouls\s+(?:None\s+)?(\d+)\s*$', text, re.I | re.M)
+    if fed:
+        card['fed_fuel'] = int(fed[1].replace(',', ''))
+    if fouls:
+        card['fouls'] = int(fouls[1])
+    return card
+
+
+def alliance_breakdown(text, total):
+    values = re.findall(r'^\s*(\d[\d,]*)\s*$', text, re.M)
+    if len(values) != 5 or total is None:
+        return None
+    auto, teleop, tower, fouls, score = (int(v.replace(',', '')) for v in values)
+    if auto + teleop + tower + fouls != score or score != total:
+        return None
+    return {'auto_fuel': auto, 'teleop_fuel': teleop, 'fuel_points': auto + teleop,
+            'tower_points': tower, 'foul_points_received': fouls, 'total_points': score}
+
+
+def read_solo_results(pane, total):
+    """Read both the personal card and the Blue alliance breakdown."""
+    anchor = blue_results_anchor(pane)
+    if anchor is None:
+        return None, None, []
+    center, top, scale = anchor
+
+    def region(left, upper, right, bottom):
+        return pane.crop(tuple(round(origin + offset * scale) for origin, offset in
+                               zip((center, top, center, top), (left, upper, right, bottom))))
+
+    # Separate the right-aligned alliance figures from the labels and bar charts.
+    alliance_text = ocr_image(region(16, 241, 426, 504), threshold=105)
+    digits_text = ocr_image(region(389, 262, 426, 491), threshold=162, digits=True)
+    banner_text = ocr_image(region(6, 65, 155, 156), threshold=174, psm=7, digits=True)
+    mine = region(-429, 189, -17, 473)
+    personal_text = ocr_image(mine, threshold=105)
+    personal = personal_breakdown(personal_text)
+    if personal is None:
+        retry = ocr_image(mine, threshold=97)
+        personal = personal_breakdown(retry)
+        personal_text += '\n' + retry
+    ocr = [alliance_text, digits_text, banner_text, personal_text]
+
+    alliance = None
+    if re.search(r'Auto\s+FUEL.*Tele\s*op\s+FUEL', alliance_text, re.I | re.S):
+        banner = banner_text.replace(',', '').strip()
+        confirmed = total if total is not None else int(banner) if banner.isdecimal() else None
+        alliance = alliance_breakdown(digits_text, confirmed)
+        if alliance is None and confirmed is not None:
+            split = '\n'.join(ocr_image(region(389, mid - 11, 426, mid + 11), threshold=165,
+                                        psm=7, digits=True) for mid in (280, 327, 374, 422, 478))
+            ocr.append(split)
+            alliance = alliance_breakdown(split, confirmed)
+    if personal is not None:
+        limit = alliance['fuel_points'] if alliance else total
+        if ((limit is not None and personal['fuel_points'] > limit) or
+                (alliance and any(personal[k] > alliance[k] for k in ('auto_fuel', 'teleop_fuel')))):
+            return alliance, None, ocr
+        period = ocr_image(region(-425, 506, -18, 523), threshold=65, psm=7, digits=True)
+        ocr.append(period)
+        values = [int(v.replace(',', '')) for v in re.findall(r'\d[\d,]*', period)]
+        if len(values) == len(PLAYING) and values[0] == personal['auto_fuel'] and sum(values) == personal['fuel_points']:
+            personal['fuel_by_period'] = dict(zip(PLAYING, values))
+    return alliance, personal, ocr
+
+
+def read_score_evidence(image, total):
+    pane = results_crop(image)
+    stream = BytesIO()
     pane.save(stream, format='JPEG', quality=79)
-    evidence = {'results_image_jpeg': base64.b64encode(stream.getvalue()).decode('ascii'), 'ocr': []}
+    alliance, personal, ocr = read_solo_results(pane, total)
+    evidence = {'results_image_jpeg': base64.b64encode(stream.getvalue()).decode('ascii'), 'ocr': ocr}
+    if personal is not None:
+        evidence['personal'] = personal
+    if alliance is not None:
+        return alliance, evidence
     cards = []
     counters = []
-    gray = ImageOps.grayscale(pane)
-    for start, stop in ((0, gray.width), (0, gray.width // 2), (gray.width // 2, gray.width)):
-        region = gray.crop((start, 0, stop, gray.height))
-        pixels = ImageOps.invert(ImageOps.autocontrast(region)).tobytes()
-        data = f'P5\n{region.width} {region.height}\n255\n'.encode() + pixels
-        try:
-            result = subprocess.run([tesseract_executable(), 'stdin', 'stdout', '--psm', '6'],
-                                    input=data, capture_output=True, check=True, timeout=2., env=OCR_ENV)
-        except (OSError, subprocess.SubprocessError):
+    for start, stop in ((0, pane.width), (0, pane.width // 2), (pane.width // 2, pane.width)):
+        text = ocr_image(pane.crop((start, 0, stop, pane.height)))
+        if not text:
             continue
-        text = result.stdout.decode('utf-8', errors='replace').strip()
         evidence['ocr'].append(text[:2400])
         card = fuel_breakdown(text, total)
         if card is not None and card not in cards:

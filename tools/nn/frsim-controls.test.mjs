@@ -361,3 +361,25 @@ test('a second AUTO trip reaches midfield before acting on a large hopper readin
   }));
   assert.equal(planner.command(field, idle, clear).solo_plan.kind, 'pickup_for_transition');
 });
+
+test('Shift 4 collects a reachable pile on the way home, then ends the detour', () => {
+  const planner = new DrivePlanner({ feed: true });
+  const robot = { ...robotAt(1.79, 1.52), yaw: -1.47 };
+  const fuel = Array.from({ length: 16 }, (_, i) =>
+    [-1.67 - (i % 4) * .16, 2.19 + Math.floor(i / 4) * .16]);
+  const observe = (time, fill) => planner.observe(observation(time, fill, robot.pos.x, robot.pos.z, {
+    phase: 'shift4', clock_s: 55 - Math.floor(time), fuel,
+    camera: { basis: [null, null, [-1, 0, 0]] }, yaw_rad: robot.yaw,
+  }));
+  const pickup = planner.command(robot, idle, observe(0, .10));
+  assert.equal(pickup.solo_plan.kind, 'sweep_on_scoring_return');
+  assert.ok(pickup.solo_plan.expected_fuel >= 10);
+  assert.ok(pickup.executed.vx < 0);
+  assert.equal(pickup.executed.intake, true);
+  assert.equal(pickup.executed.shoot, false);
+
+  const returning = planner.command(robot, idle, observe(2.3, .25));
+  assert.equal(returning.solo_plan.kind, 'return_with_load');
+  assert.ok(returning.solo_plan.target.x < gate);
+  assert.equal(returning.executed.shoot, false);
+});

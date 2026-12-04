@@ -17,6 +17,7 @@ from frsim_video import crop_arg, video_frames
 # The REBUILT scoreboard crop is normalized to twice these dimensions for OCR.
 WIDTH, HEIGHT = 820, 166
 OCR_ENV = {**os.environ, 'OMP_THREAD_LIMIT': '1'}
+CONSOLE_FLAGS = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 PHASE_BOX = (295, 89, 532, 127)
 HUB_BADGE_X = {'red': 132, 'blue': 664}
 SCORE_BOXES = {'red': (130, 40, 279, 117), 'blue': (553, 40, 711, 117)}
@@ -74,7 +75,7 @@ def read_text(frame, box, whitelist=None, *, threshold=145, psm=7):
     cmd = [executable, 'stdin', 'stdout', '--psm', str(psm)]
     if whitelist:
         cmd += ['-c', f'tessedit_char_whitelist={whitelist}']
-    result = subprocess.run(cmd, check=True, capture_output=True, env=OCR_ENV,
+    result = subprocess.run(cmd, check=True, capture_output=True, env=OCR_ENV, creationflags=CONSOLE_FLAGS,
                             input=f'P5\n{width} {height}\n255\n'.encode() + mask, timeout=1.5)
     return result.stdout.decode('utf-8').strip()
 

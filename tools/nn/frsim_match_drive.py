@@ -11,11 +11,17 @@ CONTROL_AGE = .42
 TURN_BURST_MIN = .064
 
 
+def game_window_matches(armed, foreground, title):
+    return (foreground is not None and foreground[0] == armed[0]
+            and title.casefold() in foreground[1].casefold())
+
+
 class InputLease:
     """Own the pressed keys and release them even if capture or inference stalls."""
 
-    def __init__(self, keyboard, window):
+    def __init__(self, keyboard, window, title=None):
         self.keyboard, self.window = keyboard, window
+        self.title = title or window[1]
         self.lock = threading.Lock()
         self.done = threading.Event()
         self.pressed = set()
@@ -41,7 +47,7 @@ class InputLease:
         try:
             while not self.done.wait(.018):
                 with self.lock:
-                    if self.keyboard.foreground() != self.window:
+                    if not game_window_matches(self.window, self.keyboard.foreground(), self.title):
                         self.failure = 'focus_lost'
                         break
                     now = time.monotonic()
@@ -63,7 +69,7 @@ class InputLease:
         with self.lock:
             if self.failure or self.done.is_set():
                 return False
-            if self.keyboard.foreground() != self.window:
+            if not game_window_matches(self.window, self.keyboard.foreground(), self.title):
                 self.failure = 'focus_lost'
                 self.apply(set())
                 return False
@@ -88,8 +94,8 @@ class InputLease:
 
 
 class MatchDrive:
-    def __init__(self, keyboard, window, fps, *, solo_feed=False):
-        self.lease = InputLease(keyboard, window)
+    def __init__(self, keyboard, window, fps, *, solo_feed=False, window_title=None):
+        self.lease = InputLease(keyboard, window, window_title or window[1])
         self.period = 1 / fps
         self.solo_feed = solo_feed
         self.lost_at = None

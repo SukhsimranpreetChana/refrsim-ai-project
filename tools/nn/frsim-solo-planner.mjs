@@ -434,6 +434,8 @@ export class SoloPlanner {
     const capacity = cfg.storage.capacity;
     const fill = Math.max(input.hopper_fill ?? 0, input.remembered_fill ?? 0);
     const load = fill * capacity;
+    const shiftFour = this.feed && input.phase === 'shift4' && active;
+    if ((!shiftFour || inside) && this.collection?.phase === 'shift4') this.collection = null;
     if (this.feed && (input.inside_blue_zone === false || (!active && input.score_timing !== 'grace'))) {
       this.volley = this.homeSearch = null;
     }
@@ -472,23 +474,38 @@ export class SoloPlanner {
       const staged = this.feed && !active && /^shift[1-4]$/.test(input.phase)
         && window.open <= Math.max(feedProfile.retreat_s, eta + 1.1);
       const carryIntoTransition = input.phase === 'auto' && window.close <= 11;
-      let best = null;
-      if (active && !full && (!mustLeave || carryIntoTransition) && !this.returning
+      const committedSweep = shiftFour && this.collection?.phase === 'shift4' ? this.collection : null;
+      if (committedSweep && (full || mustLeave || time >= committedSweep.expires
+          || distance(robot.pos, committedSweep) < .36)) {
+        this.collection = null;
+        this.returning = { target: route, start: time };
+      }
+      let best = this.returning ? null : committedSweep;
+      if (!best && (early || shiftFour) && active && !full && (!mustLeave || carryIntoTransition) && !this.returning
           && x > gate + .85 && x <= 1.9) {
         const now = cycleValue(load, eta, window, rate, carryIntoTransition);
         for (const candidate of sweepCandidates(robot, input, nav, false)) {
           const extra = Math.min(capacity - load, .75 * candidate.fuel);
           if (extra < 7 || !nav.los(x, z, candidate.x, candidate.z)) continue;
+          if (shiftFour && candidate.x > x + .55) continue;
           const walk = nav.distance(x, z, candidate.x, candidate.z);
           const exit = homeRoute({ ...robot, pos: candidate }, true, false);
           const arrive = (walk + exit.distance) / (.71 * cfg.drive.maxSpeed) + .34;
+          if (shiftFour && arrive - eta > 1.9) continue;
           const projected = cycleValue(load + extra, arrive, window, rate, carryIntoTransition);
-          const value = projected - .35 * arrive;
+          const value = projected - .35 * arrive + (shiftFour ? modelPreference(robot, model, candidate) : 0);
           if (value >= now + 3.5 && (!best || value > best.value)) best = { ...candidate, value };
         }
       }
       if (!best || (this.collection && (distance(robot.pos, this.collection) < .30 || time >= this.collection.expires))) {
         this.collection = null;
+      }
+      if (best && shiftFour) {
+        this.collection ??= { ...best, phase: 'shift4',
+          expires: time + clamp(distance(robot.pos, best) / (.58 * cfg.drive.maxSpeed), .8, 2.2) };
+        const target = this.collection;
+        return { kind: 'sweep_on_scoring_return', target, expected_fuel: target.fuel,
+          command: { ...collectMotion(robot, target, input, nav, .76, true), intake: true, shoot: false } };
       }
       if (best && early) {
         this.collection ??= { ...best, expires: time + .95 };
@@ -497,7 +514,8 @@ export class SoloPlanner {
         return { kind: 'sweep_for_scoring_window', target, expected_fuel: target.fuel,
           command: { ...motion(robot, target, nav, .71, face), intake: true, shoot: false } };
       }
-      const worthReturning = load >= 9 && (mustLeave || (active && (full || (early && load >= 22 && !best))));
+      const worthReturning = load >= 9
+        && (mustLeave || (active && (full || ((early || shiftFour) && load >= 22 && !best))));
       if (!this.returning && (staged || worthReturning)) {
         this.returning = { target: route, start: time };
       }

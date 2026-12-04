@@ -638,25 +638,55 @@ existing all-robot checkpoint and their saved 4414 transfer heads.
 node --import ./tools/node-env.mjs tools/nn/frsim-transfer.mjs --benchmark --solo-feed --seed 65201 --start rightTrench --pose=-3.512,-3.500,-1.0 --hopper-occlusion --hopper-false-full --adapter tools/nn/frsim-4414-transfer-heads.json
 ```
 
-For the Windows batch, prepare a Blue 4414 Singleplayer Normal match
-with the same starting position. Focus FRSim and arm once with F8.
-The runner starts with the pinned `a4ebe12` policy and weights, using
-the same reporting and capture pipeline for both versions. It uses
-the configured Restart match binding between rounds.
+#### Shift 4 pickup and return
+
+The first batch finished its `a4ebe12` baseline and lost focus before
+the restart. The saved FRSim results screen shows 287 personal FUEL,
+291 Blue alliance points, 73 personal Shift 4 FUEL, 86 FUEL fed, and
+287 hits from 379 in-zone shots.
+
+At 108.47 seconds from AUTO start, the logged robot was in midfield.
+Replaying that observation through `8faa91b` found a reachable lane
+with 11 visible FUEL. The `best && early` condition left the checkpoint
+driving forward slowly with the intake off. The new planner drives
+toward the pile with the intake on, then commits to home after reaching
+the pickup or spending up to 2.2 seconds on the sweep. The same trace
+continues the pickup at 109.81 seconds and selects the home route by
+111.16 seconds. These are decisions on a fixed trace.
+
+On the original path, the first Score input was sent at home at
+118.34 seconds, 9.9 seconds after the Shift 4 opening was observed.
+Moving intake resumed by 119.67. The next observed score gain was at
+123.85, with a 1.84-second-old HUD reading. On the earlier 262-point
+trace, a full-looking hopper kept the robot parked after its last gain
+at 122.41 seconds. The `8faa91b` recovery already changes that action
+to moving intake at 125.24 on the same observations.
+
+Five project-simulator Shift 4 starts with field positions from the
+log and simulated initial loads took 29.1 versus 19.2 seconds to the
+first credited robot shot. Mean robot Shift 4 FUEL rose from 11.0 to
+14.8. Mean robot FUEL through End Game went from 35.8 to 33.2. The six
+ordinary paired matches at seeds 65101–65106 reproduced the previous
+393.5 average and all started Shift 4 in their alliance zone. Live
+validation measures whether the earlier returns improve FUEL over the
+full match.
+
+Prepare a Blue 4414 Singleplayer Normal match with the same starting
+position. Focus FRSim and arm once with F8. The pair starts with
+`8faa91b` and uses the same screen and input pipeline for both versions.
+The runner releases keys on focus loss and waits briefly for the
+original game window between matches.
 
 ```powershell
-python tools/nn/frsim-match.py --screen '0,0,2560,1384' --solo-feed --compare-baseline --rounds 5 --target-fuel 1000 --log runs/frsim-4414-milestone.jsonl
+python tools/nn/frsim-match.py --screen '0,0,2560,1384' --solo-feed --compare-baseline --rounds 1 --target-fuel 1000 --log runs/frsim-4414-shift4-pair.jsonl
 ```
 
-The report includes the final HUD total and the FUEL breakdown when
-the game panel can be read. It captures the panel for review when OCR
-cannot confirm the breakdown. It also records the matched start,
-checkpoint hashes, cycle times, observed score credits, hopper
-estimates, and time spent driving or waiting for points. The final
-robot intake and launch counts are included when the panel exposes
-them. Only a confirmed FUEL score qualifies for the five fresh
-verification matches. The batch reports a milestone after at least
-four confirmed passes in those five matches.
+The single log includes shift timing from arrival through scoring and
+moving intake, paired differences, and the results screen. The
+verified results distinguish personal FUEL, alliance FUEL, and
+alliance total. A candidate with 1,000 confirmed personal FUEL
+qualifies for five fresh matches. At least four of those five need at
+least 1,000 personal FUEL to verify the milestone.
 
 ### Run the driver in the project simulator
 
