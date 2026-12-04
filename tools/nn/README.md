@@ -823,6 +823,67 @@ start and arm once with F8.
 python tools/nn/frsim-match.py --screen '0,0,2560,1384' --solo-feed --compare-baseline --rounds 1 --target-fuel 1000 --log runs/frsim-4414-intake-alignment.jsonl
 ```
 
+#### Midfield refills in late scoring windows
+
+In the intake-alignment live pair, `b76b0b5` finished at 422 Blue
+points and `21f3803` finished at 309. The candidate's results screen
+confirmed 291 personal FUEL, 25 of it in End Game, and 159 FUEL fed.
+Both matches logged zero `push_fuel_home` commands. At capture 167.621 s,
+with 0:12 on the clock and an empty hopper reading, the candidate chose
+an estimated eight-FUEL home sweep with 82 FUEL detections beyond the
+Blue alliance line. In the supplied 1,119-point solo run, a Blue 4414
+made repeated midfield trips around 0:35, 0:21, and 0:09. Its HUD went
+from 841 at 0:29 to 1,119 at the finish. The clip shows the same match
+length and only supplies the HUD total. The build and personal FUEL
+breakdown are unavailable from the clip.
+
+The earlier live controller and v5805 checkpoint and transfer heads
+are the starting point for the refill change. In Shift 4 and End Game,
+when the hopper reads low and the scoreboard shows a scoring lull,
+the planner compares visible pickups against time to make the round
+trip and score. It looks toward midfield if the camera faces home and
+there is little local supply. With a known heading, it turns the intake
+toward its chosen pile before contact. It takes a BUMP on the loaded return.
+Fresh low-hopper readings and time for another scoring burst allow a repeat trip.
+
+In a project-simulator reconstruction starting around 0:35 with FUEL
+positions from the live observations, the earlier controller scored 0
+personal FUEL from that start and the updated controller scored 18.
+The 0:19 reconstruction remained scoreless with both controllers.
+Braking to turn on off-shift pickups increased collection from 24 to 31
+FUEL in one reconstructed pile. Across four paired development seeds,
+it lowered average personal FUEL from 392.5 to 377.8. Giving homeward
+sweeps preference lowered the average to 368.0. Off-shift feeding in
+the release uses the earlier controller.
+
+Paired solo project-simulator matches with seeds 68101–68106 used the
+same starts, alternating hopper occlusion, and End Game heading dropout.
+
+| Mean per match | `b76b0b5` | Midfield refills |
+| --- | ---: | ---: |
+| Personal FUEL | 392.3 | 404.5 |
+| Shift 4 personal FUEL | 121.2 | 122.7 |
+| End Game personal FUEL | 18.5 | 29.2 |
+| FUEL passed | 179.7 | 179.7 |
+
+With six fresh seeds, 68201–68206, mean personal FUEL rose from 374.5
+to 382.5. Mean End Game FUEL rose from 16.3 to 26.7. Across both sets the
+candidate scored higher in eleven pairs and tied one. On the original
+observation trace at capture 154.764 s with 0:25 left, the updated planner
+requested the midfield camera where the baseline looked for home FUEL.
+The trace retained the camera frames from the original run. The separate
+project-simulator reconstruction exercised the camera request and subsequent drive.
+
+Run the FRSim pair from the same Blue 4414 Singleplayer Normal start
+with FRSim in focus. Arm once with F8. The report records the final
+FUEL breakdown, Shift 4 and End Game timing, midfield refill actions,
+camera flips, and passes. It starts five fresh verification matches if
+the candidate reaches 1,000 personal FUEL.
+
+```powershell
+python tools/nn/frsim-match.py --screen '0,0,2560,1384' --solo-feed --compare-baseline --rounds 1 --target-fuel 1000 --log runs/frsim-4414-midfield-cycles.jsonl
+```
+
 ### Run the driver in the project simulator
 
 To run a trained checkpoint through a full match, start this repository's

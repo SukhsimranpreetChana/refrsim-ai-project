@@ -73,15 +73,6 @@ test('stockpiling uses Space only from a clear, inactive feed lane', () => {
   assert.equal(keyboardCommand(robotAt(.97, -2.57), turning, view, { feed: true }).executed.pass, false);
 });
 
-test('a keyboard turn can feed from a clear lane while measured rotation is settled', () => {
-  const robot = robotAt(.97, -2.57);
-  const shot = { ...idle, pass: true, omega: -4.7 };
-  const view = { ...vision([1, -.5, 0]), phase: 'shift1', hub_lights: { blue: false, red: true } };
-  const pace = { feed: true, keyboardTurnRate: 4.8 };
-  assert.equal(keyboardCommand(robot, shot, { ...view, omega_rad_s: -.85 }, pace).executed.pass, true);
-  assert.equal(keyboardCommand(robot, shot, { ...view, omega_rad_s: -4.3 }, pace).executed.pass, false);
-});
-
 const gate = Field.hubCenter(BLUE).x;
 const trenchZ = 3.38;
 const observation = (time, fill, x, z, extra) => ({
@@ -350,44 +341,6 @@ test('the last off-shift pickup goes in the hopper instead of into a pass', () =
   assert.equal(back.executed.pass, false);
 });
 
-test('a drifted approach turns toward the visible pile before moving across it', () => {
-  const planner = new DrivePlanner({ feed: true });
-  const x = -.527, z = 2.36, robot = { ...robotAt(x, z), yaw: .94 };
-  const pickup = { x: -1.06, z: 2.195 };
-  // The original approach crossed the pickup from a different direction.
-  planner.solo.feeding = { kind: 'sweep', reserving: false, until: 58,
-    target: { x: -.68, z: 1.67, face: .944, fuel: 12, pickup } };
-  const state = planner.observe(observation(56.737, .598, x, z, {
-    phase: 'shift1', clock_s: 116, hub_lights: { blue: false, red: true }, yaw_rad: robot.yaw,
-    fuel: [[pickup.x, pickup.z], [pickup.x - .15, pickup.z], [pickup.x, pickup.z + .18]],
-  }));
-  const output = planner.command(robot, idle, state);
-  assert.equal(output.solo_plan.kind, 'feed_stockpile');
-  assert.equal(Math.hypot(output.executed.vx, output.executed.vz), 0);
-  assert.ok(output.turn > .8);
-  assert.equal(output.executed.intake, true);
-});
-
-test('a loaded return can push a dense strip directly toward its alliance', () => {
-  const x = -1.65, z = (HUB.size + BUMP.width) / 2;
-  const view = observation(58, .9, x, z, {
-    phase: 'shift1', clock_s: 110, hub_lights: { blue: false, red: true }, yaw_rad: Math.PI,
-    fuel: Array.from({ length: 21 }, (_, i) => [-2.28 - .16 * Math.floor(i / 3), z + .15 * ((i % 3) - 1)]),
-  });
-  for (const yaw of [Math.PI, 0]) {
-    const planner = new DrivePlanner({ feed: true });
-    const robot = { ...robotAt(x, z), yaw };
-    const output = planner.command(robot, idle, planner.observe({ ...view, yaw_rad: yaw }));
-    if (yaw === Math.PI) {
-      assert.equal(output.solo_plan.kind, 'push_fuel_home');
-      assert.ok(output.executed.vx < -1);
-      assert.equal(output.executed.pass, false);
-    } else {
-      assert.notEqual(output.solo_plan.kind, 'push_fuel_home');
-    }
-  }
-});
-
 test('a second AUTO trip reaches midfield before acting on a large hopper reading', () => {
   const planner = new DrivePlanner({ feed: true });
   const start = robotAt(-7.13, 1.595);
@@ -431,36 +384,72 @@ test('Shift 4 collects a reachable pile on the way home, then ends the detour', 
   assert.equal(returning.executed.shoot, false);
 });
 
-test('an empty End Game robot can make one timed BUMP refill and resume scoring', () => {
+test('a depleted hopper can make repeated BUMP refills across Shift 4 and End Game', () => {
   const planner = new DrivePlanner({ feed: true });
   const home = robotAt(-5.15, -1.524);
   const fuel = Array.from({ length: 30 }, (_, i) =>
     [-1.39 + (i % 6) * .12, -1.85 + Math.floor(i / 6) * .13]);
-  const decideAt = (time, robot, fill, inside, clock = 20) => {
+  const decideAt = (time, robot, fill, inside, clock, score = 10) => {
     const state = planner.observe(observation(time, fill, robot.pos.x, robot.pos.z, {
-      phase: 'endgame', clock_s: clock, fuel, inside_blue_zone: inside,
+      phase: clock > 30 ? 'shift4' : 'endgame', clock_s: clock, fuel, inside_blue_zone: inside,
+      scores: { blue: score },
     }));
     return planner.command(robot, idle, state);
   };
   let departing;
   for (let i = 0; i < 23; i++) {
-    departing = decideAt(i / 6, home, .04, true);
-    if (departing.solo_plan?.kind === 'depart_for_endgame_refill') break;
+    departing = decideAt(i / 6, home, .04, true, 37);
+    if (departing.solo_plan?.kind === 'depart_for_midfield_refill') break;
   }
-  assert.equal(departing.solo_plan.kind, 'depart_for_endgame_refill');
+  assert.equal(departing.solo_plan.kind, 'depart_for_midfield_refill');
   assert.equal(departing.route.type, 'bump');
   assert.equal(departing.executed.intake, true);
   assert.equal(departing.executed.shoot, false);
   const exit = departing.solo_plan.target;
-  const collecting = decideAt(4.5, robotAt(exit.x, exit.z), .04, false, 18);
-  assert.equal(collecting.solo_plan.kind, 'collect_endgame_refill');
+  const collecting = decideAt(4.5, robotAt(exit.x, exit.z), .04, false, 33);
+  assert.equal(collecting.solo_plan.kind, 'collect_midfield_refill');
   assert.ok(collecting.executed.vx > 0);
   const bite = collecting.solo_plan.target;
-  const returning = decideAt(5.5, robotAt(bite.x, bite.z), .46, false, 17);
-  assert.equal(returning.solo_plan.kind, 'return_endgame_refill');
+  const besidePile = { ...robotAt(bite.pickup.x - .75, bite.pickup.z), yaw: Math.PI };
+  const turning = decideAt(4.67, besidePile, .04, false, 33);
+  assert.equal(turning.solo_plan.kind, 'collect_midfield_refill');
+  assert.equal(Math.hypot(turning.executed.vx, turning.executed.vz), 0);
+  assert.ok(Math.abs(turning.turn) > .5);
+  assert.equal(turning.executed.intake, true);
+  const returning = decideAt(5.5, robotAt(bite.x, bite.z), .46, false, 32);
+  assert.equal(returning.solo_plan.kind, 'return_midfield_refill');
   assert.equal(returning.executed.shoot, false);
-  const scored = decideAt(7, home, .46, true, 15);
+  const scored = decideAt(7, home, .46, true, 30);
   assert.equal(scored.executed.shoot, true);
+  let repeat;
+  for (let i = 0; i < 30; i++) {
+    repeat = decideAt(10 + i / 6, home, .04, true, 27 - Math.floor(i / 6), 38);
+    if (repeat.solo_plan?.kind === 'depart_for_midfield_refill') break;
+  }
+  assert.equal(repeat.solo_plan.kind, 'depart_for_midfield_refill');
+  assert.equal(repeat.executed.shoot, false);
+});
+
+test('a depleted robot scouts midfield before settling for a sparse home zone', () => {
+  const planner = new DrivePlanner({ feed: true });
+  const home = robotAt(-5.15, -1.524);
+  const clock_s = 24;
+  const base = { phase: 'endgame', clock_s, inside_blue_zone: true };
+  const decideAt = (time, view) => planner.command(home, idle,
+    planner.observe(observation(time, .04, home.pos.x, home.pos.z, { ...base, ...view })));
+  const lookingHome = { camera: { basis: [null, null, [-1, -.5, 0]] } };
+  let scan;
+  for (let i = 0; i <= 12; i++) {
+    scan = decideAt(i / 6, lookingHome);
+    if (scan.solo_plan?.flip_camera) break;
+  }
+  assert.equal(scan.solo_plan.kind, 'look_at_midfield');
+  assert.equal(scan.executed.shoot, true);
+  const fuel = Array.from({ length: 30 }, (_, i) =>
+    [-1.39 + (i % 6) * .12, -1.85 + Math.floor(i / 6) * .13]);
+  const departure = decideAt(2.0, { fuel });
+  assert.equal(departure.solo_plan.kind, 'depart_for_midfield_refill');
+  assert.ok(departure.solo_plan.predicted_fuel_scored >= 8);
 });
 
 test('an End Game refill requires time to return and a recent HUD score', () => {
@@ -474,7 +463,7 @@ test('an End Game refill requires time to return and a recent HUD score', () => 
         phase: 'endgame', clock_s, score_age_s, fuel, inside_blue_zone: true,
       }));
       const result = planner.command(robot, idle, state);
-      assert.notEqual(result.solo_plan?.kind, 'depart_for_endgame_refill');
+      assert.notEqual(result.solo_plan?.kind, 'depart_for_midfield_refill');
     }
   }
 });

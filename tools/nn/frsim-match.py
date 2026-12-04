@@ -212,8 +212,8 @@ class LiveHud:
                 'scores': {side: self.confirmed.get(side) for side in SIDES}}
 
 
-def run_match(args, keyboard, policy, log, *, window=None, fresh=False, intake_heading=True):
-    pose = LiveVision(intake_heading=intake_heading)
+def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
+    pose = LiveVision()
     pose_lost_at = None
     saved_outage = False
     driver = None
@@ -289,7 +289,7 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False, intake_h
                 if pregame_focus_lost_at is not None:
                     pregame_focus_lost_at = None
                     start_state = None
-                    board, pose = LiveHud(pool), LiveVision(intake_heading=intake_heading)
+                    board, pose = LiveHud(pool), LiveVision()
                     armed_at = timestamp
                     retried_restart = False
                     log.emit('pregame_focus_recovered', capture_s=round(timestamp, 3))
@@ -333,7 +333,7 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False, intake_h
                         break
                     continue
 
-                row = pose.observe(frame, timestamp, turn=driver.last_turn if driver else 0., turn_keys=turn_keys) | state | {
+                row = pose.observe(frame, timestamp, turn=driver.last_turn if driver else 0.) | state | {
                     'drive_frame': args.drive_frame, 'capture_s': timestamp, 'turn_key_s': turn_keys,
                 }
                 if start_state is None and phase == 'auto' and (row['clock_s'] or 0) >= 17 and row['position_x_m'] is not None:
@@ -350,7 +350,7 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False, intake_h
                                 finish = stopped
                                 break
                             resetting, armed_at = True, timestamp
-                            board, pose = LiveHud(pool), LiveVision(intake_heading=intake_heading)
+                            board, pose = LiveHud(pool), LiveVision()
                             continue
                     if resetting and timestamp - armed_at > 12.:
                         finish = 'restart_unconfirmed'
@@ -585,8 +585,7 @@ def run_batch(args, adapter, keyboard, log, baseline_root):
             heads = source / TRANSFER.relative_to(ROOT) if baseline else adapter
             with LivePolicy(checkpoint, heads, solo_feed=True, code_root=source) as policy:
                 revision = LIVE_BASELINE if baseline else saved
-                log_policy(args, policy, log, group=kind, commit=revision, field_markings=True,
-                           measured_intake_heading=not baseline)
+                log_policy(args, policy, log, group=kind, commit=revision, field_markings=True)
                 if window:
                     print(f'Restarting for match {log.round_number} ({kind}).', file=sys.stderr, flush=True)
                     restart_error = wait_for_batch_focus(args, keyboard, window, log)
@@ -595,8 +594,7 @@ def run_batch(args, adapter, keyboard, log, baseline_root):
                     if restart_error:
                         reason = restart_error
                         break
-                outcome, window = run_match(args, keyboard, policy, log, window=window, fresh=True,
-                                            intake_heading=not baseline)
+                outcome, window = run_match(args, keyboard, policy, log, window=window, fresh=True)
             comparable = same_start(reference, outcome)
             if reference is None and comparable:
                 reference = outcome['start_pose']
@@ -619,7 +617,9 @@ def run_batch(args, adapter, keyboard, log, baseline_root):
             result['estimated_pickup_turn_frames'] = fallback_counts.get('turn_at_visible_pickup', 0)
             result['endgame_refill_frames'] = {name: count for name, count in fallback_counts.items()
                                               if name.endswith('_endgame_refill')}
-            result['homeward_push_frames'] = fallback_counts.get('push_fuel_home', 0)
+            result['midfield_refill_frames'] = {name: count for name, count in fallback_counts.items()
+                                               if name.endswith('_midfield_refill')}
+            result['midfield_camera_flips'] = fallback_counts.get('camera_flip_for_midfield', 0)
             result.update(round=log.round_number, group=kind, same_setup=comparable)
             result['weights'] = {'commit': revision, 'checkpoint_sha256': policy.metadata['sha256'],
                                  'transfer': policy.metadata['transfer'], 'version': policy.metadata['version']}

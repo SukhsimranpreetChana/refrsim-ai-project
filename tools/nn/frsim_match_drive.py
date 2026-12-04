@@ -159,6 +159,13 @@ class MatchDrive:
         self.lost_at, self.flips = None, 0
         controls = network['controls']
         keys = controls['keys'].copy()
+        if (controls.get('solo_plan') or {}).get('flip_camera') and now - self.last_flip >= 1.35:
+            self.last_turn = self.turn_residual = 0.
+            if self.lease.set([*keys, 'v'], captured, duration=.08):
+                self.last_flip = now
+                events.append('camera_flip_for_midfield')
+            return {'source': 'solo_plan', 'reason': 'look_at_midfield',
+                    'guards': controls['reasons'], 'events': events}
         turn = controls['turn']
         if turn * self.turn_residual < 0 or not turn:
             self.turn_residual = 0.

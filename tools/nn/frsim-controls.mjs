@@ -112,10 +112,7 @@ export function keyboardCommand(robot, command, input,
   // Keep it released during the crossing, including motion left over from the last press.
   const feedX = x + .42 * Math.min(0, velocity[0], motion.vx);
   const feedZ = z + .42 * (Math.abs(velocity[1]) > Math.abs(motion.vz) ? velocity[1] : motion.vz);
-  // A J/L duty cycle requests a fraction of the live key's measured turn rate.
-  // Use the measured yaw rate as an independent check while the turret is feeding.
-  const chassisTurnRate = keyboardTurnRate == null ? turnRate : 2.0;
-  const settledTurret = Math.abs(turn * chassisTurnRate) <= 3.4 && Math.abs(input.omega_rad_s ?? 0) <= 4.0;
+  const settledTurret = Math.abs(turn * turnRate) <= 3.4 && Math.abs(input.omega_rad_s ?? 0) <= 4.0;
   const pass = command.pass && feed && !escape && /^shift[1-4]$/.test(input.phase)
     && input.hub_lights.blue === false && input.hub_lights.red === true
     && input.inside_blue_zone === false && feedX > edge + .48

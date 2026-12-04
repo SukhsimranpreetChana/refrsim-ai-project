@@ -5,7 +5,7 @@ from PIL import Image
 from scipy.ndimage import distance_transform_edt, find_objects, label, maximum_filter
 
 from frsim_camera import FIELD_SIZE, HOME_CLEAR_X_M, OPTICAL_CENTER, project, rail_pixel
-from frsim_world_pose import Heading, WorldPose, body_rail, rear_heading, violet_rail
+from frsim_world_pose import Heading, WorldPose, body_rail, rear_heading
 
 
 def yellow(rgb):
@@ -76,13 +76,12 @@ def visible_fuel(rgb, projection, rail):
 
 
 class LiveVision:
-    def __init__(self, *, recover_markings=True, intake_heading=True):
+    def __init__(self, *, recover_markings=True):
         self.tracker = WorldPose(recover_markings=recover_markings)
         self.previous = None
-        self.intake_heading = intake_heading
-        self.heading = Heading(measured_turns=intake_heading)
+        self.heading = Heading()
 
-    def observe(self, frame, timestamp, *, turn=0., turn_keys=None):
+    def observe(self, frame, timestamp, *, turn=0.):
         field = frame.resize(FIELD_SIZE, Image.Resampling.BICUBIC)
         rgb = np.asarray(field)
         inside, x, z, source, tags = self.tracker.observe(np.asarray(field.convert('L')), timestamp, rgb=rgb)
@@ -100,19 +99,14 @@ class LiveVision:
                         velocity = [round(float(vx), 3), round(float(vz), 3)]
             self.previous = (timestamp, x, z)
             measured_heading = rear_heading(rgb, self.tracker.projection, (x, z), rail)
-            if measured_heading is None and self.intake_heading:
-                violet = violet_rail(rgb, self.tracker.projection, (x, z))
-                measured_heading = rear_heading(rgb, self.tracker.projection, (x, z), violet, violet=True)
-                if measured_heading is not None:
-                    marker = 'violet_rear_rail'
             if measured_heading is None:
-                predicted = self.heading.predict(timestamp, turn, turn_keys)
+                predicted = self.heading.predict(timestamp, turn)
                 trim, measured_heading = body_rail(rgb, self.tracker.projection, (x, z), predicted)
                 if trim is not None:
                     marker = 'chassis_trim'
                     if rail is None:
                         rail = trim
-        yaw, omega, yaw_source = self.heading.observe(timestamp, measured_heading, turn, marker, turn_keys)
+        yaw, omega, yaw_source = self.heading.observe(timestamp, measured_heading, turn, marker)
         if x is not None:
             reach = .40 * abs(np.cos(yaw)) + .48 * abs(np.sin(yaw)) if yaw is not None else .40
             relative = x + HOME_CLEAR_X_M - .50 - reach
@@ -121,7 +115,7 @@ class LiveVision:
         return {'position_x_m': round(float(x), 3) if x is not None else None,
                 'position_z_m': round(float(z), 3) if z is not None else None,
                 'position_source': source, 'tags': tags, 'inside_blue_zone': inside,
-                'chassis_visible': rail is not None or marker == 'violet_rear_rail', 'velocity_mps': velocity,
+                'chassis_visible': rail is not None, 'velocity_mps': velocity,
                 'yaw_rad': yaw, 'omega_rad_s': omega, 'yaw_source': yaw_source,
                 'hopper_fill': hopper_fill(rgb, rail, self.tracker.projection, (x, z)),
                 'high_hopper_fuel': high_hopper_fuel(rgb, self.tracker.projection, x, z),

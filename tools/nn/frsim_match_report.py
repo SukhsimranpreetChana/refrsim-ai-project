@@ -70,7 +70,6 @@ class MatchMetrics:
             ('pose_missing_s', pose_missing),
             ('field_markings_pose_s', row.get('position_source') == 'field_markings'),
             ('heading_missing_s', row.get('yaw_rad') is None),
-            ('violet_heading_s', row.get('yaw_source') == 'violet_rear_rail'),
             ('waiting_loaded_at_closed_hub_s', inside and row['hub_lights']['blue'] is False
              and not driving and fill is not None and fill >= .45),
         ):
