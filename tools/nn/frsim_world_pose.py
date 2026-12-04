@@ -11,6 +11,7 @@ from frsim_camera import (
     fit_calibrated, image_and_field_points, locate_camera, project,
 )
 from frsim_field_tags import WORLD_CORNERS, detect_tags
+from frsim_field_markings import locate_markings
 
 
 def wrap(angle):
@@ -85,7 +86,8 @@ def camera_fit(tags, previous):
 
 
 class WorldPose:
-    def __init__(self):
+    def __init__(self, *, recover_markings=True):
+        self.recover_markings = recover_markings
         self.angle = None
         self.previous = None
         self.pending = None
@@ -100,10 +102,6 @@ class WorldPose:
             found = detect_tags(np.asarray(enlarged))
             tags = {**{tag: points / 1.25 for tag, points in found.items()}, **tags}
         count = len(tags)
-        if not count:
-            self.pending = None
-            return None, None, None, 'unknown', 0
-
         fit = None
         for side in (self.side, -self.side):
             raw, used = fit_calibrated(tags, side)
@@ -116,7 +114,7 @@ class WorldPose:
                 fit = robot, center, basis, (wrap(YAW + (math.pi if side < 0 else 0)), PITCH), used
                 self.side = side
                 break
-        if fit is None:
+        if fit is None and count:
             adjusted = camera_fit(tags, self.angle)
             if adjusted is not None:
                 _, center, basis, angle = adjusted
@@ -126,6 +124,15 @@ class WorldPose:
                 x, z = center[[0, 2]] + relative
                 fit = np.array([x, 0., z]), center, basis, angle, count
 
+        if fit is None and self.recover_markings and rgb is not None and self.previous is not None:
+            for side in (self.side, -self.side):
+                found = locate_markings(rgb, self.previous[1:], side)
+                if found is not None:
+                    robot, basis = found
+                    center = robot + FOLLOW_OFFSET * [side, 1, side]
+                    fit = robot, center, basis, (wrap(YAW + (math.pi if side < 0 else 0)), PITCH), 0
+                    break
+
         if fit is None or abs(fit[0][0]) > 8.16 or abs(fit[0][2]) > 4.04:
             self.pending = None
             return None, None, None, 'unknown', count
@@ -134,7 +141,7 @@ class WorldPose:
         prior = self.previous
         fresh = prior is not None and 0 < timestamp - prior[0] <= .58
         continuous = fresh and math.hypot(x - prior[1], z - prior[2]) <= .32 + 5.8 * (timestamp - prior[0])
-        if (used == 1 and not continuous) or (fresh and not continuous):
+        if not continuous and (used < 2 or fresh):
             pending, self.pending = self.pending, (timestamp, x, z)
             if (pending is None or timestamp - pending[0] > .55
                     or math.hypot(x - pending[1], z - pending[2]) > .35):
@@ -142,10 +149,13 @@ class WorldPose:
         self.pending = None
         self.previous = (timestamp, x, z)
         self.angle = angle
+        if used == 0:
+            self.side = -1 if basis[2][0] > 0 else 1
         self.projection = (center, basis, FOCAL_LENGTH_PX)
         # Use the existing 4414 full-bumper scoring line with uncertainty near its edge.
         inside = True if x <= -4.87 else False if x >= -4.53 else None
-        return inside, x, z, 'field_tags' if used > 1 else 'tracked_tag', used
+        source = 'field_tags' if used > 1 else 'tracked_tag' if used else 'field_markings'
+        return inside, x, z, source, used
 
 
 def rear_heading(rgb, projection, robot, rail):

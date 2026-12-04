@@ -76,8 +76,8 @@ def visible_fuel(rgb, projection, rail):
 
 
 class LiveVision:
-    def __init__(self):
-        self.tracker = WorldPose()
+    def __init__(self, *, recover_markings=True):
+        self.tracker = WorldPose(recover_markings=recover_markings)
         self.previous = None
         self.heading = Heading()
 

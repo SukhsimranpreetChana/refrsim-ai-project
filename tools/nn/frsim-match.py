@@ -1,9 +1,11 @@
 """Play a Blue 4414 Singleplayer Normal practice match from a saved REBUILT policy."""
 
 import argparse
+import base64
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from io import BytesIO
 import json
 import math
 from pathlib import Path
@@ -17,6 +19,7 @@ from zipfile import ZipFile
 
 from PIL import Image
 
+from frsim_camera import FIELD_SIZE
 from frsim_capture import HUD_CROP, screen_images
 from frsim_hud import (CONSOLE_FLAGS, HEIGHT, HUB_BADGE_X, WIDTH, badge_light, phase_from_teleop_clock,
                        read_clock, read_phase, read_score, tesseract_executable)
@@ -30,7 +33,7 @@ from frsim_video import crop_arg
 ROOT = Path(__file__).resolve().parents[2]
 CHECKPOINT = ROOT / 'js/nn/shared/all-robot-model.json'
 TRANSFER = ROOT / 'tools/nn/frsim-4414-transfer-heads.json'
-LIVE_BASELINE = '64c7b7b752885461d18517b75aa4598d341cc30f'
+LIVE_BASELINE = '53c89c21651ab600a58d1c2c3ad3653943b7e565'
 PERSONAL_FUEL = 'game_personal_breakdown'
 SIDES = ('blue', 'red')
 END_READBACK_SECONDS = 4.0
@@ -56,7 +59,8 @@ class MatchLog:
                 controls = (fields['proposal'] or {}).get('controls', {})
                 plan = (controls.get('solo_plan') or {}).get('kind')
                 pickup_turn = 'turn_at_visible_pickup' in controls.get('reasons', ())
-                sample = (self.round_number, phase, action['source'], action['reason'], plan, pickup_turn)
+                pose_source = fields['observation'].get('position_source')
+                sample = (self.round_number, phase, action['source'], action['reason'], plan, pickup_turn, pose_source)
                 capture_s = fields['capture_s']
                 if not guards and self.last_sample and self.last_sample[0] == sample:
                     if capture_s - self.last_sample[1] < 1.2:
@@ -208,8 +212,10 @@ class LiveHud:
                 'scores': {side: self.confirmed.get(side) for side in SIDES}}
 
 
-def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
-    pose = LiveVision()
+def run_match(args, keyboard, policy, log, *, window=None, fresh=False, recover_markings=True):
+    pose = LiveVision(recover_markings=recover_markings)
+    pose_lost_at = None
+    saved_outage = False
     driver = None
     f8_down = keyboard.key_down(VK_F8) if window else False
     metrics = MatchMetrics()
@@ -283,7 +289,7 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
                 if pregame_focus_lost_at is not None:
                     pregame_focus_lost_at = None
                     start_state = None
-                    board, pose = LiveHud(pool), LiveVision()
+                    board, pose = LiveHud(pool), LiveVision(recover_markings=recover_markings)
                     armed_at = timestamp
                     retried_restart = False
                     log.emit('pregame_focus_recovered', capture_s=round(timestamp, 3))
@@ -344,7 +350,7 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
                                 finish = stopped
                                 break
                             resetting, armed_at = True, timestamp
-                            board, pose = LiveHud(pool), LiveVision()
+                            board, pose = LiveHud(pool), LiveVision(recover_markings=recover_markings)
                             continue
                     if resetting and timestamp - armed_at > 12.:
                         finish = 'restart_unconfirmed'
@@ -388,6 +394,20 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
                 fallbacks.update(action['events'])
                 log.emit('frame', capture_s=round(timestamp, 3), observation=row, proposal=network,
                          execution=action, held_keys=keys)
+                if phase in PLAYING_PHASES and row['position_x_m'] is None:
+                    if pose_lost_at is None:
+                        pose_lost_at = timestamp
+                    if (not saved_outage and timestamp - pose_lost_at >= 2.5
+                            and row.get('clock_age_s') is not None
+                            and game_window_matches(window, keyboard.foreground(), args.window_title)):
+                        evidence = BytesIO()
+                        frame.resize(FIELD_SIZE, Image.Resampling.BICUBIC).save(evidence, 'JPEG', quality=82)
+                        log.emit('pose_outage_evidence', capture_s=round(timestamp, 3), phase=phase,
+                                 started_s=round(pose_lost_at, 3), clock_s=row['clock_s'],
+                                 frame_jpeg=base64.b64encode(evidence.getvalue()).decode('ascii'))
+                        saved_outage = True
+                else:
+                    pose_lost_at = None
                 if driver.abort_reason:
                     finish = driver.abort_reason
                     break
@@ -532,6 +552,7 @@ def paired_deltas(results):
             'endgame_fuel': personal.get('fuel_by_period', {}).get('endgame'),
             'endgame_turn_key_s': endgame.get('turn_key_s'),
             'endgame_heading_from_turn_keys_s': endgame.get('heading_from_turn_keys_s'),
+            **round_result.get('tracking', {}),
             **{key: shift4.get(key) for key in ('score_trigger_after_observed_open_s', 'home_to_score_trigger_s',
                                                 'trigger_to_first_credit_seen_s', 'trigger_to_moving_intake_s')},
         }
@@ -541,8 +562,8 @@ def paired_deltas(results):
 
 
 def run_batch(args, adapter, keyboard, log, baseline_root):
-    order = ['baseline'] if baseline_root else []
-    order.extend(['candidate'] * args.rounds)
+    order = [('baseline', False)] if baseline_root else []
+    order.extend([('candidate', False)] * args.rounds)
     target = args.target_fuel
     results, window, reference = [], None, None
     reason, qualified = 'batch_complete', False
@@ -555,7 +576,7 @@ def run_batch(args, adapter, keyboard, log, baseline_root):
              target_fuel=target, fuel_unit='personal_robot_fuel', required_passes=4, verification_matches=5)
     try:
         while order:
-            kind = order.pop(0)
+            kind, retry = order.pop(0)
             baseline = kind == 'baseline'
             log.round_number = len(results) + 1
             source = baseline_root if baseline else ROOT
@@ -563,7 +584,7 @@ def run_batch(args, adapter, keyboard, log, baseline_root):
             heads = source / TRANSFER.relative_to(ROOT) if baseline else adapter
             with LivePolicy(checkpoint, heads, solo_feed=True, code_root=source) as policy:
                 revision = LIVE_BASELINE if baseline else saved
-                log_policy(args, policy, log, group=kind, commit=revision)
+                log_policy(args, policy, log, group=kind, commit=revision, field_markings=not baseline)
                 if window:
                     print(f'Restarting for match {log.round_number} ({kind}).', file=sys.stderr, flush=True)
                     restart_error = wait_for_batch_focus(args, keyboard, window, log)
@@ -572,7 +593,8 @@ def run_batch(args, adapter, keyboard, log, baseline_root):
                     if restart_error:
                         reason = restart_error
                         break
-                outcome, window = run_match(args, keyboard, policy, log, window=window, fresh=True)
+                outcome, window = run_match(args, keyboard, policy, log, window=window, fresh=True,
+                                            recover_markings=not baseline)
             comparable = same_start(reference, outcome)
             if reference is None and comparable:
                 reference = outcome['start_pose']
@@ -584,6 +606,11 @@ def run_batch(args, adapter, keyboard, log, baseline_root):
             phases = outcome['telemetry']['phases']
             result['shift4_timing'] = phases.get('shift4')
             result['endgame_timing'] = phases.get('endgame')
+            result['tracking'] = {
+                'pose_missing_s': round(sum(phase.get('pose_missing_s', 0.) for phase in phases.values()), 2),
+                'field_markings_pose_s': round(sum(phase.get('field_markings_pose_s', 0.) for phase in phases.values()), 2),
+                'longest_pose_gap_s': outcome['telemetry'].get('longest_pose_gap_s'),
+            }
             fallback_counts = outcome.get('scripted_fallbacks', {})
             result['estimated_pickup_turn_frames'] = fallback_counts.get('turn_at_visible_pickup', 0)
             result['endgame_refill_frames'] = {name: count for name, count in fallback_counts.items()
@@ -592,6 +619,10 @@ def run_batch(args, adapter, keyboard, log, baseline_root):
             result['weights'] = {'commit': revision, 'checkpoint_sha256': policy.metadata['sha256'],
                                  'transfer': policy.metadata['transfer'], 'version': policy.metadata['version']}
             results.append(result)
+            if outcome['reason'] == 'focus_lost' and not retry and not outcome.get('match_end_observed'):
+                log.emit('batch_focus_retry', group=kind, timeout_s=BATCH_FOCUS_WAIT)
+                order.insert(0, (kind, True))
+                continue
             if outcome['reason'] != 'match_end':
                 reason = outcome['reason']
                 break
@@ -601,7 +632,7 @@ def run_batch(args, adapter, keyboard, log, baseline_root):
             if (kind == 'candidate' and outcome['fuel_source'] == PERSONAL_FUEL
                     and (outcome['fuel_points'] or 0) >= target and not qualified):
                 qualified = True
-                order = ['verification'] * 5
+                order = [('verification', False)] * 5
     except KeyboardInterrupt:
         reason = 'interrupted'
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:

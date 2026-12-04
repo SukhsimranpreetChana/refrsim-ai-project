@@ -737,19 +737,36 @@ fell from 14.62 to 11.62 seconds. These are project-simulator
 results. This tuning changes the controller over the trained
 checkpoint.
 
-Prepare a Blue 4414 Singleplayer Normal match at the same start and
-arm once with F8. The pair starts with `64c7b7b` to compare the new
-rotation against the previous refill controller. It waits for the
-game if focus briefly changes before AUTO and restarts the
-unplayed round when the original window returns. During a match,
-loss of focus releases all held keys and ends that run.
+#### Tracking through the HUB net
+
+The next live pair scored 393 personal FUEL and 403 total on its
+baseline. During the candidate's first off-shift, the bot released
+its drive keys at capture 47.98 seconds after it lost the field tags.
+Neither camera direction restored a pose. The foreground changed at
+126.29 seconds, by which time the last Blue HUD read was 126 points.
+The candidate never reached the End Game test and had no final result.
+
+When the tags are obscured around midfield, the tracker can use the
+white center line and both far trench arms in the current frame. The
+two landmarks constrain the field coordinates and confirm which way
+the camera faces. A recovery that cannot follow the previous pose
+continuously requires two consistent frames. The saved checkpoint
+and pickup and scoring controller are the same in both runs of this
+pair. The baseline at `53c89c2` uses the original tag tracker.
+
+Prepare Blue 4414 in Singleplayer Normal and arm once with F8. If
+focus is lost, the driver releases the keys immediately. The batch
+can retry that match once from a fresh start after the original game
+window regains focus. Other windows receive no gameplay inputs.
 
 ```powershell
-python tools/nn/frsim-match.py --screen '0,0,2560,1384' --solo-feed --compare-baseline --rounds 1 --target-fuel 1000 --log runs/frsim-4414-endgame-turn.jsonl
+python tools/nn/frsim-match.py --screen '0,0,2560,1384' --solo-feed --compare-baseline --rounds 1 --target-fuel 1000 --log runs/frsim-4414-net-recovery.jsonl
 ```
 
-The single log includes Shift 4 and End Game timing, turn key time,
-estimated pickup turns, refill actions, and the FUEL breakdown.
+The single log includes time without a pose, time localized from
+the field markings, and one frame if a tracking outage persists.
+It also includes Shift 4 and End Game timing, turn key time,
+refill actions, and the FUEL breakdown.
 The capture holds onto verified results frames during the post-match
 readback. The results distinguish
 personal FUEL, alliance FUEL, and alliance total. A candidate with

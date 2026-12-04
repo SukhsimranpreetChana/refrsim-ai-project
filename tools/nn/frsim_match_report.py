@@ -25,6 +25,8 @@ class MatchMetrics:
         self.last_time = None
         self.empty_volley = self.longest_empty_volley = 0.
         self.turn_key_total = 0.
+        self.pose_lost_at = None
+        self.longest_pose_gap = 0.
 
     def observe(self, row, keys, controls, heading=None):
         phase = row['phase']
@@ -36,8 +38,17 @@ class MatchMetrics:
         self.turn_key_total = turn_total
         if phase not in PLAYING:
             self.empty_volley = 0.
+            self.pose_lost_at = None
             return
         dt = min(.28, max(0., elapsed))
+        pose_missing = row.get('position_x_m') is None
+        if pose_missing:
+            if self.pose_lost_at is None:
+                self.pose_lost_at = now
+            self.longest_pose_gap = max(self.longest_pose_gap, now - self.pose_lost_at)
+        elif self.pose_lost_at is not None:
+            self.longest_pose_gap = max(self.longest_pose_gap, now - self.pose_lost_at)
+            self.pose_lost_at = None
         score = row['scores']['blue']
         fill = row['hopper_fill']
         inside = row['inside_blue_zone']
@@ -56,6 +67,8 @@ class MatchMetrics:
             ('intake_s', 'f' in keys),
             ('score_trigger_s', shooting),
             ('feed_trigger_s', feeding),
+            ('pose_missing_s', pose_missing),
+            ('field_markings_pose_s', row.get('position_source') == 'field_markings'),
             ('heading_missing_s', row.get('yaw_rad') is None),
             ('waiting_loaded_at_closed_hub_s', inside and row['hub_lights']['blue'] is False
              and not driving and fill is not None and fill >= .45),
@@ -121,6 +134,7 @@ class MatchMetrics:
                     values[label] = round(stat[end] - stat[start], 2)
             phases[phase] = values
         return {'phases': phases, 'cycles': [*self.cycles, *([self.cycle] if self.cycle is not None else [])],
+                'longest_pose_gap_s': round(self.longest_pose_gap, 2),
                 'longest_parked_score_attempt_without_credit_s': round(self.longest_empty_volley, 2)}
 
 
