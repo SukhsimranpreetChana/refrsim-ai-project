@@ -10,8 +10,10 @@ from pathlib import Path
 from queue import Empty, SimpleQueue
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import threading
 import time
+from zipfile import ZipFile
 
 from PIL import Image
 
@@ -20,13 +22,15 @@ from frsim_hud import (HEIGHT, HUB_BADGE_X, WIDTH, badge_light, phase_from_teleo
                        read_clock, read_phase, read_score, tesseract_executable)
 from frsim_live_vision import LiveVision
 from frsim_match_drive import MatchDrive
-from frsim_space_test import PLAYING_PHASES, VK_F8, WindowsKeyboard
+from frsim_match_report import MatchMetrics, read_score_evidence
+from frsim_space_test import KEY_UP, PLAYING_PHASES, VK_F8, WindowsKeyboard
 from frsim_video import crop_arg
 
 
 ROOT = Path(__file__).resolve().parents[2]
 CHECKPOINT = ROOT / 'js/nn/shared/all-robot-model.json'
 TRANSFER = ROOT / 'tools/nn/frsim-4414-transfer-heads.json'
+LIVE_BASELINE = 'a4ebe12311bb79e9bec34f460a2f93ced8ed3e70'
 SIDES = ('blue', 'red')
 END_READBACK_SECONDS = 4.0
 HUD_MAX_AGE = 1.45
@@ -37,10 +41,24 @@ class MatchLog:
         self.file = file
         self.start = time.monotonic()
         self.lock = threading.Lock()
+        self.round_number = None
+        self.last_sample = None
 
     def emit(self, kind, **fields):
         with self.lock:
+            if kind == 'frame' and self.round_number is not None:
+                phase = fields['observation']['phase']
+                action = fields['execution']
+                guards = tuple(action.get('events', []))
+                sample = (self.round_number, phase, action['source'], action['reason'])
+                capture_s = fields['capture_s']
+                if not guards and self.last_sample and self.last_sample[0] == sample:
+                    if capture_s - self.last_sample[1] < 1.2:
+                        return
+                self.last_sample = (sample, capture_s)
             row = {'type': kind, 'time_s': round(time.monotonic() - self.start, 3), **fields}
+            if self.round_number is not None:
+                row['round'] = self.round_number
             self.file.write(json.dumps(row, allow_nan=False, separators=(',', ':')) + '\n')
             self.file.flush()
 
@@ -49,8 +67,9 @@ class MatchLog:
 
 
 class LivePolicy:
-    def __init__(self, path, adapter=None, *, solo_plan=False, solo_feed=False):
+    def __init__(self, path, adapter=None, *, solo_plan=False, solo_feed=False, code_root=ROOT):
         self.path = path
+        self.code_root = code_root
         self.adapter = adapter
         self.solo_plan = solo_plan
         self.solo_feed = solo_feed
@@ -72,8 +91,8 @@ class LivePolicy:
         self.responses.put(None)
 
     def __enter__(self):
-        command = ['node', '--import', (ROOT / 'tools/node-env.mjs').as_uri(),
-                   str(ROOT / 'tools/nn/frsim-live-policy.mjs'), str(self.path.resolve())]
+        command = ['node', '--import', (self.code_root / 'tools/node-env.mjs').as_uri(),
+                   str(self.code_root / 'tools/nn/frsim-live-policy.mjs'), str(self.path.resolve())]
         if self.adapter:
             command.append(str(self.adapter.resolve()))
         if self.solo_feed:
@@ -182,11 +201,18 @@ class LiveHud:
                 'scores': {side: self.confirmed.get(side) for side in SIDES}}
 
 
-def run_match(args, keyboard, policy, log):
+def run_match(args, keyboard, policy, log, *, window=None, fresh=False, baseline=False):
     pose = LiveVision()
-    window = None
-    driver = None
-    f8_down = False
+    driver = MatchDrive(keyboard, window, args.fps, solo_feed=args.solo_feed and not baseline) if window else None
+    f8_down = keyboard.key_down(VK_F8) if window else False
+    metrics = MatchMetrics()
+    armed_at = 0. if window else None
+    start_state = None
+    terminal_frame = None
+    breakdown_frame = None
+    resetting = window is not None
+    requested_breakdown = False
+    retried_restart = False
     captured = 0.
     ending = None
     finish = 'capture_timeout'
@@ -200,7 +226,8 @@ def run_match(args, keyboard, policy, log):
         nonlocal captured
         captured = stamp
 
-    print('Focus FRSim and hold F8 once to arm. Start the prepared practice match.', file=sys.stderr, flush=True)
+    if not window:
+        print('Focus FRSim and hold F8 once to arm. Start the prepared practice match.', file=sys.stderr, flush=True)
     with ThreadPoolExecutor(max_workers=1) as pool:
         board = LiveHud(pool)
         try:
@@ -211,7 +238,8 @@ def run_match(args, keyboard, policy, log):
                 if window is None:
                     if pressed and foreground and args.window_title.casefold() in foreground[1].casefold():
                         window = foreground
-                        driver = MatchDrive(keyboard, window, args.fps, solo_feed=args.solo_feed)
+                        driver = MatchDrive(keyboard, window, args.fps, solo_feed=args.solo_feed and not baseline)
+                        armed_at = timestamp
                         log.emit('armed', capture_s=round(timestamp, 3), window=foreground[1])
                         print('Armed. Waiting for a playable HUD and field localization.', file=sys.stderr, flush=True)
                     continue
@@ -222,13 +250,23 @@ def run_match(args, keyboard, policy, log):
                 hud = frame.crop(HUD_CROP).resize((WIDTH, HEIGHT), Image.Resampling.BICUBIC).tobytes()
                 state = board.observe(hud, timestamp, ending is not None)
                 phase = state['phase']
-                played |= phase in PLAYING_PHASES
                 if played and ending is None and state['end_confirmed']:
                     driver.close('match_end')
                     ending = timestamp
                     log.emit('end_observed', capture_s=round(timestamp, 3), phase=phase, clock_s=state['clock_s'])
                     print('Match ended. Reading the scoreboard.', file=sys.stderr, flush=True)
                 if ending is not None:
+                    terminal_frame = frame
+                    if fresh and requested_breakdown and breakdown_frame is None and timestamp - ending >= 1.25:
+                        breakdown_frame = frame
+                    if (fresh and not requested_breakdown and args.breakdown_key == 'b'
+                            and phase == 'final_scoring' and 1. >= timestamp - ending >= .55):
+                        requested_breakdown = True
+                        log.emit('breakdown_requested', capture_s=timestamp)
+                        stopped = press_game_key(keyboard, window, ord('B'), .09)
+                        if stopped:
+                            finish = stopped
+                            break
                     if timestamp - ending >= END_READBACK_SECONDS:
                         finish = 'match_end'
                         break
@@ -237,13 +275,42 @@ def run_match(args, keyboard, policy, log):
                 row = pose.observe(frame, timestamp, turn=driver.last_turn) | state | {
                     'drive_frame': args.drive_frame, 'capture_s': timestamp,
                 }
+                if start_state is None and phase == 'auto' and (row['clock_s'] or 0) >= 17 and row['position_x_m'] is not None:
+                    start_state = {key: row[key] for key in ('capture_s', 'clock_s', 'position_x_m', 'position_z_m', 'yaw_rad', 'scores')}
+                    if row['camera']:
+                        start_state['camera_forward_x'] = row['camera']['basis'][2][0]
+                    log.emit('start_pose', **start_state)
+                if fresh and start_state is None:
+                    if phase in PLAYING_PHASES and (phase != 'auto' or (row['clock_s'] or 0) < 17):
+                        if not resetting:
+                            log.emit('restart_for_fresh_start', capture_s=timestamp)
+                            stopped = restart_game(keyboard, window, args.restart_key)
+                            if stopped:
+                                finish = stopped
+                                break
+                            resetting, armed_at = True, timestamp
+                            board, pose = LiveHud(pool), LiveVision()
+                            continue
+                    if resetting and timestamp - armed_at > 12.:
+                        finish = 'restart_unconfirmed'
+                        break
+                    if (resetting and args.restart_key == 'r' and not retried_restart and timestamp - armed_at >= 4.
+                            and state['phase'] == 'final_scoring' and state['clock_s'] == 0):
+                        retried_restart = True
+                        log.emit('restart_retry', capture_s=timestamp)
+                        stopped = press_game_key(keyboard, window, ord('R'), 1.1)
+                        if stopped:
+                            finish = stopped
+                            break
+                played |= phase in PLAYING_PHASES and (not fresh or start_state is not None)
                 network = None
-                if phase in PLAYING_PHASES and row['position_x_m'] is not None:
+                if played and phase in PLAYING_PHASES and row['position_x_m'] is not None:
                     network = policy.decide(row)
                     proposals += 1
                 row['frame_age_ms'] = round((time.monotonic() - captured) * 1000)
                 action = driver.observe(row, network, captured)
                 keys = driver.keys()
+                metrics.observe(row, keys, network['controls']['executed'] if network else {})
                 if action['source'] in executed:
                     counts = executed[action['source']]
                     if set(keys) & set('wasd'):
@@ -280,16 +347,161 @@ def run_match(args, keyboard, policy, log):
     final_score = {side: last_score[side] if ending is not None and board.score_time.get(side, -1) >= ending
                    else None for side in SIDES}
     action_counts = {source: dict(counts) for source, counts in executed.items()}
-    log.emit('match_result', reason=finish, detail=reason_detail, checkpoint=policy.metadata['checkpoint'],
-             final_score=final_score, last_confirmed_score=last_score, last_phase=board.phase,
-             match_end_observed=ending is not None, model_frames=proposals,
-             checkpoint_actions=action_counts['checkpoint'], solo_plan_actions=action_counts['solo_plan'],
-             scripted_fallbacks=dict(fallbacks))
+    components = None
+    robot_counters = None
+    if fresh and terminal_frame is not None:
+        components, evidence = read_score_evidence(terminal_frame, final_score['blue'])
+        robot_counters = evidence.get('robot_counters')
+        log.emit('score_evidence', capture='results', score_components=components, **evidence)
+        if components is None and breakdown_frame is not None:
+            components, evidence = read_score_evidence(breakdown_frame, final_score['blue'])
+            robot_counters = robot_counters or evidence.get('robot_counters')
+            log.emit('score_evidence', capture='breakdown', score_components=components, **evidence)
+    result = {
+        'reason': finish, 'detail': reason_detail, 'checkpoint': policy.metadata['checkpoint'],
+        'final_score': final_score, 'last_confirmed_score': last_score, 'last_phase': board.phase,
+        'fuel_points': components['fuel_points'] if components else None,
+        'fuel_source': 'game_score_breakdown' if components else None, 'score_components': components,
+        'robot_counters': robot_counters,
+        'start_pose': start_state, 'match_end_observed': ending is not None, 'model_frames': proposals,
+        'observed_match_s': round(ending - start_state['capture_s'], 2)
+        if ending is not None and start_state is not None else None,
+        'checkpoint_actions': action_counts['checkpoint'], 'solo_plan_actions': action_counts['solo_plan'],
+        'scripted_fallbacks': dict(fallbacks), 'telemetry': metrics.summary(),
+    }
+    if components and robot_counters:
+        result['uncredited_nonpass_launches'] = max(0, robot_counters['launched']
+                                                   - robot_counters['passed'] - components['fuel_points'])
+    log.emit('match_result', **result)
     print(f'Finished ({finish}). Model decisions: {proposals}. Action counts: {action_counts}.',
           file=sys.stderr, flush=True)
     if reason_detail:
         print(reason_detail, file=sys.stderr, flush=True)
-    return finish
+    return result, window
+
+
+def log_policy(args, policy, log, **settings):
+    log.emit('session', robot='4414', alliance='blue', game_build=args.game_build, **policy.metadata,
+             drive_controller='carry_aware_keyboard', drive_frame=args.drive_frame, restricted_outputs=['pass'],
+             planned_space_feed=args.solo_feed, **settings)
+
+
+def press_game_key(keyboard, window, code, seconds):
+    if keyboard.foreground() != window:
+        return 'focus_lost'
+    try:
+        keyboard.key_events((code,), 0)
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if keyboard.foreground() != window:
+                return 'focus_lost'
+            if keyboard.key_down(VK_F8):
+                return 'disarmed'
+            time.sleep(.02)
+    finally:
+        keyboard.key_events((code,), KEY_UP)
+    return None
+
+
+def restart_game(keyboard, window, key):
+    return press_game_key(keyboard, window, ord('R'), .12) if key == 'r' else press_game_key(keyboard, window, 0x08, 1.10)
+
+
+def same_start(reference, result):
+    pose = result['start_pose']
+    duration = result['observed_match_s']
+    if (pose is None or duration is None or not 156 <= duration <= 168
+            or any(score not in (None, 0) for score in pose['scores'].values())):
+        return False
+    if reference is None:
+        return True
+    displacement = math.hypot(pose['position_x_m'] - reference['position_x_m'],
+                              pose['position_z_m'] - reference['position_z_m'])
+    yaw, previous_yaw = pose.get('yaw_rad'), reference.get('yaw_rad')
+    return displacement <= .45 and (yaw is None or previous_yaw is None
+                                   or abs(math.remainder(yaw - previous_yaw, math.tau)) <= .42)
+
+
+def run_batch(args, adapter, keyboard, log, baseline_root):
+    order = ['baseline'] if baseline_root else []
+    order.extend(['candidate'] * args.rounds)
+    target = args.target_fuel
+    results, window, reference = [], None, None
+    reason, qualified = 'batch_complete', False
+    saved = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
+    diff = subprocess.run(['git', 'diff', '--quiet', 'HEAD', '--', 'js', 'tools/nn'], cwd=ROOT)
+    log.emit('batch_start', candidate_commit=saved, candidate_has_local_changes=diff.returncode == 1,
+             baseline_commit=LIVE_BASELINE if baseline_root else None,
+             match_settings={'mode': 'Singleplayer Normal', 'robot': 4414, 'alliance': 'blue',
+                             'auto_seconds': 20, 'teleop_seconds': 140, 'restart_key': args.restart_key},
+             target_fuel=target, required_passes=4, verification_matches=5)
+    try:
+        while order:
+            kind = order.pop(0)
+            baseline = kind == 'baseline'
+            log.round_number = len(results) + 1
+            source = baseline_root if baseline else ROOT
+            checkpoint = source / CHECKPOINT.relative_to(ROOT) if baseline else args.policy
+            heads = source / TRANSFER.relative_to(ROOT) if baseline else adapter
+            with LivePolicy(checkpoint, heads, solo_feed=True, code_root=source) as policy:
+                revision = LIVE_BASELINE if baseline else saved
+                log_policy(args, policy, log, group=kind, commit=revision)
+                if window:
+                    print(f'Restarting for match {log.round_number} ({kind}).', file=sys.stderr, flush=True)
+                    restart_error = restart_game(keyboard, window, args.restart_key)
+                    if restart_error:
+                        reason = restart_error
+                        break
+                outcome, window = run_match(args, keyboard, policy, log, window=window, fresh=True, baseline=baseline)
+            comparable = same_start(reference, outcome)
+            if reference is None and comparable:
+                reference = outcome['start_pose']
+            result = {key: outcome.get(key) for key in ('reason', 'final_score', 'fuel_points', 'fuel_source',
+                                                     'score_components', 'robot_counters', 'uncredited_nonpass_launches',
+                                                     'last_confirmed_score', 'start_pose', 'observed_match_s')}
+            result.update(round=log.round_number, group=kind, same_setup=comparable)
+            result['weights'] = {'commit': revision, 'checkpoint_sha256': policy.metadata['sha256'],
+                                 'transfer': policy.metadata['transfer'], 'version': policy.metadata['version']}
+            results.append(result)
+            if outcome['reason'] != 'match_end':
+                reason = outcome['reason']
+                break
+            if not comparable:
+                reason = 'match_setup_changed'
+                break
+            if kind == 'candidate' and (outcome['fuel_points'] or 0) >= target and not qualified:
+                qualified = True
+                order = ['verification'] * 5
+    except KeyboardInterrupt:
+        reason = 'interrupted'
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        reason = 'batch_error'
+        log.emit('batch_error', detail=str(error))
+    finally:
+        log.round_number = None
+        completed = [r for r in results if r['group'] == 'verification' and r['same_setup']
+                     and r['reason'] == 'match_end']
+        verified = [r for r in completed if r['fuel_source'] == 'game_score_breakdown' and r['fuel_points'] is not None]
+        passes = sum(r['fuel_points'] >= target for r in verified)
+        best = max((r for r in results if r['same_setup'] and r['fuel_points'] is not None),
+                   key=lambda r: r['fuel_points'], default=None)
+        log.emit('batch_result', reason=reason, matches=results, target_fuel=target, qualification_seen=qualified,
+                 verification_matches=len(completed), verification_reads=len(verified), verification_passes=passes,
+                 best_verified=best, milestone_met=len(completed) == 5 and passes >= 4)
+    print(f'Batch finished ({reason}). Report saved to {args.log}.', file=sys.stderr, flush=True)
+    return 'match_end' if reason == 'batch_complete' else reason
+
+
+def archived_baseline(destination):
+    archive = destination / 'baseline.zip'
+    with archive.open('wb') as file:
+        subprocess.run(['git', 'archive', '--format=zip', LIVE_BASELINE, 'js', 'tools/node-env.mjs',
+                        'tools/resolve-hook.mjs', 'tools/nn', 'package.json'], cwd=ROOT,
+                       stdout=file, stderr=subprocess.PIPE, check=True)
+    with ZipFile(archive) as package:
+        package.extractall(destination)
+    archive.unlink()
+    return destination
 
 
 def main():
@@ -308,6 +520,12 @@ def main():
     parser.add_argument('--seconds', type=float, default=240., help='maximum time including the pre-match wait')
     parser.add_argument('--fps', type=float, default=6.)
     parser.add_argument('--window-title', default='Rebuilt Sim')
+    parser.add_argument('--rounds', type=int, default=1, help='number of candidate matches in a solo batch')
+    parser.add_argument('--compare-baseline', action='store_true', help='run the pinned live baseline first')
+    parser.add_argument('--target-fuel', type=int, default=1000, help='FUEL qualification score for five extra matches')
+    parser.add_argument('--restart-key', choices=('r', 'backspace'), default='r')
+    parser.add_argument('--breakdown-key', choices=('b', 'none'), default='b',
+                        help='score breakdown binding to try during final scoring in a batch')
     args = parser.parse_args()
     if sys.platform != 'win32':
         parser.error('live input requires Windows and the FRSim practice window')
@@ -317,21 +535,27 @@ def main():
         parser.error('Tesseract is required for live scoreboard observations')
     if args.base_policy and args.adapter:
         parser.error('--base-policy and --adapter are mutually exclusive')
+    batch = args.rounds > 1 or args.compare_baseline
+    if args.rounds < 1 or args.target_fuel < 1 or (batch and not args.solo_feed):
+        parser.error('use positive rounds and target FUEL, with --solo-feed for a private solo batch')
+    if batch and args.log.exists():
+        parser.error(f'a batch report already exists at {args.log}. Use a fresh --log path.')
     adapter = args.adapter
     if not args.base_policy and adapter is None and args.policy.resolve() == CHECKPOINT:
         adapter = TRANSFER
     args.log.parent.mkdir(parents=True, exist_ok=True)
-    with args.log.open('w', encoding='utf-8', newline='\n') as file:
+    with args.log.open('x' if batch else 'w', encoding='utf-8', newline='\n') as file:
         log = MatchLog(file)
         try:
+            keyboard = WindowsKeyboard(on_event=log.input)
+            if batch:
+                with TemporaryDirectory(prefix='.frsim-batch-', dir=ROOT) as staging:
+                    baseline_root = archived_baseline(Path(staging)) if args.compare_baseline else None
+                    return run_batch(args, adapter, keyboard, log, baseline_root)
             with LivePolicy(args.policy, adapter, solo_plan=args.solo_plan, solo_feed=args.solo_feed) as policy:
-                log.emit('session', robot='4414', alliance='blue', game_build=args.game_build, **policy.metadata,
-                         driving='continuous field velocity, turn, intake, score and outtake',
-                         drive_controller='carry_aware_keyboard',
-                         drive_frame=args.drive_frame, restricted_outputs=['pass'],
-                         planned_space_feed=args.solo_feed,
-                         observation='screen pose and heading, visible FUEL, hopper estimate and HUD')
-                return run_match(args, WindowsKeyboard(on_event=log.input), policy, log)
+                log_policy(args, policy, log)
+                result, _ = run_match(args, keyboard, policy, log)
+                return result['reason']
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
             log.emit('match_result', reason='startup_error', checkpoint=str(args.policy), detail=str(error))
             parser.error(str(error))

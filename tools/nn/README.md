@@ -590,6 +590,74 @@ right trench with hopper occlusion and `--pose=-3.512,-3.500,-1.0`.
 The updated controller scored higher in every pair. A new Windows
 match will measure the live effect.
 
+#### 4414 recovery and live FUEL verification
+
+The first completed live run last confirmed **381** Blue points from
+`a4ebe12`. The next run confirmed **262** final Blue points from
+`bf6a1d4`. Both logs recorded the HUD total. They lack a final score
+breakdown that confirms how many of those points were FUEL.
+
+The 262-point run reversed on the BUMP before reaching the second AUTO
+pickup. It later held Score at a fixed location for about 40 seconds
+without further credit while the hopper image stayed bright. The
+updated planner finishes the crossing before deciding to return,
+collects a reserve before the inactive shift ends, and moves to fresh
+FUEL when a parked volley stops producing points. The trained 4414
+heads help choose which reachable FUEL patch to approach. The log
+records the checkpoint proposal and the plan that the bot executed.
+
+Both official reference runs were Blue 4414 solo Normal matches with
+20 seconds of AUTO and 140 seconds of Teleop. Their 1,282 and 1,266
+points were all FUEL. They began the later active shift with 78 and
+69 FUEL, then earned 335 and 298 FUEL credits during that shift. The
+262-point live run saw only 32 additional credits in that shift.
+The replay headers omit the FRSim build. The live hopper estimate
+also lacks a reliable ball count.
+
+| Paired project-simulator result | Live baseline controller | Previous controller | Recovery controller |
+| --- | ---: | ---: | ---: |
+| Mean total, ordinary starts | 350.8 | 393.7 | 393.5 |
+| Mean Transition FUEL | 30.0 | 61.0 | 38.5 |
+| Mean FUEL carried into Shift 4 | 60.7 | 37.8 | 71.8 |
+| Mean FUEL passed | 195.5 | 280.2 | 189.8 |
+| Mean total with persistent false-full readings | — | 315.3 | 359.0 |
+| Mean longest parked shot attempt with an empty hopper in the fault tests | — | 39.6 s | 6.2 s |
+
+The ordinary matches used paired seeds 65101–65106. The fault tests
+used 65201–65204 and a hopper reading of 83.3% during the late window
+even when the simulated hopper was nearly empty. They also injected
+the same reading near the BUMP in late AUTO. Neither the ordinary
+comparison nor the fault tests use the official FRSim physics.
+
+A longer second AUTO sweep gained 8.8 Transition FUEL and lost 10.3
+total points on average across four development matches. The recovery
+controller keeps the shorter sweep. Both live controllers use the
+existing all-robot checkpoint and their saved 4414 transfer heads.
+
+```powershell
+node --import ./tools/node-env.mjs tools/nn/frsim-transfer.mjs --benchmark --solo-feed --seed 65201 --start rightTrench --pose=-3.512,-3.500,-1.0 --hopper-occlusion --hopper-false-full --adapter tools/nn/frsim-4414-transfer-heads.json
+```
+
+For the Windows batch, prepare a Blue 4414 Singleplayer Normal match
+with the same starting position. Focus FRSim and arm once with F8.
+The runner starts with the pinned `a4ebe12` policy and weights, using
+the same reporting and capture pipeline for both versions. It uses
+the configured Restart match binding between rounds.
+
+```powershell
+python tools/nn/frsim-match.py --screen '0,0,2560,1384' --solo-feed --compare-baseline --rounds 5 --target-fuel 1000 --log runs/frsim-4414-milestone.jsonl
+```
+
+The report includes the final HUD total and the FUEL breakdown when
+the game panel can be read. It captures the panel for review when OCR
+cannot confirm the breakdown. It also records the matched start,
+checkpoint hashes, cycle times, observed score credits, hopper
+estimates, and time spent driving or waiting for points. The final
+robot intake and launch counts are included when the panel exposes
+them. Only a confirmed FUEL score qualifies for the five fresh
+verification matches. The batch reports a milestone after at least
+four confirmed passes in those five matches.
+
 ### Run the driver in the project simulator
 
 To run a trained checkpoint through a full match, start this repository's

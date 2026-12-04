@@ -178,10 +178,16 @@ export class DrivePlanner {
 
   observe(input) {
     const time = input.capture_s ?? (this.lastTime === null ? 0 : this.lastTime + 1 / 6);
-    const dt = this.lastTime === null ? 0 : clamp(time - this.lastTime, 0, .28);
+    const gap = this.lastTime === null ? 0 : time - this.lastTime;
+    const dt = clamp(gap, 0, .28);
     this.lastTime = time;
+    if (this.solo?.feed && gap > .70) {
+      this.crossing = this.progress = this.unstick = this.previous = null;
+      if (gap > 1.5) this.bumpRetry = null;
+    }
     const load = this.load.update({ ...input, capture_s: time }, this.previous, dt);
     return { ...input, capture_s: time,
+      observed_hopper_fill: input.hopper_fill,
       hopper_fill: load.policyFill,
       remembered_fill: load.estimate, carrying_fuel: load.carrying, trench_open: load.trenchOpen };
   }
@@ -298,7 +304,8 @@ export class DrivePlanner {
         const aligned = Math.abs(z - plan.z) < .30;
         const direct = aligned && nav.los(x, z, plan.farX, z);
         plan.entered ||= direct && (x - plan.nearX) * plan.side < .30;
-        if ((plan.progressX - x) * plan.side >= .19) {
+        const approachingExit = this.solo?.feed && (input.velocity_mps?.[0] ?? 0) * plan.side < -.52;
+        if ((plan.progressX - x) * plan.side >= .19 || approachingExit) {
           plan.progressX = x;
           plan.progressAt = time;
         }

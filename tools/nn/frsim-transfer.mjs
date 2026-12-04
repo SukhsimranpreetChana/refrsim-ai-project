@@ -3,6 +3,7 @@ import { writeFile } from 'node:fs/promises';
 import { parseArgs } from 'node:util';
 import { mulberry32, runGame } from '../headless.mjs';
 import { BLUE, RED, PHYSICS_DT, TIMING } from '../../js/constants.js';
+import { Field } from '../../js/field.js';
 import { DECISION_DT, cmdToAction } from '../../js/nn/obs.js';
 import { OpponentAI } from '../../js/opponent.js';
 import { underTrench } from '../../js/nav.js';
@@ -12,6 +13,7 @@ import { DrivePlanner } from './frsim-drive-planner.mjs';
 const shiftNames = ['transition', 'shift1', 'shift2', 'shift3', 'shift4', 'endgame'];
 const defaultPolicy = 'js/nn/shared/all-robot-model.json';
 const tick = Math.round(DECISION_DT / PHYSICS_DT);
+const blueHubX = +Field.hubCenter(BLUE).x.toFixed(3);
 
 function observedState(game, rnd, occlusion) {
   const { robot, match, fuel } = game;
@@ -72,6 +74,7 @@ async function main() {
     adapter: { type: 'string' }, benchmark: { type: 'boolean' }, relabel: { type: 'boolean' },
     drive: { type: 'string', default: 'pace' },
     'hopper-occlusion': { type: 'boolean' },
+    'hopper-false-full': { type: 'boolean' },
     'solo-plan': { type: 'boolean' },
     'solo-feed': { type: 'boolean' },
   } });
@@ -81,6 +84,7 @@ async function main() {
   }
   if ((!args.benchmark || args.relabel) && !args.out) throw new Error('Pass --out FILE to save one demonstration');
   if (args.relabel && !args.benchmark) throw new Error('--relabel needs --benchmark to collect learner states');
+  if (args['hopper-false-full'] && !args.benchmark) throw new Error('--hopper-false-full needs --benchmark');
   if (!['legacy', 'pace', 'analog'].includes(args.drive)) throw new Error('--drive must be legacy, pace or analog');
   const feed = Boolean(args['solo-feed']);
   const solo = feed || Boolean(args['solo-plan']);
@@ -96,7 +100,9 @@ async function main() {
     analog: args.drive === 'analog', solo, feed,
   });
   const fuelByPhase = Object.fromEntries(['auto', ...shiftNames].map(shift => [shift, 0]));
+  const phaseStart = {};
   let teleopFuel = 0;
+  let emptyVolley = 0, longestEmptyVolley = 0;
   const guards = {};
   let distance = 0, stopped = 0, loadedTrench = 0;
   let priorPose = null;
@@ -127,6 +133,16 @@ async function main() {
       if (step % interval || !(game.match.isAuto || game.match.isTeleop)) return;
       const state = observedState(game, rnd, args['hopper-occlusion']);
       if (args.benchmark) {
+        const robot = game.robot, match = game.match;
+        const inZone = robot.inAllianceZone();
+        if (args['hopper-false-full'] && robot.stored.length < 11 && (
+            (match.isAuto && match.phaseTime > 11 && Math.abs(robot.pos.x - blueHubX) < 1.05)
+            || (match.isTeleop && match.phaseTime >= 94 && inZone))) {
+          // Reproduce the bright carpet reading near the BUMP and in the late scoring zone.
+          state.hopper_fill = .833;
+          state.high_hopper_fuel = true;
+        }
+        phaseStart[state.phase] ??= { cargo: robot.stored.length, home: inZone, x: +robot.pos.x.toFixed(2) };
         const { controls } = decide(state, policy, planner);
         if (coach) {
           const robot = game.robot, command = robot.cmd, passTarget = robot.passTarget;
@@ -139,6 +155,10 @@ async function main() {
           robot.passTarget = passTarget;
         }
         const { pass, ...command } = controls.executed;
+        if (command.shoot && Math.hypot(command.vx, command.vz) < .20 && robot.stored.length <= 3) {
+          emptyVolley++;
+          longestEmptyVolley = Math.max(longestEmptyVolley, emptyVolley);
+        } else emptyVolley = 0;
         // The live key is Space in both cases. The game selects its target from the zone.
         Object.assign(game.robot.cmd, command, { shoot: command.shoot || pass, pass: false });
         for (const reason of controls.reasons) guards[reason] = (guards[reason] ?? 0) + 1;
@@ -163,7 +183,9 @@ async function main() {
   if (args.out) await writeFile(args.out, Buffer.concat(rows));
   if (args.benchmark) {
     console.log(JSON.stringify({ seed, start: args.start, pose, drive: args.drive, hopper_occlusion: Boolean(args['hopper-occlusion']),
-      solo_plan: solo, solo_feed: feed, fuel_by_phase: fuelByPhase, controls: counts, guards,
+      solo_plan: solo, solo_feed: feed, hopper_false_full: Boolean(args['hopper-false-full']),
+      phase_start: phaseStart, longest_empty_volley_s: +(longestEmptyVolley / 6).toFixed(2),
+      fuel_by_phase: fuelByPhase, controls: counts, guards,
       traveled_m: +distance.toFixed(1), commanded_still_s: +(stopped / 6).toFixed(1),
       loaded_trench_s: +(loadedTrench / 6).toFixed(1), blue: result.blue, robot: result.robots[0] }));
     return;

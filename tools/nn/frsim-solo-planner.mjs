@@ -13,6 +13,9 @@ const line = Field.allianceLineX(BLUE);
 const homeX = line - .55;
 const bump = (HUB.size + BUMP.width) / 2;
 const trench = HALF_W - TRENCH.clearWidth / 2;
+const midfieldX = gate + 1.37;
+const maxFeedX = 2.43;
+const reserveSeconds = 2.25;
 const clamp = (x, lo, hi) => Math.max(lo, Math.min(hi, x));
 const distance = (a, b) => Math.hypot(a.x - b.x, a.z - b.z);
 const angleError = (target, yaw) => Math.atan2(Math.sin(target - yaw), Math.cos(target - yaw));
@@ -41,17 +44,33 @@ function motion(robot, target, nav, fraction, face = null) {
   return { vx: dx * gain, vz: dz * gain, omega: rotation };
 }
 
-function collectMotion(robot, target, input, nav, speed) {
-  if (!Number.isFinite(input.yaw_rad) || !target.pickup) {
-    return motion(robot, target, nav, speed, Number.isFinite(input.yaw_rad) ? target.face : null);
-  }
+function collectMotion(robot, target, input, nav, speed, midfield = false) {
+  const headingKnown = Number.isFinite(input.yaw_rad);
   const { x, z } = robot.pos;
+  if (!target.pickup) return motion(robot, target, nav, speed, headingKnown ? target.face : null);
   const remaining = distance(robot.pos, target.pickup);
+  if (!headingKnown) {
+    const safe = midfield && remaining < 1.2 && target.x > x
+      ? { x, z: Math.abs(target.z - z) > .38 ? target.z : clamp(z + .73 * Math.sign(z || 1), -3.42, 3.42) }
+      : target;
+    return motion(robot, safe, nav, safe === target ? speed : .42);
+  }
   const aim = remaining > .62 ? Math.atan2(z - target.pickup.z, target.pickup.x - x) : target.face;
+  const error = Math.abs(angleError(aim, robot.yaw));
+  if (midfield && target.x > x && x > -.20 && remaining < 1.25 && error > .95) {
+    return motion(robot, robot.pos, nav, 0, aim);
+  }
   let pace = speed;
-  if (remaining < 1.20 && Math.abs(angleError(aim, robot.yaw)) > .88) pace = Math.min(speed, .32);
+  if (remaining < 1.20 && error > .88) pace = Math.min(speed, .32);
   if (remaining > 2.15 && nav.los(x, z, target.pickup.x, target.pickup.z)) pace = Math.max(speed, .78);
   return motion(robot, target, nav, pace, aim);
+}
+
+function modelPreference(robot, model, target) {
+  const speed = Math.hypot(model.vx, model.vz), range = distance(robot.pos, target);
+  if (speed < .45 || range < .40) return 0;
+  const alignment = (model.vx * (target.x - robot.pos.x) + model.vz * (target.z - robot.pos.z)) / (speed * range);
+  return .38 * alignment;
 }
 
 function homeRoute(robot, tall, clear) {
@@ -86,11 +105,12 @@ function departure(robot, canTrench) {
   }).sort((a, b) => a.cost - b.cost)[0].target;
 }
 
-function sweepCandidates(robot, input, nav, atHome, minX = -7.70) {
+function sweepCandidates(robot, input, nav, atHome, minX = -7.70, maxX = 2.8) {
   const cells = new Map();
   const { x, z } = robot.pos;
   for (const [bx, bz] of input.fuel) {
     if ((atHome && bx > homeX + .25) || (!atHome && bx < Math.max(line + .25, minX))) continue;
+    if (!atHome && bx > maxX + .20) continue;
     if (input.phase === 'auto' && bx > .21) continue;
     if (Math.hypot(bx - x, bz - z) > (atHome ? 4.1 : 5.8)) continue;
     const key = `${Math.floor(bx / .72)},${Math.floor(bz / .72)}`;
@@ -108,7 +128,7 @@ function sweepCandidates(robot, input, nav, atHome, minX = -7.70) {
     if (d < .60) continue;
     const ux = (target.x - x) / d, uz = (target.z - z) / d;
     const end = {
-      x: clamp(target.x + .65 * ux, atHome ? -7.70 : minX, atHome ? homeX : input.phase === 'auto' ? -.06 : 2.8),
+      x: clamp(target.x + .65 * ux, atHome ? -7.70 : minX, atHome ? homeX : input.phase === 'auto' ? -.06 : maxX),
       z: clamp(target.z + .65 * uz, -3.49, 3.49),
     };
     if (!nav.free(end.x, end.z) || (atHome && !nav.los(x, z, end.x, end.z))) continue;
@@ -167,6 +187,7 @@ export class SoloPlanner {
     this.collection = null;
     this.feeding = null;
     this.homeSupply = null;
+    this.homeSearch = null;
     this.rail = null;
     this.lastLit = null;
     this.lastInactive = null;
@@ -207,12 +228,20 @@ export class SoloPlanner {
     const { x, z } = robot.pos, now = input.capture_s;
     const nav = fieldNavigation(input.trench_open);
     const home = homeRoute(robot, fill > .25, input.trench_open);
-    const returning = home.distance / (.81 * robot.cfg.drive.maxSpeed) + 1.15;
-    if (window.open <= returning) {
+    const returnLead = Math.max(feedProfile.retreat_s, home.distance / (.81 * robot.cfg.drive.maxSpeed) + 1.15);
+    const secondsToOpen = window.open - (input.clock_age_s ?? 0);
+    const reserving = secondsToOpen - returnLead <= reserveSeconds;
+    if (reserving && input.inside_blue_zone === true) {
       this.feeding = null;
+      const pickup = fill < .64 ? this.collectHomeSupply(robot, input, nav, window) : null;
+      return { kind: 'collect_return_load', target: pickup?.target ?? robot.pos, return_lead_s: returnLead,
+        command: { ...(pickup?.command ?? { vx: 0, vz: 0, omega: 0, intake: true }), shoot: false } };
+    }
+    if (secondsToOpen <= returnLead) {
+      this.feeding = null;
+      if (!input.inside_blue_zone && !this.returning) this.returning = { target: home, start: now };
       return null;
     }
-    const midfieldX = gate + 1.37;
     if (x < gate + 1.18) {
       if (this.feeding?.kind !== 'departure' || now >= this.feeding.until) {
         const lane = departure(robot, input.trench_open);
@@ -225,32 +254,82 @@ export class SoloPlanner {
     }
     const loaded = fill >= .47;
     const safeToFeed = feedLane(x, z);
+    const collectionMaxX = reserving ? clamp(x + .32, midfieldX + .35, 1.65) : maxFeedX;
     if (this.feeding?.kind !== 'sweep' || now >= this.feeding.until
         || distance(robot.pos, this.feeding.target) < .36
-        || (loaded && !feedLane(this.feeding.target.x, this.feeding.target.z))) {
-      const candidates = sweepCandidates(robot, input, nav, false, midfieldX).filter(p => nav.los(x, z, p.x, p.z));
+        || this.feeding.reserving !== reserving || this.feeding.target.x > collectionMaxX
+        || (!reserving && loaded && !feedLane(this.feeding.target.x, this.feeding.target.z))) {
+      const candidates = sweepCandidates(robot, input, nav, false, midfieldX, collectionMaxX)
+        .filter(p => nav.los(x, z, p.x, p.z));
       let best = null;
       for (const target of candidates) {
         const clearLane = feedLane(target.x, target.z);
-        if (loaded && (!clearLane || (safeToFeed && z * target.z < 0))) continue;
-        const value = target.merit + (clearLane ? 1.25 : 0);
-        if (!best || value > best.value) best = { target, value };
+        if (!reserving && loaded && (!clearLane || (safeToFeed && z * target.z < 0))) continue;
+        const preference = modelPreference(robot, model, target);
+        const value = target.merit + preference
+          + (reserving ? -.34 * Math.abs(target.z - home.z) : clearLane ? 1.25 : 0);
+        if (!best || value > best.value) best = { target: { ...target, model_preference: preference }, value };
       }
-      if (best) this.feeding = { kind: 'sweep', target: best.target, until: now + 1.15 };
+      if (best) this.feeding = { kind: 'sweep', target: best.target, until: now + 1.15, reserving };
       else this.feeding = null;
     }
     const target = this.feeding?.target;
     const speed = clamp(feedProfile.sweep_mps / robot.cfg.drive.maxSpeed, .48, .83);
-    const moving = !loaded && Math.hypot(model.vx, model.vz) > .75 && x < 2.45
-      && x + .68 * model.vx >= midfieldX;
-    const search = loaded
-      ? { x: clamp(x, midfieldX + .22, 1.75), z: Math.sign(z || 1) * 1.90 }
+    const projectedX = x + .68 * model.vx;
+    const moving = !reserving && !loaded && Math.hypot(model.vx, model.vz) > .75
+      && model.vx <= .15 && projectedX >= midfieldX && projectedX <= maxFeedX;
+    const search = reserving
+      ? { x: clamp(x - .82, midfieldX + .30, -.55), z: home.z }
+      : loaded ? { x: clamp(x, midfieldX + .22, maxFeedX), z: Math.sign(z || 1) * 1.90 }
       : { x: -.64, z: Math.abs(z) > 2.45 ? -Math.sign(z) * 1.65 : Math.sign(z || 1) * 2.9 };
-    const travel = target ? collectMotion(robot, target, input, nav, speed)
+    const aim = reserving && Number.isFinite(input.yaw_rad)
+      ? Math.atan2(z - search.z, search.x - x) : null;
+    const travel = target ? collectMotion(robot, target, input, nav, speed, true)
       : moving ? { vx: model.vx, vz: model.vz, omega: model.omega }
-      : motion(robot, search, nav, loaded && !safeToFeed ? .84 : speed);
-    return { kind: 'feed_stockpile', target: target ?? (moving ? null : search), return_lead_s: Math.max(feedProfile.retreat_s, returning),
-      command: { ...travel, intake: true, pass: true, shoot: false } };
+      : motion(robot, search, nav, !reserving && loaded && !safeToFeed ? .84 : speed, aim);
+    return { kind: reserving ? 'collect_return_load' : 'feed_stockpile',
+      target: target ?? (moving ? null : search), return_lead_s: returnLead,
+      command: { ...travel, intake: true, pass: !reserving, shoot: false } };
+  }
+
+  transitionPickup(robot, input, fill) {
+    const trip = this.secondTrip;
+    if (!trip) return null;
+    if (input.phase !== 'auto' && input.phase !== 'transition') {
+      this.secondTrip = null;
+      return null;
+    }
+    const time = input.capture_s, nav = fieldNavigation(input.trench_open);
+    trip.elapsed += clamp(time - trip.seen, 0, .24);
+    trip.seen = time;
+    if (!trip.pickup && robot.pos.x < midfieldX) {
+      if (trip.elapsed < 4.4) {
+        return { kind: 'depart_for_transition', target: trip.target,
+          command: { ...motion(robot, trip.target, nav, .98),
+            intake: Math.abs(trip.target.z) === bump, shoot: false } };
+      }
+      this.secondTrip = null;
+      return null;
+    }
+    if (!trip.pickup) {
+      const target = sweepCandidates(robot, input, nav, false, midfieldX, .20)
+        .find(p => nav.los(robot.pos.x, robot.pos.z, p.x, p.z));
+      const z = clamp(robot.pos.z - .92 * Math.sign(robot.pos.z || trip.target.z), -3.22, 3.22);
+      trip.pickup = target ?? { x: -.65, z, pickup: { x: -.95, z },
+        face: Math.atan2(robot.pos.z - z, -.95 - robot.pos.x) };
+      trip.elapsed = 0;
+      trip.loadReads = 0;
+    }
+    const offRamp = robot.pos.x >= gate + 1.58;
+    trip.loadReads = offRamp && input.observed_hopper_fill >= .57 ? trip.loadReads + 1 : 0;
+    if (trip.loadReads >= 2 || trip.elapsed >= 1.85 || (trip.elapsed >= .62
+        && (fill >= .80 || distance(robot.pos, trip.pickup) < .40))) {
+      this.secondTrip = null;
+      this.returning = { target: homeRoute(robot, true, false), start: time };
+      return null;
+    }
+    return { kind: 'pickup_for_transition', target: trip.pickup,
+      command: { ...collectMotion(robot, trip.pickup, input, nav, .67, true), intake: true, shoot: false } };
   }
 
   openingSweep(robot, input, window, fill) {
@@ -332,6 +411,21 @@ export class SoloPlanner {
       command: { ...motion(robot, target, nav, .54, face), intake: true, shoot: true } };
   }
 
+  lookForHomeFuel(robot, input, nav) {
+    const now = input.capture_s;
+    if (!this.homeSearch || distance(robot.pos, this.homeSearch) < .52 || now >= this.homeSearch.until) {
+      this.homeSearch = {
+        x: clamp(robot.pos.x, -6.85, -5.21),
+        z: robot.pos.z > .45 ? -1.95 : 2.35,
+        until: now + 2.5,
+      };
+    }
+    const target = this.homeSearch;
+    const face = Number.isFinite(input.yaw_rad) ? Math.atan2(robot.pos.z - target.z, target.x - robot.pos.x) : null;
+    return { kind: 'look_for_home_fuel', target,
+      command: { ...motion(robot, target, nav, .64, face), intake: true, shoot: true } };
+  }
+
   choose(robot, model, input) {
     const time = input.capture_s, inside = input.inside_blue_zone === true;
     const active = input.hub_lights.blue === true;
@@ -340,7 +434,10 @@ export class SoloPlanner {
     const capacity = cfg.storage.capacity;
     const fill = Math.max(input.hopper_fill ?? 0, input.remembered_fill ?? 0);
     const load = fill * capacity;
-    if (input.score_timing && inside && load >= 5) {
+    if (this.feed && (input.inside_blue_zone === false || (!active && input.score_timing !== 'grace'))) {
+      this.volley = this.homeSearch = null;
+    }
+    if (input.score_timing && inside && load >= 5 && (!this.volley || time - this.volley.gainAt < 2.8)) {
       return { kind: 'finish_load', target: { x, z }, score_timing: input.score_timing,
         command: { vx: 0, vz: 0, omega: 0, intake: true, shoot: true } };
     }
@@ -351,12 +448,17 @@ export class SoloPlanner {
     const stockpile = this.stockpile(robot, model, input, window, fill);
     if (stockpile) return stockpile;
 
-    if (this.secondTrip && (x >= gate + 1.15 || time >= this.secondTrip.expires)) this.secondTrip = null;
-    if (this.secondTrip) return {
-      kind: 'depart_for_transition', target: this.secondTrip.target,
-      command: { ...motion(robot, this.secondTrip.target, fieldNavigation(input.trench_open), .98),
-        intake: true, shoot: false },
-    };
+    if (this.feed) {
+      const trip = this.transitionPickup(robot, input, fill);
+      if (trip) return trip;
+    } else {
+      if (this.secondTrip && (x >= gate + 1.15 || time >= this.secondTrip.expires)) this.secondTrip = null;
+      if (this.secondTrip) return {
+        kind: 'depart_for_transition', target: this.secondTrip.target,
+        command: { ...motion(robot, this.secondTrip.target, fieldNavigation(input.trench_open), .98),
+          intake: true, shoot: false },
+      };
+    }
     if (this.returning && (inside || time - this.returning.start > 4.3)) this.returning = null;
     const nav = fieldNavigation(input.trench_open);
     const rate = Math.min(.61 * replay.scoring_burst_fuel_per_second, .65 * cfg.shooter.bps);
@@ -403,15 +505,16 @@ export class SoloPlanner {
         this.sweep = null;
         const target = this.returning.target;
         return { kind: 'return_with_load', target, predicted_shots: predictedShots(load, eta, window, rate),
-          command: { ...motion(robot, target, nav, .94), intake: false, shoot: false } };
+          command: { ...motion(robot, target, nav, .94), intake: this.feed && !active && x > midfieldX,
+            shoot: false } };
       }
     }
     if (!inside || !active) {
-      this.sweep = this.volley = null;
+      this.sweep = this.volley = this.homeSearch = null;
       return null;
     }
     const score = input.scores.blue;
-    if (load >= 3) {
+    if (this.feed || load >= 3) {
       this.volley ??= { score, gainAt: time, last: time };
       if (score != null && (this.volley.score == null || score > this.volley.score)) {
         this.volley.score = score;
@@ -421,12 +524,15 @@ export class SoloPlanner {
     } else if (this.volley && time - this.volley.last > .9) {
       this.volley = null;
     }
-    const feeding = load >= 3 && (!this.volley || time - this.volley.gainAt < 2.8
+    // A bright hopper image can be a stationary floor pile. Judge a parked
+    // volley by scoreboard activity, independently of the trench clearance latch.
+    const stalledScoring = this.feed && this.volley && time - this.volley.gainAt >= 2.8;
+    const feeding = load >= 3 && !stalledScoring && (!this.volley || time - this.volley.gainAt < 2.8
       || (input.hopper_fill ?? 0) >= .24);
     if (this.rail && (this.rail.expires < time || distance(robot.pos, this.rail) < .27
         || this.rail.phase !== input.phase)) this.rail = null;
     if (this.feed && !['auto', 'transition'].includes(input.phase) && window.close > 2.3
-        && fill < .48 && (!this.sweep || fill < .15)) {
+        && (fill < .48 || stalledScoring) && (!this.sweep || fill < .15)) {
       const target = this.rail ?? railSweep(robot, input, nav);
       if (target) {
         this.rail ??= { ...target, phase: input.phase, expires: time + 1.7 };
@@ -437,7 +543,9 @@ export class SoloPlanner {
     }
     if (this.sweep && (distance(robot.pos, this.sweep) < .42 || time >= this.sweep.expires)) this.sweep = null;
     if (!this.sweep && (!feeding || fill < .69) && window.close > 1.6) {
-      const target = sweepCandidates(robot, input, nav, true)[0];
+      const options = sweepCandidates(robot, input, nav, true);
+      const target = this.feed ? options.map(p => ({ ...p, model_preference: modelPreference(robot, model, p) }))
+        .sort((a, b) => (b.merit + b.model_preference) - (a.merit + a.model_preference))[0] : options[0];
       if (target?.fuel >= (feeding ? 6 : 4)) this.sweep = { ...target, expires: time + 2.4 };
     }
     if (this.sweep && (!feeding || fill < .82)) {
@@ -454,12 +562,13 @@ export class SoloPlanner {
     }
     const homeSupply = this.collectHomeSupply(robot, input, nav, window);
     if (homeSupply) return homeSupply;
-    if (input.phase === 'auto' && window.close >= 3.5 && window.close <= 11 && load < 7) {
+    if (input.phase === 'auto' && window.close >= 3.5 && window.close <= 11 && (load < 7 || stalledScoring)) {
       const target = departure(robot, input.trench_open);
-      this.secondTrip = { target, expires: time + 2.55 };
+      this.secondTrip = this.feed ? { target, seen: time, elapsed: 0 } : { target, expires: time + 2.55 };
       return { kind: 'depart_for_transition', target,
         command: { ...motion(robot, target, nav, .98), intake: true, shoot: false } };
     }
+    if (stalledScoring && window.close >= .8) return this.lookForHomeFuel(robot, input, nav);
     return null;
   }
 }

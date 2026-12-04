@@ -69,6 +69,8 @@ test('stockpiling uses Space only from a clear, inactive feed lane', () => {
   assert.equal(keyboardCommand(from, shot, towardCenter, { feed: true }).executed.pass, false);
   const crossing = { ...view, velocity_mps: [-3.9, 0] };
   assert.equal(keyboardCommand(robotAt(-2.65, 1.52), shot, crossing, { feed: true }).executed.pass, false);
+  const turning = { ...shot, omega: -4.52 };
+  assert.equal(keyboardCommand(robotAt(.97, -2.57), turning, view, { feed: true }).executed.pass, false);
 });
 
 const gate = Field.hubCenter(BLUE).x;
@@ -301,4 +303,61 @@ test('the solo shooter covers launch lead and closing grace from home', () => {
   assert.ok(lead.reasons.includes('shot_before_open'));
   const outside = planner.command(robot, { ...idle, shoot: true }, view(104.9, 'shift3', 56, false, null, false));
   assert.equal(outside.executed.shoot, false);
+});
+
+test('a false full reading cannot keep an empty scoring volley parked', () => {
+  const planner = new DrivePlanner({ feed: true });
+  const robot = robotAt(-6.116, -1.187);
+  let control;
+  for (let i = 0; i <= 28; i++) {
+    const state = planner.observe(observation(120 + i / 6, .833, robot.pos.x, robot.pos.z, {
+      phase: 'shift4', clock_s: 41, inside_blue_zone: true, high_hopper_fuel: true, scores: { blue: 262, red: 0 },
+      velocity_mps: [0, 0],
+    }));
+    control = planner.command(robot, idle, state);
+    if (i === 0) assert.equal(control.solo_plan.kind, 'finish_load');
+  }
+  assert.equal(control.solo_plan.kind, 'look_for_home_fuel');
+  assert.equal(control.executed.shoot, true);
+  assert.equal(control.executed.intake, true);
+  assert.ok(Math.hypot(control.executed.vx, control.executed.vz) > 1);
+  assert.equal(control.route, null);
+});
+
+test('the last off-shift pickup goes in the hopper instead of into a pass', () => {
+  const planner = new DrivePlanner({ feed: true });
+  const robot = robotAt(-.65, 1.73);
+  const view = (time, clock) => planner.observe(observation(time, .62, robot.pos.x, robot.pos.z, {
+    phase: 'shift3', clock_s: clock, hub_lights: { blue: false, red: true },
+  }));
+  const early = planner.command(robot, idle, view(95, 68));
+  assert.equal(early.executed.pass, true);
+  const reserve = planner.command(robot, idle, view(103, 60));
+  assert.equal(reserve.solo_plan.kind, 'collect_return_load');
+  assert.equal(reserve.executed.pass, false);
+  assert.equal(reserve.executed.intake, true);
+  const back = planner.command(robot, idle, view(105, 58));
+  assert.equal(back.solo_plan.kind, 'return_with_load');
+  assert.equal(back.executed.pass, false);
+});
+
+test('a second AUTO trip reaches midfield before acting on a large hopper reading', () => {
+  const planner = new DrivePlanner({ feed: true });
+  const start = robotAt(-7.13, 1.595);
+  const before = planner.observe(observation(15.8, .01, start.pos.x, start.pos.z, {
+    phase: 'auto', clock_s: 5, inside_blue_zone: true,
+  }));
+  assert.equal(planner.command(start, idle, before).solo_plan.kind, 'depart_for_transition');
+  const ramp = robotAt(-2.887, 1.595);
+  const rising = planner.observe(observation(17.82, .815, ramp.pos.x, ramp.pos.z, {
+    phase: 'auto', clock_s: 3, high_hopper_fuel: true,
+  }));
+  const progress = planner.command(ramp, idle, rising);
+  assert.equal(progress.solo_plan.kind, 'depart_for_transition');
+  assert.ok(progress.executed.vx > 0);
+  const field = robotAt(-1.95, 1.65);
+  const clear = planner.observe(observation(18.4, .05, field.pos.x, field.pos.z, {
+    phase: 'auto', clock_s: 2,
+  }));
+  assert.equal(planner.command(field, idle, clear).solo_plan.kind, 'pickup_for_transition');
 });

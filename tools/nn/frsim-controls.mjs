@@ -112,10 +112,11 @@ export function keyboardCommand(robot, command, input,
   // Keep it released during the crossing, including motion left over from the last press.
   const feedX = x + .42 * Math.min(0, velocity[0], motion.vx);
   const feedZ = z + .42 * (Math.abs(velocity[1]) > Math.abs(motion.vz) ? velocity[1] : motion.vz);
+  const settledTurret = Math.abs(turn * turnRate) <= 3.4 && Math.abs(input.omega_rad_s ?? 0) <= 4.0;
   const pass = command.pass && feed && !escape && /^shift[1-4]$/.test(input.phase)
     && input.hub_lights.blue === false && input.hub_lights.red === true
     && input.inside_blue_zone === false && feedX > edge + .48
-    && z * feedZ > 0 && feedLane(x, z) && feedLane(feedX, feedZ);
+    && settledTurret && z * feedZ > 0 && feedLane(x, z) && feedLane(feedX, feedZ);
   if (command.pass && !pass) reasons.push(feed ? 'feed_window' : 'pass_binding_unavailable');
   const mechanism = [];
   if (command.intake) mechanism.push('f');
