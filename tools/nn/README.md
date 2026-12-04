@@ -884,6 +884,65 @@ the candidate reaches 1,000 personal FUEL.
 python tools/nn/frsim-match.py --screen '0,0,2560,1384' --solo-feed --compare-baseline --rounds 1 --target-fuel 1000 --log runs/frsim-4414-midfield-cycles.jsonl
 ```
 
+#### Experimental full-match expert route
+
+Two completed solo 4414 replays in the 160-second Normal match format
+recorded 1,251 and 1,271 personal FUEL. Their final HUD totals were
+1,266 and 1,282. Both players entered Shift 2 and Shift 4 with roughly
+280 loose FUEL already on Blue carpet and a loaded hopper. They used the
+TRENCH while light, collected through midfield while feeding on closed
+shifts, and used a BUMP on loaded returns. The FRSim v57 selector lists
+4414 at 14.1 ft/s, 14 FUEL/s, and about 115 FUEL of capacity.
+
+`--expert-cycles` tracks the observed six-sample-per-second route from
+the 1,266-point replay. It corrects movement using the current pose and
+field clock, smooths heading with measured turn rate, and keeps the
+v5805 model active for motion adjustments and recovery. Scoring uses
+the observed HUB state. The route uses the demonstrated feed windows
+and stops feeding in time to return with a load. A missed route can
+rejoin through clear space, with the carry-aware planner available for
+recovery. The demonstrated start is at the Blue right TRENCH, about
+`x=-3.74`, `z=+3.41`, with the intake facing midfield. Other starts
+use the carry-aware planner. The two sides of the field place the
+TOWER and DEPOT asymmetrically, which makes mirroring the entire route
+unreliable.
+
+In the initial three paired project-simulator matches from the supported
+side, mean personal FUEL rose from 409.7 to 611.3. The scores were
+334 → 567, 426 → 680, and 469 → 587. All three candidates gave zero
+foul points. Five fresh pairs with seeds 68491–68495 scored
+422.2 → 596.6 mean personal FUEL. The expert controller won every
+pair, with paired personal FUEL gains of 151, 176, 176, 212, and 157.
+Mean FUEL passed rose from 182.2 to 240.0 and mean End Game personal
+FUEL rose from 70.0 to 131.4. These runs used the project geometry and
+physics. The cloud FRSim v57 practice match failed to open its WebGL
+renderer, so live qualification remains pending.
+
+The Windows mode uses an Xbox 360 virtual device from `vgamepad`.
+Install the package and its Windows device support using the
+[vgamepad instructions](https://github.com/yannbouteiller/vgamepad).
+Select the virtual controller in FRSim if another controller is active.
+Use the default sticks and trigger bindings, the camera-relative drive
+frame, and the same Blue 4414 right-TRENCH start for the pair. Arm F8
+once and keep the game focused through the results readback. Focus loss,
+stale capture, and the input timeout neutralize both sticks and triggers.
+The paired comparison uses commit `03824b7`. The report saves the exact
+controller signals, phase timings, and FRSim personal FUEL. A match at
+1,000 triggers the five-match verification automatically.
+
+```powershell
+python tools/nn/frsim-match.py --screen '0,0,2560,1384' --solo-feed --expert-cycles --compare-baseline --rounds 1 --target-fuel 1000 --log runs/frsim-4414-expert-cycles.jsonl
+```
+
+For a paired offline check, run these from the project root with the same
+seed and pose. Add `--hopper-occlusion` to both commands for a vision
+stress case.
+
+```powershell
+node --import ./tools/node-env.mjs tools/nn/frsim-transfer.mjs --benchmark --solo-feed --seed 68491 --start rightTrench --pose=-3.7415,3.414,.2803 --adapter tools/nn/frsim-4414-transfer-heads.json --drive pace
+node --import ./tools/node-env.mjs tools/nn/frsim-transfer.mjs --benchmark --solo-feed --seed 68491 --start rightTrench --pose=-3.7415,3.414,.2803 --adapter tools/nn/frsim-4414-transfer-heads.json --drive analog --expert-cycles
+```
+
 ### Run the driver in the project simulator
 
 To run a trained checkpoint through a full match, start this repository's

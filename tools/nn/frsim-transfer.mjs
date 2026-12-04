@@ -4,11 +4,13 @@ import { parseArgs } from 'node:util';
 import { mulberry32, runGame } from '../headless.mjs';
 import { BLUE, RED, PHYSICS_DT, TIMING } from '../../js/constants.js';
 import { Field } from '../../js/field.js';
+import { ROBOTS } from '../../js/robotConfigs.js';
 import { DECISION_DT, cmdToAction } from '../../js/nn/obs.js';
 import { OpponentAI } from '../../js/opponent.js';
 import { underTrench } from '../../js/nav.js';
 import { decide, liveObservation, loadLivePolicy, seen } from './frsim-live-policy.mjs';
 import { DEFAULT_HEADING_BUDGET, DrivePlanner, FRSIM_HEADING_TURN_RATE } from './frsim-drive-planner.mjs';
+import { ExpertCycles, expertPose } from './frsim-expert-cycles.mjs';
 
 const shiftNames = ['transition', 'shift1', 'shift2', 'shift3', 'shift4', 'endgame'];
 const defaultPolicy = 'js/nn/shared/all-robot-model.json';
@@ -80,14 +82,18 @@ async function main() {
     'active-idle-cost': { type: 'string', default: '.6' },
     'solo-plan': { type: 'boolean' },
     'solo-feed': { type: 'boolean' },
+    'expert-cycles': { type: 'boolean' },
+    fps: { type: 'string', default: '6' },
   } });
   const seed = Number(args.seed), pose = args.pose?.split(',').map(Number);
   const headingBudget = Number(args['heading-budget'] ?? DEFAULT_HEADING_BUDGET);
   const idleCost = Number(args['active-idle-cost']);
+  const fps = Number(args.fps);
   if (!Number.isInteger(seed) || (pose && (pose.length !== 3 || !pose.every(Number.isFinite)))) {
     throw new Error('Expected integer --seed and optional --pose X,Z,YAW');
   }
   if ((!args.benchmark || args.relabel) && !args.out) throw new Error('Pass --out FILE to save one demonstration');
+  if (!Number.isFinite(fps) || fps <= 0 || fps > 1 / PHYSICS_DT) throw new Error('Expected valid capture FPS');
   if (args.relabel && !args.benchmark) throw new Error('--relabel needs --benchmark to collect learner states');
   if (args['hopper-false-full'] && !args.benchmark) throw new Error('--hopper-false-full needs --benchmark');
   if (!Number.isFinite(headingBudget) || headingBudget < 0 || headingBudget > 2
@@ -96,7 +102,11 @@ async function main() {
   }
   if (!['legacy', 'pace', 'analog'].includes(args.drive)) throw new Error('--drive must be legacy, pace or analog');
   const feed = Boolean(args['solo-feed']);
+  const expert = Boolean(args['expert-cycles']);
   const solo = feed || Boolean(args['solo-plan']);
+  if (expert && (!args.benchmark || !feed || args.drive !== 'analog')) {
+    throw new Error('Expert cycles use --benchmark --solo-feed --drive analog');
+  }
   if (solo && (!args.benchmark || args.drive === 'legacy')) {
     throw new Error('Solo planning needs --benchmark with the pace or analog controller');
   }
@@ -107,11 +117,11 @@ async function main() {
   const { policy } = await loadLivePolicy(args.policy, args.adapter);
   const rnd = mulberry32(seed ^ 0x7ab32f4c);
   const rows = [];
-  const interval = args.benchmark ? Math.round((1 / 6) / PHYSICS_DT) : tick;
+  const interval = args.benchmark ? Math.round(1 / (fps * PHYSICS_DT)) : tick;
   const sampleSeconds = interval * PHYSICS_DT;
   const turnKeys = { j: 0, l: 0 };
   const counts = { lateral: 0, turns: 0, shoot: 0, feed: 0, frames: 0 };
-  const planner = args.drive === 'legacy' ? null : new DrivePlanner({
+  const planner = expert ? new ExpertCycles({ speed: ROBOTS['4414'].drive.maxSpeed }) : args.drive === 'legacy' ? null : new DrivePlanner({
     analog: args.drive === 'analog', solo, feed, headingBudget,
   });
   const fuelByPhase = Object.fromEntries(['auto', ...shiftNames].map(shift => [shift, 0]));
@@ -131,6 +141,10 @@ async function main() {
     seed,
     configure(game) {
       if (pose) game.robot.spawn(...pose);
+      else if (expert) {
+        const start = expertPose(0);
+        game.robot.spawn(start.x, start.z, start.yaw);
+      }
       if (args.benchmark) {
         const match = game.match;
         const entered = match.fuelEnteredHub.bind(match);
@@ -239,12 +253,13 @@ async function main() {
   if (args.out) await writeFile(args.out, Buffer.concat(rows));
   if (args.benchmark) {
     console.log(JSON.stringify({ seed, start: args.start, pose, drive: args.drive, hopper_occlusion: Boolean(args['hopper-occlusion']),
-      solo_plan: solo, solo_feed: feed, hopper_false_full: Boolean(args['hopper-false-full']),
+      solo_plan: solo, solo_feed: feed, expert_cycles: expert, hopper_false_full: Boolean(args['hopper-false-full']),
       endgame_heading_dropout: headingDropout, heading_budget_s: headingBudget,
       reward: { robot_fuel: personalFuel, fuel_by_phase: robotFuel, active_drought_s: +activeDrought.toFixed(2),
         idle_cost_per_second: idleCost, foul_points_given: result.blue.foulPtsGiven,
         total: +(personalFuel - idleCost * activeDrought - result.blue.foulPtsGiven).toFixed(3) },
-      phase_start: phaseStart, longest_empty_volley_s: +(longestEmptyVolley / 6).toFixed(2),
+      phase_start: phaseStart, sample_hz: 1 / sampleSeconds,
+      longest_empty_volley_s: +(longestEmptyVolley * sampleSeconds).toFixed(2),
       fuel_by_phase: fuelByPhase, controls: counts, guards,
       traveled_m: +distance.toFixed(1), commanded_still_s: +(stopped / 6).toFixed(1),
       loaded_trench_s: +(loadedTrench / 6).toFixed(1), blue: result.blue, robot: result.robots[0] }));

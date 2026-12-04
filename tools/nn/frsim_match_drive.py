@@ -16,12 +16,38 @@ def game_window_matches(armed, foreground, title):
             and title.casefold() in foreground[1].casefold())
 
 
+class VirtualXbox:
+    def __init__(self):
+        try:
+            import vgamepad
+            self.device = vgamepad.VX360Gamepad()
+        except (ImportError, OSError, AssertionError) as error:
+            raise RuntimeError('Expert cycles need a working vgamepad Xbox 360 device on Windows') from error
+        self.left_bumper = vgamepad.XUSB_BUTTON.XUSB_GAMEPAD_LEFT_SHOULDER
+
+    def apply(self, state):
+        try:
+            self.device.reset()
+            if state is not None:
+                self.device.left_joystick_float(x_value_float=state['right'], y_value_float=state['forward'])
+                self.device.right_joystick_float(x_value_float=-state['turn'], y_value_float=0.)
+                self.device.left_trigger_float(value_float=float(state['intake']))
+                self.device.right_trigger_float(value_float=float(state['score']))
+                if state['outtake']:
+                    self.device.press_button(button=self.left_bumper)
+            self.device.update()
+        except (AssertionError, OSError) as error:
+            raise OSError('Virtual Xbox input update failed') from error
+
+
 class InputLease:
     """Own the pressed keys and release them even if capture or inference stalls."""
 
-    def __init__(self, keyboard, window, title=None):
+    def __init__(self, keyboard, window, title=None, gamepad=None):
         self.keyboard, self.window = keyboard, window
         self.title = title or window[1]
+        self.gamepad = gamepad
+        self.gamepad_state = None
         self.lock = threading.Lock()
         self.done = threading.Event()
         self.pressed = set()
@@ -38,9 +64,12 @@ class InputLease:
         now = time.monotonic()
         for key in self.pressed & self.turn_key_s.keys():
             self.turn_key_s[key] += now - self.turn_updated
+        if self.gamepad_state is not None:
+            turn = self.gamepad_state['turn']
+            self.turn_key_s['j' if turn >= 0 else 'l'] += (now - self.turn_updated) * abs(turn)
         self.turn_updated = now
 
-    def apply(self, wanted):
+    def apply(self, wanted, gamepad=None):
         self.count_turn_keys()
         up = self.pressed - wanted
         down = wanted - self.pressed
@@ -51,6 +80,11 @@ class InputLease:
             # Record attempted presses too, so a partial SendInput failure still gets a key up.
             self.pressed |= down
             self.keyboard.key_events([KEY_CODES[key] for key in sorted(down)], 0)
+        if self.gamepad is not None and gamepad != self.gamepad_state:
+            if gamepad is not None:
+                self.gamepad_state = gamepad
+            self.gamepad.apply(gamepad)
+            self.gamepad_state = gamepad
 
     def watch(self):
         try:
@@ -60,11 +94,11 @@ class InputLease:
                         self.failure = 'focus_lost'
                         break
                     now = time.monotonic()
-                    if self.pressed and now >= self.deadline:
+                    if (self.pressed or self.gamepad_state is not None) and now >= self.deadline:
                         self.apply(set())
                         self.expired = True
-                    elif now >= self.turn_deadline:
-                        self.apply(self.pressed - {'j', 'l'})
+                    elif self.pressed & {'j', 'l'} and now >= self.turn_deadline:
+                        self.apply(self.pressed - {'j', 'l'}, self.gamepad_state)
         except OSError:
             self.failure = 'input_error'
         finally:
@@ -74,7 +108,7 @@ class InputLease:
                 except OSError:
                     self.failure = 'input_release_error'
 
-    def set(self, keys, captured, *, pulse=0., duration=CONTROL_AGE):
+    def set(self, keys, captured, *, pulse=0., duration=CONTROL_AGE, gamepad=None):
         with self.lock:
             if self.failure or self.done.is_set():
                 return False
@@ -85,8 +119,11 @@ class InputLease:
             now = time.monotonic()
             self.deadline = min(captured + CONTROL_AGE, now + duration)
             self.turn_deadline = min(self.deadline, now + pulse)
-            self.apply(set(keys) if now < self.deadline else set())
-            return bool(self.pressed)
+            if now < self.deadline:
+                self.apply(set(keys), gamepad)
+            else:
+                self.apply(set())
+            return bool(self.pressed or self.gamepad_state is not None)
 
     def close(self):
         self.done.set()
@@ -94,7 +131,14 @@ class InputLease:
 
     def keys(self):
         with self.lock:
-            return sorted(self.pressed)
+            keys = self.pressed.copy()
+            pad = self.gamepad_state
+            if pad is not None:
+                for axis, positive, negative in (('forward', 'w', 's'), ('right', 'd', 'a'), ('turn', 'j', 'l')):
+                    if abs(pad[axis]) >= .06:
+                        keys.add(positive if pad[axis] > 0 else negative)
+                keys.update(key for signal, key in (('intake', 'f'), ('score', 'space'), ('outtake', 'o')) if pad[signal])
+            return sorted(keys)
 
     def turn_seconds(self):
         with self.lock:
@@ -108,8 +152,8 @@ class InputLease:
 
 
 class MatchDrive:
-    def __init__(self, keyboard, window, fps, *, solo_feed=False, window_title=None):
-        self.lease = InputLease(keyboard, window, window_title or window[1])
+    def __init__(self, keyboard, window, fps, *, solo_feed=False, window_title=None, gamepad=None):
+        self.lease = InputLease(keyboard, window, window_title or window[1], gamepad)
         self.period = 1 / fps
         self.solo_feed = solo_feed
         self.lost_at = None
@@ -161,11 +205,19 @@ class MatchDrive:
         keys = controls['keys'].copy()
         if (controls.get('solo_plan') or {}).get('flip_camera') and now - self.last_flip >= 1.35:
             self.last_turn = self.turn_residual = 0.
-            if self.lease.set([*keys, 'v'], captured, duration=.08):
+            flip_keys = ['v'] if self.lease.gamepad else [*keys, 'v']
+            if self.lease.set(flip_keys, captured, duration=.08):
                 self.last_flip = now
                 events.append('camera_flip_for_midfield')
             return {'source': 'solo_plan', 'reason': 'look_at_midfield',
                     'guards': controls['reasons'], 'events': events}
+        if self.lease.gamepad is not None:
+            pad = controls.get('gamepad')
+            accepted = self.lease.set([], captured, gamepad=pad)
+            self.last_turn = pad['turn'] if accepted else 0.
+            return {'source': 'solo_plan' if controls.get('solo_plan') else 'checkpoint',
+                    'reason': 'gamepad', 'guards': controls['reasons'], 'events': events,
+                    'gamepad': pad if accepted else None}
         turn = controls['turn']
         if turn * self.turn_residual < 0 or not turn:
             self.turn_residual = 0.

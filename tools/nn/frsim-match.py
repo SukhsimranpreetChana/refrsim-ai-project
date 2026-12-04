@@ -24,7 +24,7 @@ from frsim_capture import HUD_CROP, screen_images
 from frsim_hud import (CONSOLE_FLAGS, HEIGHT, HUB_BADGE_X, WIDTH, badge_light, phase_from_teleop_clock,
                        read_clock, read_phase, read_score, tesseract_executable)
 from frsim_live_vision import LiveVision
-from frsim_match_drive import MatchDrive, game_window_matches
+from frsim_match_drive import MatchDrive, VirtualXbox, game_window_matches
 from frsim_match_report import MatchMetrics, blue_results_anchor, read_score_evidence, results_crop
 from frsim_space_test import KEY_UP, PLAYING_PHASES, VK_F8, WindowsKeyboard
 from frsim_video import crop_arg
@@ -33,7 +33,7 @@ from frsim_video import crop_arg
 ROOT = Path(__file__).resolve().parents[2]
 CHECKPOINT = ROOT / 'js/nn/shared/all-robot-model.json'
 TRANSFER = ROOT / 'tools/nn/frsim-4414-transfer-heads.json'
-LIVE_BASELINE = 'b76b0b51ec84f2f8896c42c01195ecc340cd8afd'
+LIVE_BASELINE = '03824b72160b4489ef81d40f915e16da412ed961'
 PERSONAL_FUEL = 'game_personal_breakdown'
 SIDES = ('blue', 'red')
 END_READBACK_SECONDS = 4.0
@@ -77,12 +77,13 @@ class MatchLog:
 
 
 class LivePolicy:
-    def __init__(self, path, adapter=None, *, solo_plan=False, solo_feed=False, code_root=ROOT):
+    def __init__(self, path, adapter=None, *, solo_plan=False, solo_feed=False, code_root=ROOT, gamepad=None):
         self.path = path
         self.code_root = code_root
         self.adapter = adapter
         self.solo_plan = solo_plan
         self.solo_feed = solo_feed
+        self.gamepad = gamepad
         self.process = None
         self.responses = SimpleQueue()
 
@@ -109,6 +110,8 @@ class LivePolicy:
             command.append('--solo-feed')
         elif self.solo_plan:
             command.append('--solo-plan')
+        if self.gamepad is not None:
+            command.append('--expert-cycles')
         self.process = subprocess.Popen(
             command,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding='utf-8', bufsize=1,
@@ -368,7 +371,7 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
                     continue
                 if driver is None:
                     driver = MatchDrive(keyboard, window, args.fps, solo_feed=args.solo_feed,
-                                        window_title=args.window_title)
+                                        window_title=args.window_title, gamepad=getattr(policy, 'gamepad', None))
                 network = None
                 if phase in PLAYING_PHASES and row['position_x_m'] is not None:
                     network = policy.decide(row)
@@ -474,7 +477,8 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
 
 def log_policy(args, policy, log, **settings):
     log.emit('session', robot='4414', alliance='blue', game_build=args.game_build, **policy.metadata,
-             drive_controller='carry_aware_keyboard', drive_frame=args.drive_frame, restricted_outputs=['pass'],
+             drive_controller='expert_cycle_gamepad' if getattr(policy, 'gamepad', None) is not None else 'carry_aware_keyboard',
+             drive_frame=args.drive_frame, restricted_outputs=['pass'],
              planned_space_feed=args.solo_feed, **settings)
 
 
@@ -562,7 +566,7 @@ def paired_deltas(results):
     return {key: round(b[key] - a[key], 2) for key in a if a[key] is not None and b[key] is not None}
 
 
-def run_batch(args, adapter, keyboard, log, baseline_root):
+def run_batch(args, adapter, keyboard, log, baseline_root, gamepad=None):
     order = [('baseline', False)] if baseline_root else []
     order.extend([('candidate', False)] * args.rounds)
     target = args.target_fuel
@@ -583,7 +587,7 @@ def run_batch(args, adapter, keyboard, log, baseline_root):
             source = baseline_root if baseline else ROOT
             checkpoint = source / CHECKPOINT.relative_to(ROOT) if baseline else args.policy
             heads = source / TRANSFER.relative_to(ROOT) if baseline else adapter
-            with LivePolicy(checkpoint, heads, solo_feed=True, code_root=source) as policy:
+            with LivePolicy(checkpoint, heads, solo_feed=True, code_root=source, gamepad=None if baseline else gamepad) as policy:
                 revision = LIVE_BASELINE if baseline else saved
                 log_policy(args, policy, log, group=kind, commit=revision, field_markings=True)
                 if window:
@@ -620,6 +624,8 @@ def run_batch(args, adapter, keyboard, log, baseline_root):
             result['midfield_refill_frames'] = {name: count for name, count in fallback_counts.items()
                                                if name.endswith('_midfield_refill')}
             result['midfield_camera_flips'] = fallback_counts.get('camera_flip_for_midfield', 0)
+            result['expert_cycle_frames'] = {name: count for name, count in fallback_counts.items()
+                                             if name.startswith('expert_')}
             result.update(round=log.round_number, group=kind, same_setup=comparable)
             result['weights'] = {'commit': revision, 'checkpoint_sha256': policy.metadata['sha256'],
                                  'transfer': policy.metadata['transfer'], 'version': policy.metadata['version']}
@@ -680,6 +686,8 @@ def main():
     parser.add_argument('--solo-plan', action='store_true', help='use the replay-informed 4414 scoring planner')
     parser.add_argument('--solo-feed', action='store_true',
                         help='stockpile in a Blue 4414 solo match where Space feeds outside the zone')
+    parser.add_argument('--expert-cycles', action='store_true',
+                        help='track a 4414 solo expert route with a virtual Xbox controller')
     parser.add_argument('--game-build', default=None, help='FRSim build shown in the game menu, for the log')
     parser.add_argument('--drive-frame', choices=('camera', 'robot'), default='camera')
     parser.add_argument('--log', type=Path, default=Path('runs/frsim-4414-full-match.jsonl'),
@@ -702,6 +710,8 @@ def main():
         parser.error('Tesseract is required for live scoreboard observations')
     if args.base_policy and args.adapter:
         parser.error('--base-policy and --adapter are mutually exclusive')
+    if args.expert_cycles and not args.solo_feed:
+        parser.error('--expert-cycles requires --solo-feed')
     batch = args.rounds > 1 or args.compare_baseline
     if args.rounds < 1 or args.target_fuel < 1 or (batch and not args.solo_feed):
         parser.error('use positive rounds and target FUEL, with --solo-feed for a private solo batch')
@@ -710,6 +720,10 @@ def main():
     adapter = args.adapter
     if not args.base_policy and adapter is None and args.policy.resolve() == CHECKPOINT:
         adapter = TRANSFER
+    try:
+        gamepad = VirtualXbox() if args.expert_cycles else None
+    except RuntimeError as error:
+        parser.error(str(error))
     args.log.parent.mkdir(parents=True, exist_ok=True)
     with args.log.open('x' if batch else 'w', encoding='utf-8', newline='\n') as file:
         log = MatchLog(file)
@@ -718,8 +732,8 @@ def main():
             if batch:
                 with TemporaryDirectory(prefix='.frsim-batch-', dir=ROOT) as staging:
                     baseline_root = archived_baseline(Path(staging)) if args.compare_baseline else None
-                    return run_batch(args, adapter, keyboard, log, baseline_root)
-            with LivePolicy(args.policy, adapter, solo_plan=args.solo_plan, solo_feed=args.solo_feed) as policy:
+                    return run_batch(args, adapter, keyboard, log, baseline_root, gamepad)
+            with LivePolicy(args.policy, adapter, solo_plan=args.solo_plan, solo_feed=args.solo_feed, gamepad=gamepad) as policy:
                 log_policy(args, policy, log)
                 result, _ = run_match(args, keyboard, policy, log)
                 return result['reason']

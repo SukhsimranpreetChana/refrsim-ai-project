@@ -32,7 +32,8 @@ export function feedLane(x, z) {
 }
 
 export function keyboardCommand(robot, command, input,
-  { escape = 0, analog = false, feed = false, keepHome = false, scoreTiming = null, keyboardTurnRate } = {}) {
+  { escape = 0, analog = false, feed = false, keepHome = false, scoreTiming = null, keyboardTurnRate,
+    routeClear = false } = {}) {
   const { x, z } = robot.pos;
   const speed = robot.cfg.drive.maxSpeed;
   const velocity = input.velocity_mps ?? [0, 0];
@@ -44,7 +45,7 @@ export function keyboardCommand(robot, command, input,
   let vx = command.vx, vz = command.vz;
   const wantsMove = Math.hypot(vx, vz) > .15;
   const nearClear = nav.free(x, z), outsideSafe = !nearClear && wantsMove;
-  if (outsideSafe && !escape) {
+  if (outsideSafe && !escape && !routeClear) {
     const target = nav.center(nav.nearestFree(nav.cell(x, z)));
     const d = Math.hypot(target.x - x, target.z - z);
     if (d > .02) {
@@ -53,7 +54,7 @@ export function keyboardCommand(robot, command, input,
       vz = step * (target.z - z) / d;
       reasons.push('get_clear_of_obstacle');
     }
-  } else if (wantsMove && !escape && !nav.los(x, z, x + .36 * vx, z + .36 * vz)) {
+  } else if (wantsMove && !escape && !routeClear && !nav.los(x, z, x + .36 * vx, z + .36 * vz)) {
     const path = nav.plan(x, z, clamp(x + .80 * vx, -HALF_L + .48, HALF_L - .48),
       clamp(z + .80 * vz, -HALF_W + .48, HALF_W - .48));
     const point = path.find(p => Math.hypot(p.x - x, p.z - z) > .22) ?? path.at(-1);
@@ -72,7 +73,8 @@ export function keyboardCommand(robot, command, input,
   let cost = vx * vx + vz * vz;
   const edge = blueBumperEdge(input.yaw_rad);
   const staysHome = (u, tx) => !keepHome || u <= 0 || tx < edge - .23;
-  if (analog && wantsMove && nearClear && staysHome(vx, x + .38 * vx) && nav.los(x, z, x + .38 * vx, z + .38 * vz)) {
+  if (analog && wantsMove && staysHome(vx, x + .38 * vx)
+      && (routeClear || (nearClear && nav.los(x, z, x + .38 * vx, z + .38 * vz)))) {
     motion = { keys: ['analog'], vx, vz };
   } else if (axes && wantsMove && Math.hypot(...axes) > .2) {
     const norm = Math.hypot(...axes), fx = axes[0] / norm, fz = axes[1] / norm;

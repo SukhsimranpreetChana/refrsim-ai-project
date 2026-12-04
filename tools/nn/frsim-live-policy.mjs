@@ -10,6 +10,7 @@ import { ACT_BIN, FUEL_OBS_GRID, OBS_LAYOUT, actionToCmd, buildObs } from '../..
 import { Policy } from '../../js/nn/policy.js';
 import { keyboardCommand } from './frsim-controls.mjs';
 import { DrivePlanner } from './frsim-drive-planner.mjs';
+import { ExpertCycles, expertRouteSource } from './frsim-expert-cycles.mjs';
 
 const phases = ['transition', 'shift1', 'shift2', 'shift3', 'shift4', 'endgame'];
 const ends = [130, 105, 80, 55, 30, 0];
@@ -152,12 +153,15 @@ export async function loadLivePolicy(path, adapter) {
 
 async function main() {
   const files = process.argv.slice(2);
+  const expert = files.at(-1) === '--expert-cycles';
+  if (expert) files.pop();
   const feed = files.at(-1) === '--solo-feed';
   const solo = feed || files.at(-1) === '--solo-plan';
   if (solo) files.pop();
   const { policy, metadata } = await loadLivePolicy(files[0], files[1]);
-  const planner = new DrivePlanner({ solo, feed });
-  console.log(JSON.stringify({ ...metadata, solo_plan: solo, solo_feed: feed }));
+  const planner = expert ? new ExpertCycles() : new DrivePlanner({ solo, feed });
+  console.log(JSON.stringify({ ...metadata, solo_plan: solo, solo_feed: feed,
+    expert_route: expert ? expertRouteSource : null }));
   const lines = createInterface({ input: process.stdin });
   for await (const line of lines) {
     if (line.trim()) console.log(JSON.stringify(decide(JSON.parse(line), policy, planner)));

@@ -6,6 +6,7 @@ import { towerRect } from '../../js/nav.js';
 import { ROBOTS } from '../../js/robotConfigs.js';
 import { fieldNavigation, keyboardCommand } from './frsim-controls.mjs';
 import { DrivePlanner } from './frsim-drive-planner.mjs';
+import { ExpertCycles, expertPose } from './frsim-expert-cycles.mjs';
 import { SoloPlanner, scoringWindow } from './frsim-solo-planner.mjs';
 
 const cfg = ROBOTS['4414'];
@@ -78,6 +79,50 @@ const trenchZ = 3.38;
 const observation = (time, fill, x, z, extra) => ({
   ...vision([1, -.5, 0]), capture_s: time, hopper_fill: fill, position_x_m: x, position_z_m: z,
   phase: 'shift2', clock_s: 90, scores: { blue: 10 }, score_age_s: 0, fuel: [], ...extra,
+});
+
+test('the expert route commands continuous progress from its supported start', () => {
+  const planner = new ExpertCycles();
+  const position = expertPose(0);
+  const robot = { ...robotAt(position.x, position.z), yaw: position.yaw };
+  const decideAt = time => planner.command(robot, idle, planner.observe(observation(time, .07,
+    position.x, position.z, { phase: 'auto', clock_s: 20, yaw_rad: position.yaw, inside_blue_zone: true })));
+  assert.equal(decideAt(0).solo_plan.target.z, position.z);
+  const second = decideAt(.20);
+  assert.equal(second.solo_plan.kind, 'expert_cycle');
+  assert.equal(second.solo_plan.reference_time_s, .20);
+  assert.ok(second.gamepad.forward > 0);
+  assert.ok(Math.abs(second.gamepad.turn) <= 1);
+});
+
+test('the expert route falls back at the opposite trench start', () => {
+  const planner = new ExpertCycles();
+  const start = expertPose(0);
+  const robot = robotAt(start.x, -start.z);
+  const state = planner.observe(observation(0, .08, robot.pos.x, robot.pos.z, { phase: 'auto', clock_s: 20 }));
+  const result = planner.command(robot, idle, state);
+  assert.ok(result.reasons.includes('expert_start_mismatch'));
+  assert.notEqual(result.solo_plan?.kind, 'expert_cycle');
+});
+
+test('an expert feed corridor uses the right trigger only in the observed inactive window', () => {
+  const planner = new ExpertCycles();
+  const start = expertPose(0);
+  const initial = planner.observe(observation(-38, .08, start.x, start.z, { phase: 'auto', clock_s: 20 }));
+  planner.command(robotAt(start.x, start.z), idle, initial);
+  const position = expertPose(38);
+  const robot = { ...robotAt(position.x, position.z), yaw: position.yaw };
+  const feed = observation(0, .5, position.x, position.z, {
+    phase: 'shift1', clock_s: 125, yaw_rad: position.yaw, inside_blue_zone: false,
+    hub_lights: { blue: false, red: true },
+  });
+  const sending = planner.command(robot, idle, planner.observe(feed));
+  assert.equal(sending.gamepad.score, true);
+  assert.equal(sending.executed.pass, true);
+  const active = { ...feed, hub_lights: { blue: true, red: false } };
+  const waiting = planner.command(robot, idle, planner.observe(active));
+  assert.equal(waiting.gamepad.score, false);
+  assert.equal(waiting.executed.pass, false);
 });
 
 test('a false low hopper read cannot send a carrying robot into the trench', () => {
