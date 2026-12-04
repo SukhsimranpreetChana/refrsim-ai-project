@@ -115,7 +115,8 @@ export function decide(input, policy, planner = null) {
   const controls = planner ? planner.command(robot, cmd, state) : keyboardCommand(robot, cmd, state);
   const load = planner ? { estimate: state.remembered_fill, policyFill: state.hopper_fill,
     carrying: state.carrying_fuel, trenchOpen: state.trench_open } : null;
-  return { action, probabilities, cmd, imputed, load, controls };
+  const heading = state.pickup_heading ?? { yaw_rad: state.yaw_rad, source: state.yaw_source };
+  return { action, probabilities, cmd, imputed, load, heading, controls };
 }
 
 export async function loadLivePolicy(path, adapter) {

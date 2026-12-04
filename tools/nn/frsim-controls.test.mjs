@@ -431,3 +431,31 @@ test('an End Game refill requires time to return and a recent HUD score', () => 
     }
   }
 });
+
+test('measured turn holds preserve an anchored heading during End Game collection', () => {
+  const planner = new DrivePlanner({ feed: true });
+  const robot = robotAt(-6, .8);
+  const track = {
+    phase: 'endgame', clock_s: 19, inside_blue_zone: true, position_source: 'field_tags',
+    fuel: Array.from({ length: 16 }, (_, i) => [-6.64 + (i % 4) * .12, 1.95 + Math.floor(i / 4) * .12]),
+  };
+  planner.observe(observation(0, .08, robot.pos.x, robot.pos.z, {
+    ...track, yaw_rad: 0, yaw_source: 'rear_rail', turn_key_s: { j: 1, l: 2 },
+  }));
+  const hidden = observation(5, .08, robot.pos.x, robot.pos.z, {
+    ...track, yaw_rad: null, yaw_source: 'unknown', turn_key_s: { j: 1.25, l: 2.1 },
+  });
+  const recovered = planner.observe(hidden);
+  assert.equal(recovered.yaw_rad, null);
+  assert.equal(recovered.pickup_heading.source, 'turn_key_estimate');
+  assert.ok(Math.abs(recovered.pickup_heading.yaw_rad - .27) < 1e-9);
+  const output = planner.command(robot, idle, recovered);
+  assert.ok(Math.abs(output.turn) > .15);
+  assert.equal(output.executed.intake, true);
+  assert.ok(output.reasons.includes('turn_at_visible_pickup'));
+
+  const exhausted = planner.observe({ ...hidden, capture_s: 6, turn_key_s: { j: 3.1, l: 2.1 } });
+  assert.equal(exhausted.pickup_heading, undefined);
+  planner.observe({ ...hidden, capture_s: 7, inside_blue_zone: false });
+  assert.equal(planner.observe({ ...hidden, capture_s: 8 }).pickup_heading, undefined);
+});

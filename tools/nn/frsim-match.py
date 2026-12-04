@@ -30,7 +30,7 @@ from frsim_video import crop_arg
 ROOT = Path(__file__).resolve().parents[2]
 CHECKPOINT = ROOT / 'js/nn/shared/all-robot-model.json'
 TRANSFER = ROOT / 'tools/nn/frsim-4414-transfer-heads.json'
-LIVE_BASELINE = '5e55b13590a4d92819b294547e8528195657ee4d'
+LIVE_BASELINE = '64c7b7b752885461d18517b75aa4598d341cc30f'
 PERSONAL_FUEL = 'game_personal_breakdown'
 SIDES = ('blue', 'red')
 END_READBACK_SECONDS = 4.0
@@ -55,7 +55,8 @@ class MatchLog:
                 guards = tuple(action.get('events', []))
                 controls = (fields['proposal'] or {}).get('controls', {})
                 plan = (controls.get('solo_plan') or {}).get('kind')
-                sample = (self.round_number, phase, action['source'], action['reason'], plan)
+                pickup_turn = 'turn_at_visible_pickup' in controls.get('reasons', ())
+                sample = (self.round_number, phase, action['source'], action['reason'], plan, pickup_turn)
                 capture_s = fields['capture_s']
                 if not guards and self.last_sample and self.last_sample[0] == sample:
                     if capture_s - self.last_sample[1] < 1.2:
@@ -209,8 +210,7 @@ class LiveHud:
 
 def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
     pose = LiveVision()
-    driver = MatchDrive(keyboard, window, args.fps, solo_feed=args.solo_feed,
-                        window_title=args.window_title) if window else None
+    driver = None
     f8_down = keyboard.key_down(VK_F8) if window else False
     metrics = MatchMetrics()
     armed_at = 0. if window else None
@@ -219,10 +219,12 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
     first_results_frame = None
     results_at = None
     readback_focus_lost = False
+    pregame_focus_lost_at = None
     resetting = window is not None
     requested_breakdown = False
     retried_restart = False
     captured = 0.
+    turn_keys = None
     ending = None
     finish = 'capture_timeout'
     reason_detail = None
@@ -232,8 +234,9 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
     fallbacks = Counter()
 
     def on_capture(_, stamp):
-        nonlocal captured
+        nonlocal captured, turn_keys
         captured = stamp
+        turn_keys = driver.turn_seconds() if driver else None
 
     if not window:
         print('Focus FRSim and hold F8 once to arm. Start the prepared practice match.', file=sys.stderr, flush=True)
@@ -247,8 +250,6 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
                 if window is None:
                     if pressed and foreground and args.window_title.casefold() in foreground[1].casefold():
                         window = foreground
-                        driver = MatchDrive(keyboard, window, args.fps, solo_feed=args.solo_feed,
-                                            window_title=args.window_title)
                         armed_at = timestamp
                         log.emit('armed', capture_s=round(timestamp, 3), window=foreground[1])
                         print('Armed. Waiting for a playable HUD and field localization.', file=sys.stderr, flush=True)
@@ -257,6 +258,16 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
                     finish = 'disarmed'
                     break
                 if not game_window_matches(window, foreground, args.window_title):
+                    if fresh and not played:
+                        if pregame_focus_lost_at is None:
+                            pregame_focus_lost_at = timestamp
+                            log.emit('pregame_focus_wait', capture_s=round(timestamp, 3),
+                                     same_window=foreground is not None and foreground[0] == window[0])
+                            print('Waiting for FRSim focus before starting the match.', file=sys.stderr, flush=True)
+                        if timestamp - pregame_focus_lost_at >= BATCH_FOCUS_WAIT:
+                            finish = 'focus_lost_before_start'
+                            break
+                        continue
                     if not readback_focus_lost:
                         log.emit('focus_lost', capture_s=round(timestamp, 3), after_match=ending is not None,
                                  same_window=foreground is not None and foreground[0] == window[0])
@@ -268,6 +279,19 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
                     if elapsed >= RESULTS_WAIT_SECONDS or (elapsed >= END_READBACK_SECONDS and terminal_frame is not None):
                         finish = 'match_end'
                         break
+                    continue
+                if pregame_focus_lost_at is not None:
+                    pregame_focus_lost_at = None
+                    start_state = None
+                    board, pose = LiveHud(pool), LiveVision()
+                    armed_at = timestamp
+                    retried_restart = False
+                    log.emit('pregame_focus_recovered', capture_s=round(timestamp, 3))
+                    if resetting:
+                        stopped = restart_game(args, keyboard, window)
+                        if stopped:
+                            finish = stopped
+                            break
                     continue
                 if readback_focus_lost:
                     readback_focus_lost = False
@@ -303,8 +327,8 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
                         break
                     continue
 
-                row = pose.observe(frame, timestamp, turn=driver.last_turn) | state | {
-                    'drive_frame': args.drive_frame, 'capture_s': timestamp,
+                row = pose.observe(frame, timestamp, turn=driver.last_turn if driver else 0.) | state | {
+                    'drive_frame': args.drive_frame, 'capture_s': timestamp, 'turn_key_s': turn_keys,
                 }
                 if start_state is None and phase == 'auto' and (row['clock_s'] or 0) >= 17 and row['position_x_m'] is not None:
                     start_state = {key: row[key] for key in ('capture_s', 'clock_s', 'position_x_m', 'position_z_m', 'yaw_rad', 'scores')}
@@ -334,14 +358,20 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
                             finish = stopped
                             break
                 played |= phase in PLAYING_PHASES and (not fresh or start_state is not None)
+                if not played:
+                    continue
+                if driver is None:
+                    driver = MatchDrive(keyboard, window, args.fps, solo_feed=args.solo_feed,
+                                        window_title=args.window_title)
                 network = None
-                if played and phase in PLAYING_PHASES and row['position_x_m'] is not None:
+                if phase in PLAYING_PHASES and row['position_x_m'] is not None:
                     network = policy.decide(row)
                     proposals += 1
                 row['frame_age_ms'] = round((time.monotonic() - captured) * 1000)
                 action = driver.observe(row, network, captured)
                 keys = driver.keys()
-                metrics.observe(row, keys, network['controls']['executed'] if network else {})
+                metrics.observe(row, keys, network['controls']['executed'] if network else {},
+                                network.get('heading') if network else None)
                 if action['source'] in executed:
                     counts = executed[action['source']]
                     if set(keys) & set('wasd'):
@@ -494,11 +524,14 @@ def paired_deltas(results):
 
     def measurements(round_result):
         shift4 = round_result['shift4_timing'] or {}
+        endgame = round_result['endgame_timing'] or {}
         personal = round_result['personal_score'] or {}
         return {
             'total_points': round_result['final_score']['blue'], 'personal_fuel': round_result['fuel_points'],
             'shift4_fuel': personal.get('fuel_by_period', {}).get('shift4'),
             'endgame_fuel': personal.get('fuel_by_period', {}).get('endgame'),
+            'endgame_turn_key_s': endgame.get('turn_key_s'),
+            'endgame_heading_from_turn_keys_s': endgame.get('heading_from_turn_keys_s'),
             **{key: shift4.get(key) for key in ('score_trigger_after_observed_open_s', 'home_to_score_trigger_s',
                                                 'trigger_to_first_credit_seen_s', 'trigger_to_moving_intake_s')},
         }
@@ -551,7 +584,9 @@ def run_batch(args, adapter, keyboard, log, baseline_root):
             phases = outcome['telemetry']['phases']
             result['shift4_timing'] = phases.get('shift4')
             result['endgame_timing'] = phases.get('endgame')
-            result['endgame_refill_frames'] = {name: count for name, count in outcome.get('scripted_fallbacks', {}).items()
+            fallback_counts = outcome.get('scripted_fallbacks', {})
+            result['estimated_pickup_turn_frames'] = fallback_counts.get('turn_at_visible_pickup', 0)
+            result['endgame_refill_frames'] = {name: count for name, count in fallback_counts.items()
                                               if name.endswith('_endgame_refill')}
             result.update(round=log.round_number, group=kind, same_setup=comparable)
             result['weights'] = {'commit': revision, 'checkpoint_sha256': policy.metadata['sha256'],

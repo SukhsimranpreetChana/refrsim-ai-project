@@ -9,6 +9,9 @@ const wallX = [BLUE, RED].map(side => Field.hubCenter(side).x);
 const bumpZ = HUB.size / 2 + BUMP.width / 2;
 const span = TRENCH.depth / 2 + .43 + .23;
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const keyboardTurnRate = 4.8;
+export const FRSIM_HEADING_TURN_RATE = 1.8;
+export const DEFAULT_HEADING_BUDGET = .92;
 
 class HopperMemory {
   constructor() {
@@ -105,6 +108,21 @@ function toward(x, z, target, speed) {
   return { vx: gain * dx, vz: gain * dz };
 }
 
+function turnForPickup(robot, input, plan) {
+  const heading = input.pickup_heading;
+  if (!heading || input.high_hopper_fuel || (input.observed_hopper_fill ?? 1) > .20
+      || !['sweep_alliance_zone', 'sweep_home_rail', 'collect_home_supply'].includes(plan?.kind)
+      || (plan.expected_fuel ?? 0) < 6) return null;
+  const target = plan.target.pickup ?? plan.target;
+  const dx = target.x - robot.pos.x, dz = target.z - robot.pos.z;
+  const range = Math.hypot(dx, dz);
+  if (range < .30 || range > 1.5) return null;
+  const face = (plan.target.pickup && range > .62 ? null : plan.target.face) ?? Math.atan2(-dz, dx);
+  const delta = face - heading.yaw_rad;
+  const error = Math.atan2(Math.sin(delta), Math.cos(delta));
+  return Math.abs(error) >= .55 ? clamp(4.4 * error, -3.2, 3.2) : null;
+}
+
 function pickCrossing(x, z, gate, nav, projectedZ, avoidZ) {
   const side = Math.sign(x - gate);
   const nearX = gate + side * span;
@@ -159,7 +177,7 @@ function clearOfBlockage(x, z, proposal, input, nav) {
 }
 
 export class DrivePlanner {
-  constructor({ analog = false, solo = false, feed = false } = {}) {
+  constructor({ analog = false, solo = false, feed = false, headingBudget = DEFAULT_HEADING_BUDGET } = {}) {
     this.analog = analog;
     this.solo = solo || feed ? new SoloPlanner({ feed }) : null;
     this.load = new HopperMemory();
@@ -174,6 +192,35 @@ export class DrivePlanner {
     this.volley = null;
     this.refill = null;
     this.unstick = null;
+    this.headingAnchor = null;
+    this.headingBudget = headingBudget;
+  }
+
+  estimateHeading(input, time) {
+    const keys = input.turn_key_s;
+    if (!this.solo?.feed || !this.headingBudget || input.drive_frame === 'robot' || !keys) return input;
+    const atHome = input.inside_blue_zone === true && input.position_x_m < Field.allianceLineX(BLUE) - .20
+      && (input.position_source === 'field_tags' || input.position_source === 'tracked_tag');
+    if (!atHome || !Number.isFinite(keys.j) || !Number.isFinite(keys.l)) {
+      this.headingAnchor = null;
+      return input;
+    }
+    if (Number.isFinite(input.yaw_rad)) {
+      // Vision's brief turn estimate is still tied to a marker seen within 1.6 s.
+      const priorAge = input.yaw_source === 'turn_estimate' ? 1.6 : 0;
+      this.headingAnchor = { time: time - priorAge, yaw: input.yaw_rad, keys };
+    }
+    const anchor = this.headingAnchor;
+    if (!anchor || input.phase !== 'endgame' || Number.isFinite(input.yaw_rad)) return input;
+    const left = keys.j - anchor.keys.j, right = keys.l - anchor.keys.l;
+    const age = time - anchor.time;
+    // Small, measured turns on flat home carpet can keep a visually anchored
+    // heading usable while 4414's rail is hidden. Crossings clear the anchor.
+    if (age > 22 || left < 0 || right < 0 || left + right > this.headingBudget) return input;
+    const projected = anchor.yaw + FRSIM_HEADING_TURN_RATE * (left - right);
+    const pickup_heading = { yaw_rad: Math.atan2(Math.sin(projected), Math.cos(projected)),
+      source: 'turn_key_estimate', age_s: age };
+    return { ...input, pickup_heading };
   }
 
   observe(input) {
@@ -185,6 +232,7 @@ export class DrivePlanner {
       this.crossing = this.progress = this.unstick = this.previous = null;
       if (gap > 1.5) this.bumpRetry = null;
     }
+    input = this.estimateHeading(input, time);
     const load = this.load.update({ ...input, capture_s: time }, this.previous, dt);
     return { ...input, capture_s: time,
       observed_hopper_fill: input.hopper_fill,
@@ -240,6 +288,8 @@ export class DrivePlanner {
     const scoreTiming = this.solo?.scoreTiming(robot, input) ?? null;
     if (scoreTiming) input = { ...input, score_timing: scoreTiming };
     const soloPlan = this.solo?.choose(robot, proposal, input);
+    const pickupTurn = turnForPickup(robot, input, soloPlan);
+    if (pickupTurn != null) soloPlan.command.omega = pickupTurn;
     if (soloPlan) proposal = { ...proposal, pass: false, outtake: false, ...soloPlan.command };
     const destination = soloPlan?.target;
     const keepHome = Boolean(this.solo?.feed && input.inside_blue_zone && soloPlan?.command.shoot);
@@ -338,7 +388,7 @@ export class DrivePlanner {
     }
     const options = { escape: this.escape?.side, analog: this.analog,
       feed: soloPlan?.kind === 'feed_stockpile', keepHome, scoreTiming,
-      keyboardTurnRate: this.solo?.feed && !this.analog ? 4.8 : undefined };
+      keyboardTurnRate: this.solo?.feed && !this.analog ? keyboardTurnRate : undefined };
     let control = keyboardCommand(robot, goal, input, options);
     if (this.unstick && (time >= this.unstick.until || Math.hypot(this.unstick.x - x, this.unstick.z - z) < .40)) {
       this.unstick = null;
@@ -361,6 +411,7 @@ export class DrivePlanner {
         }
       }
     }
+    if (pickupTurn != null && control.turn) reasons.push('turn_at_visible_pickup');
     this.previous = control.executed;
     return { ...control, solo_plan: soloPlan ?? null, score_timing: scoreTiming, reasons: [...reasons, ...control.reasons], route: this.crossing ? {
       lane_z_m: this.crossing.z, crossing_x_m: this.crossing.gate, type: 'bump',

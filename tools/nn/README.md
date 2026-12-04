@@ -699,19 +699,59 @@ paired matches at seeds 65101–65106 and two false-full regressions at
 65201–65202 reproduced their previous scores. The new refill was
 unneeded on those full-match trajectories.
 
+#### End Game rotation and scoring reward
+
+The next live batch completed its baseline with 431 robot FUEL and
+36 in End Game. It held Score for about 30 seconds in End Game. The
+candidate lost focus before its first AUTO observation, so the
+refill's live result is pending.
+
+The rail tracker lost chassis heading in 22 of 28 logged End Game
+decision frames on the completed run. The controller now estimates
+the angle from its last usable visual heading and the actual time
+it held J and L. It uses this estimate only to turn the intake
+toward nearby visible FUEL when its hopper reads low on tracked
+home carpet in End Game. The estimate expires after 22 seconds
+or 0.92 cumulative seconds of turn input since its anchor.
+The collector keeps its target while aiming the intake.
+With 5 seconds left on the recorded run, the robot approached a
+wall pickup with nine detections. Replaying that pickup changed
+its empty turn request to a right turn.
+
+The full training pipeline already rewards score margin and wins.
+The FRSim transfer benchmark now has a separate solo reward for
+comparing controller settings. It adds one per credited robot FUEL
+and deducts 0.6 per second after 2.5 seconds of active Teleop with
+neither a credited shot nor a pickup. It also deducts foul points
+given away. Use `--active-idle-cost` to adjust the time penalty.
+
+The first search compared turn limits of 0, 0.55, 0.92 and 1.35
+seconds on seeds 67101–67104. Using estimated heading throughout
+the planner scored 7.25 fewer robot FUEL on the next four seeds.
+Restricting the estimate to nearby intake turns gained 4.25 FUEL
+and about 5.6 reward on the same four regression cases. On four
+fresh dropout tests at seeds 67301–67304, the revised controller
+improved End Game FUEL in three of four matches. The mean rose
+from 23.50 to 24.25, and the mean active time without progress
+fell from 14.62 to 11.62 seconds. These are project-simulator
+results. This tuning changes the controller over the trained
+checkpoint.
+
 Prepare a Blue 4414 Singleplayer Normal match at the same start and
-arm once with F8. The pair starts with `5e55b13`, using the same
-checkpoint and the same screen and input pipeline for both versions.
-The runner releases keys on focus loss and waits for the original
-game window between matches.
+arm once with F8. The pair starts with `64c7b7b` to compare the new
+rotation against the previous refill controller. It waits for the
+game if focus briefly changes before AUTO and restarts the
+unplayed round when the original window returns. During a match,
+loss of focus releases all held keys and ends that run.
 
 ```powershell
-python tools/nn/frsim-match.py --screen '0,0,2560,1384' --solo-feed --compare-baseline --rounds 1 --target-fuel 1000 --log runs/frsim-4414-endgame-refill.jsonl
+python tools/nn/frsim-match.py --screen '0,0,2560,1384' --solo-feed --compare-baseline --rounds 1 --target-fuel 1000 --log runs/frsim-4414-endgame-turn.jsonl
 ```
 
-The single log includes Shift 4 and End Game timing, refill actions,
-and the FUEL breakdown. The capture holds onto verified results
-frames during the post-match readback. The results distinguish
+The single log includes Shift 4 and End Game timing, turn key time,
+estimated pickup turns, refill actions, and the FUEL breakdown.
+The capture holds onto verified results frames during the post-match
+readback. The results distinguish
 personal FUEL, alliance FUEL, and alliance total. A candidate with
 1,000 confirmed personal FUEL qualifies for five fresh matches.
 At least four of those five need at least 1,000 personal FUEL to

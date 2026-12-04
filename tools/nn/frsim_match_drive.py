@@ -29,10 +29,19 @@ class InputLease:
         self.turn_deadline = 0.
         self.failure = None
         self.expired = False
+        self.turn_key_s = dict.fromkeys(('j', 'l'), 0.)
+        self.turn_updated = time.monotonic()
         self.worker = threading.Thread(target=self.watch, daemon=True)
         self.worker.start()
 
+    def count_turn_keys(self):
+        now = time.monotonic()
+        for key in self.pressed & self.turn_key_s.keys():
+            self.turn_key_s[key] += now - self.turn_updated
+        self.turn_updated = now
+
     def apply(self, wanted):
+        self.count_turn_keys()
         up = self.pressed - wanted
         down = wanted - self.pressed
         if up:
@@ -87,6 +96,11 @@ class InputLease:
         with self.lock:
             return sorted(self.pressed)
 
+    def turn_seconds(self):
+        with self.lock:
+            self.count_turn_keys()
+            return self.turn_key_s.copy()
+
     def consume_expired(self):
         with self.lock:
             expired, self.expired = self.expired, False
@@ -113,6 +127,9 @@ class MatchDrive:
 
     def keys(self):
         return self.lease.keys()
+
+    def turn_seconds(self):
+        return self.lease.turn_seconds()
 
     def observe(self, row, network, captured):
         now = time.monotonic()

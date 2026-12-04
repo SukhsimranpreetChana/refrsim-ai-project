@@ -8,7 +8,7 @@ import { DECISION_DT, cmdToAction } from '../../js/nn/obs.js';
 import { OpponentAI } from '../../js/opponent.js';
 import { underTrench } from '../../js/nav.js';
 import { decide, liveObservation, loadLivePolicy, seen } from './frsim-live-policy.mjs';
-import { DrivePlanner } from './frsim-drive-planner.mjs';
+import { DEFAULT_HEADING_BUDGET, DrivePlanner, FRSIM_HEADING_TURN_RATE } from './frsim-drive-planner.mjs';
 
 const shiftNames = ['transition', 'shift1', 'shift2', 'shift3', 'shift4', 'endgame'];
 const defaultPolicy = 'js/nn/shared/all-robot-model.json';
@@ -75,33 +75,51 @@ async function main() {
     drive: { type: 'string', default: 'pace' },
     'hopper-occlusion': { type: 'boolean' },
     'hopper-false-full': { type: 'boolean' },
+    'endgame-heading-dropout': { type: 'boolean' },
+    'heading-budget': { type: 'string' },
+    'active-idle-cost': { type: 'string', default: '.6' },
     'solo-plan': { type: 'boolean' },
     'solo-feed': { type: 'boolean' },
   } });
   const seed = Number(args.seed), pose = args.pose?.split(',').map(Number);
+  const headingBudget = Number(args['heading-budget'] ?? DEFAULT_HEADING_BUDGET);
+  const idleCost = Number(args['active-idle-cost']);
   if (!Number.isInteger(seed) || (pose && (pose.length !== 3 || !pose.every(Number.isFinite)))) {
     throw new Error('Expected integer --seed and optional --pose X,Z,YAW');
   }
   if ((!args.benchmark || args.relabel) && !args.out) throw new Error('Pass --out FILE to save one demonstration');
   if (args.relabel && !args.benchmark) throw new Error('--relabel needs --benchmark to collect learner states');
   if (args['hopper-false-full'] && !args.benchmark) throw new Error('--hopper-false-full needs --benchmark');
+  if (!Number.isFinite(headingBudget) || headingBudget < 0 || headingBudget > 2
+      || !Number.isFinite(idleCost) || idleCost < 0) {
+    throw new Error('Expected a heading budget from 0 to 2 seconds and a non-negative active idle cost');
+  }
   if (!['legacy', 'pace', 'analog'].includes(args.drive)) throw new Error('--drive must be legacy, pace or analog');
   const feed = Boolean(args['solo-feed']);
   const solo = feed || Boolean(args['solo-plan']);
   if (solo && (!args.benchmark || args.drive === 'legacy')) {
     throw new Error('Solo planning needs --benchmark with the pace or analog controller');
   }
+  const headingDropout = Boolean(args['endgame-heading-dropout']);
+  if ((headingDropout || args['heading-budget'] != null) && (!args.benchmark || !feed || args.drive !== 'pace')) {
+    throw new Error('Heading dropout tests use the --benchmark --solo-feed keyboard controller');
+  }
   const { policy } = await loadLivePolicy(args.policy, args.adapter);
   const rnd = mulberry32(seed ^ 0x7ab32f4c);
   const rows = [];
   const interval = args.benchmark ? Math.round((1 / 6) / PHYSICS_DT) : tick;
+  const sampleSeconds = interval * PHYSICS_DT;
+  const turnKeys = { j: 0, l: 0 };
   const counts = { lateral: 0, turns: 0, shoot: 0, feed: 0, frames: 0 };
   const planner = args.drive === 'legacy' ? null : new DrivePlanner({
-    analog: args.drive === 'analog', solo, feed,
+    analog: args.drive === 'analog', solo, feed, headingBudget,
   });
   const fuelByPhase = Object.fromEntries(['auto', ...shiftNames].map(shift => [shift, 0]));
   const phaseStart = {};
   let teleopFuel = 0;
+  const robotFuel = Object.fromEntries(['auto', ...shiftNames].map(phase => [phase, 0]));
+  let personalFuel = 0, priorFuel = 0, priorIntake = 0;
+  let noProgress = 0, activeDrought = 0;
   let emptyVolley = 0, longestEmptyVolley = 0;
   const guards = {};
   let distance = 0, stopped = 0, loadedTrench = 0;
@@ -113,6 +131,21 @@ async function main() {
     seed,
     configure(game) {
       if (pose) game.robot.spawn(...pose);
+      if (args.benchmark) {
+        const match = game.match;
+        const entered = match.fuelEnteredHub.bind(match);
+        match.fuelEnteredHub = (alliance, ball, time) => {
+          const before = match.fuelPoints(BLUE);
+          const ownShot = alliance === BLUE && ball.launch?.by === 'robot'
+            && ball.launch.alliance === BLUE && ball.launch.legal;
+          entered(alliance, ball, time);
+          if (ownShot) {
+            const gain = match.fuelPoints(BLUE) - before;
+            personalFuel += gain;
+            robotFuel[match.isAuto || match.phase === 'autoGap' ? 'auto' : shiftNames[match.shiftIndex()] ?? 'endgame'] += gain;
+          }
+        };
+      }
       if (!args.benchmark) teacherAuto(game.you.ai, game.match);
       if (args.relabel) {
         coach = new OpponentAI({ robot: game.robot, match: game.match, fuel: game.fuel, rules: game.rules,
@@ -135,6 +168,21 @@ async function main() {
       if (args.benchmark) {
         const robot = game.robot, match = game.match;
         const inZone = robot.inAllianceZone();
+        const onShift = match.isTeleop && state.hub_lights.blue;
+        const progress = personalFuel > priorFuel || robot.stats.intaked > priorIntake;
+        noProgress = onShift && !progress ? noProgress + sampleSeconds : 0;
+        if (noProgress >= 2.5) activeDrought += sampleSeconds;
+        priorFuel = personalFuel;
+        priorIntake = robot.stats.intaked;
+        if (headingDropout) {
+          const endgameTime = match.phaseTime - (TIMING.teleop - TIMING.endgame);
+          if (state.phase === 'endgame' && ((endgameTime >= 3.5 && endgameTime < 7.4) || endgameTime >= 9.4)) {
+            state.yaw_rad = state.omega_rad_s = null;
+          }
+          state.position_source = 'field_tags';
+          state.yaw_source = state.yaw_rad == null ? 'unknown' : 'rear_rail';
+          state.turn_key_s = { ...turnKeys };
+        }
         if (args['hopper-false-full'] && robot.stored.length < 11 && (
             (match.isAuto && match.phaseTime > 11 && Math.abs(robot.pos.x - blueHubX) < 1.05)
             || (match.isTeleop && match.phaseTime >= 94 && inZone))) {
@@ -143,7 +191,7 @@ async function main() {
           state.high_hopper_fuel = true;
         }
         phaseStart[state.phase] ??= { cargo: robot.stored.length, home: inZone, x: +robot.pos.x.toFixed(2) };
-        const { controls } = decide(state, policy, planner);
+        const { controls, heading } = decide(state, policy, planner);
         if (coach) {
           const robot = game.robot, command = robot.cmd, passTarget = robot.passTarget;
           robot.cmd = {};
@@ -155,6 +203,14 @@ async function main() {
           robot.passTarget = passTarget;
         }
         const { pass, ...command } = controls.executed;
+        if (headingDropout && state.phase === 'endgame') {
+          const turn = controls.turn;
+          command.omega = turn * FRSIM_HEADING_TURN_RATE;
+          if (heading.source === 'turn_key_estimate') counts.recovered_heading = (counts.recovered_heading ?? 0) + 1;
+        }
+        if (headingDropout && controls.turn) {
+          turnKeys[controls.turn > 0 ? 'j' : 'l'] += Math.abs(controls.turn) * sampleSeconds;
+        }
         if (command.shoot && Math.hypot(command.vx, command.vz) < .20 && robot.stored.length <= 3) {
           emptyVolley++;
           longestEmptyVolley = Math.max(longestEmptyVolley, emptyVolley);
@@ -184,6 +240,10 @@ async function main() {
   if (args.benchmark) {
     console.log(JSON.stringify({ seed, start: args.start, pose, drive: args.drive, hopper_occlusion: Boolean(args['hopper-occlusion']),
       solo_plan: solo, solo_feed: feed, hopper_false_full: Boolean(args['hopper-false-full']),
+      endgame_heading_dropout: headingDropout, heading_budget_s: headingBudget,
+      reward: { robot_fuel: personalFuel, fuel_by_phase: robotFuel, active_drought_s: +activeDrought.toFixed(2),
+        idle_cost_per_second: idleCost, foul_points_given: result.blue.foulPtsGiven,
+        total: +(personalFuel - idleCost * activeDrought - result.blue.foulPtsGiven).toFixed(3) },
       phase_start: phaseStart, longest_empty_volley_s: +(longestEmptyVolley / 6).toFixed(2),
       fuel_by_phase: fuelByPhase, controls: counts, guards,
       traveled_m: +distance.toFixed(1), commanded_still_s: +(stopped / 6).toFixed(1),

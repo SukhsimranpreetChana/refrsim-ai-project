@@ -24,12 +24,16 @@ class MatchMetrics:
         self.last_score = None
         self.last_time = None
         self.empty_volley = self.longest_empty_volley = 0.
+        self.turn_key_total = 0.
 
-    def observe(self, row, keys, controls):
+    def observe(self, row, keys, controls, heading=None):
         phase = row['phase']
         now = row['capture_s']
         elapsed = 0. if self.last_time is None else now - self.last_time
         self.last_time = now
+        turn_total = sum(row['turn_key_s'].values()) if row.get('turn_key_s') else self.turn_key_total
+        turning = max(0., turn_total - self.turn_key_total)
+        self.turn_key_total = turn_total
         if phase not in PLAYING:
             self.empty_volley = 0.
             return
@@ -43,6 +47,8 @@ class MatchMetrics:
         feeding = 'space' in keys and controls.get('pass') is True
         stat = self.phases.setdefault(phase, {'start_s': now, 'start_load_estimate': fill, 'started_home': inside,
                                                'time': Counter(), 'score_credits_seen': 0})
+        stat['time']['turn_key_s'] += min(dt, turning)
+        stat['time']['heading_from_turn_keys_s'] += dt if heading and heading.get('source') == 'turn_key_estimate' else 0.
         for name, occurred in (
             ('drive_s', driving),
             ('drive_below_0_25_mps_s', driving and speed is not None and speed < .25),
@@ -50,6 +56,7 @@ class MatchMetrics:
             ('intake_s', 'f' in keys),
             ('score_trigger_s', shooting),
             ('feed_trigger_s', feeding),
+            ('heading_missing_s', row.get('yaw_rad') is None),
             ('waiting_loaded_at_closed_hub_s', inside and row['hub_lights']['blue'] is False
              and not driving and fill is not None and fill >= .45),
         ):
