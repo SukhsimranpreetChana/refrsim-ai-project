@@ -92,6 +92,17 @@ export class ExpertCycles {
     let target = this.startedOnRoute && t !== null ? expertPose(t) : null;
     const gap = target ? Math.hypot(target.x - x, target.z - z) : Infinity;
     const blockedTrench = !input.trench_open && underTrench(x, z, .06);
+    if (target && blockedTrench && input.phase === 'auto' && t <= .65
+        && !input.carrying_fuel && !input.high_hopper_fuel && (input.observed_hopper_fill ?? 0) < .24) {
+      const start = expertPose(0);
+      if (Math.hypot(x - start.x, z - start.z) < .48) {
+        // Wait briefly for a usable hopper reading before leaving the starting trench.
+        const stop = { vx: 0, vz: 0, omega: 0, intake: false, shoot: false, pass: false, outtake: false };
+        const control = keyboardCommand(robot, stop, input, { analog: true });
+        control.reasons.push('expert_wait_preload_read');
+        return gamepadControl(control, input, robot, this.speed);
+      }
+    }
     const fallback = !target || blockedTrench;
     if (fallback) {
       const control = this.guard.command(robot, model, input);

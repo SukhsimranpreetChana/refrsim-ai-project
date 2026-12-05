@@ -34,6 +34,7 @@ ROOT = Path(__file__).resolve().parents[2]
 CHECKPOINT = ROOT / 'js/nn/shared/all-robot-model.json'
 TRANSFER = ROOT / 'tools/nn/frsim-4414-transfer-heads.json'
 LIVE_BASELINE = '03824b72160b4489ef81d40f915e16da412ed961'
+EXPERT_BASELINE = 'fbcf164c87556975538594421fcac56b099a0f9a'
 PERSONAL_FUEL = 'game_personal_breakdown'
 SIDES = ('blue', 'red')
 END_READBACK_SECONDS = 4.0
@@ -552,6 +553,7 @@ def paired_deltas(results):
         personal = round_result['personal_score'] or {}
         return {
             'total_points': round_result['final_score']['blue'], 'personal_fuel': round_result['fuel_points'],
+            'auto_fuel': personal.get('auto_fuel'),
             'fed_fuel': personal.get('fed_fuel'),
             'shift4_fuel': personal.get('fuel_by_period', {}).get('shift4'),
             'endgame_fuel': personal.get('fuel_by_period', {}).get('endgame'),
@@ -566,7 +568,7 @@ def paired_deltas(results):
     return {key: round(b[key] - a[key], 2) for key in a if a[key] is not None and b[key] is not None}
 
 
-def run_batch(args, adapter, keyboard, log, baseline_root, gamepad=None):
+def run_batch(args, adapter, keyboard, log, baseline_root, gamepad=None, *, baseline_revision=None):
     order = [('baseline', False)] if baseline_root else []
     order.extend([('candidate', False)] * args.rounds)
     target = args.target_fuel
@@ -575,7 +577,7 @@ def run_batch(args, adapter, keyboard, log, baseline_root, gamepad=None):
     saved = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
     diff = subprocess.run(['git', 'diff', '--quiet', 'HEAD', '--', 'js', 'tools/nn'], cwd=ROOT)
     log.emit('batch_start', candidate_commit=saved, candidate_has_local_changes=diff.returncode == 1,
-             baseline_commit=LIVE_BASELINE if baseline_root else None,
+             baseline_commit=baseline_revision,
              match_settings={'mode': 'Singleplayer Normal', 'robot': 4414, 'alliance': 'blue',
                              'auto_seconds': 20, 'teleop_seconds': 140, 'restart_key': args.restart_key},
              target_fuel=target, fuel_unit='personal_robot_fuel', required_passes=4, verification_matches=5)
@@ -587,8 +589,8 @@ def run_batch(args, adapter, keyboard, log, baseline_root, gamepad=None):
             source = baseline_root if baseline else ROOT
             checkpoint = source / CHECKPOINT.relative_to(ROOT) if baseline else args.policy
             heads = source / TRANSFER.relative_to(ROOT) if baseline else adapter
-            with LivePolicy(checkpoint, heads, solo_feed=True, code_root=source, gamepad=None if baseline else gamepad) as policy:
-                revision = LIVE_BASELINE if baseline else saved
+            with LivePolicy(checkpoint, heads, solo_feed=True, code_root=source, gamepad=gamepad) as policy:
+                revision = baseline_revision if baseline else saved
                 log_policy(args, policy, log, group=kind, commit=revision, field_markings=True)
                 if window:
                     print(f'Restarting for match {log.round_number} ({kind}).', file=sys.stderr, flush=True)
@@ -608,6 +610,7 @@ def run_batch(args, adapter, keyboard, log, baseline_root, gamepad=None):
                                                      'last_confirmed_score', 'start_pose', 'observed_match_s',
                                                      'results_frame_s')}
             phases = outcome['telemetry']['phases']
+            result['auto_timing'] = phases.get('auto')
             result['shift4_timing'] = phases.get('shift4')
             result['endgame_timing'] = phases.get('endgame')
             result['off_shift_timing'] = {name: phase for name, phase in phases.items()
@@ -665,10 +668,10 @@ def run_batch(args, adapter, keyboard, log, baseline_root, gamepad=None):
     return 'match_end' if reason == 'batch_complete' else reason
 
 
-def archived_baseline(destination):
+def archived_baseline(destination, revision):
     archive = destination / 'baseline.zip'
     with archive.open('wb') as file:
-        subprocess.run(['git', 'archive', '--format=zip', LIVE_BASELINE, 'js', 'tools/node-env.mjs',
+        subprocess.run(['git', 'archive', '--format=zip', revision, 'js', 'tools/node-env.mjs',
                         'tools/resolve-hook.mjs', 'tools/nn', 'package.json'], cwd=ROOT,
                        stdout=file, stderr=subprocess.PIPE, check=True)
     with ZipFile(archive) as package:
@@ -731,8 +734,11 @@ def main():
             keyboard = WindowsKeyboard(on_event=log.input)
             if batch:
                 with TemporaryDirectory(prefix='.frsim-batch-', dir=ROOT) as staging:
-                    baseline_root = archived_baseline(Path(staging)) if args.compare_baseline else None
-                    return run_batch(args, adapter, keyboard, log, baseline_root, gamepad)
+                    revision = baseline_root = None
+                    if args.compare_baseline:
+                        revision = EXPERT_BASELINE if args.expert_cycles else LIVE_BASELINE
+                        baseline_root = archived_baseline(Path(staging), revision)
+                    return run_batch(args, adapter, keyboard, log, baseline_root, gamepad, baseline_revision=revision)
             with LivePolicy(args.policy, adapter, solo_plan=args.solo_plan, solo_feed=args.solo_feed, gamepad=gamepad) as policy:
                 log_policy(args, policy, log)
                 result, _ = run_match(args, keyboard, policy, log)

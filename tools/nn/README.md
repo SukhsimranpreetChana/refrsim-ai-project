@@ -918,6 +918,33 @@ FUEL rose from 70.0 to 131.4. These runs used the project geometry and
 physics. The cloud FRSim v57 practice match failed to open its WebGL
 renderer, so live qualification remains pending.
 
+At the supported AUTO start, one missing hopper reading could send 4414
+back out of the TRENCH. In seed 68631 it reversed on the first two
+frames and had collected one FUEL by 3 seconds. It now holds the sticks
+and triggers neutral for up to 0.65 seconds at that start while it waits
+for clearance. A visible load still uses the loaded-TRENCH response.
+The same seed recovered from 18 to 91 AUTO FUEL and from 462 to 585
+personal FUEL. Seed 68633 recovered from 16 to 103 AUTO FUEL and from
+422 to 590 personal FUEL.
+
+Five further paired project-simulator starts used the same pose,
+checkpoint, and controller settings. The even seeds included hopper
+occlusion. All ten matches incurred zero fouls.
+
+| Seed | Previous AUTO FUEL | Current AUTO FUEL | Previous personal FUEL | Current personal FUEL |
+| --- | ---: | ---: | ---: | ---: |
+| 68711 | 110 | 110 | 557 | 557 |
+| 68712 | 24 | 90 | 512 | 582 |
+| 68713 | 104 | 104 | 517 | 517 |
+| 68714 | 114 | 114 | 608 | 608 |
+| 68715 | 110 | 110 | 583 | 583 |
+| Mean | 92.4 | 105.6 | 555.4 | 569.4 |
+
+The alternate off-shift route delivered more passes but incurred two
+fouls in its five held-out runs. The three earlier End Game route
+variants lost personal FUEL in both trial starts. The current version
+uses the original scoring and feeding route.
+
 The Windows mode uses an Xbox 360 virtual device from `vgamepad`.
 Install the package and its Windows device support using the
 [vgamepad instructions](https://github.com/yannbouteiller/vgamepad).
@@ -926,12 +953,14 @@ Use the default sticks and trigger bindings, the camera-relative drive
 frame, and the same Blue 4414 right-TRENCH start for the pair. Arm F8
 once and keep the game focused through the results readback. Focus loss,
 stale capture, and the input timeout neutralize both sticks and triggers.
-The paired comparison uses commit `03824b7`. The report saves the exact
-controller signals, phase timings, and FRSim personal FUEL. A match at
-1,000 triggers the five-match verification automatically.
+The expert comparison uses commit `fbcf164` as the baseline and the same
+virtual Xbox controller for both runs. The report captures both FUEL
+breakdowns, AUTO and Shift 4 timing, and the executed controller
+signals. A match at 1,000 personal FUEL triggers the five-match
+verification automatically.
 
 ```powershell
-python tools/nn/frsim-match.py --screen '0,0,2560,1384' --solo-feed --expert-cycles --compare-baseline --rounds 1 --target-fuel 1000 --log runs/frsim-4414-expert-cycles.jsonl
+python tools/nn/frsim-match.py --screen '0,0,2560,1384' --solo-feed --expert-cycles --compare-baseline --rounds 1 --target-fuel 1000 --log runs/frsim-4414-opening-pair.jsonl
 ```
 
 For a paired offline check, run these from the project root with the same

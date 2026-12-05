@@ -95,6 +95,36 @@ test('the expert route commands continuous progress from its supported start', (
   assert.ok(Math.abs(second.gamepad.turn) <= 1);
 });
 
+test('a missing hopper reading at the expert start holds position until clearance is confirmed', () => {
+  const planner = new ExpertCycles();
+  const start = expertPose(0);
+  const robot = { ...robotAt(start.x, start.z), yaw: start.yaw };
+  const decideAt = (time, fill) => planner.command(robot, idle, planner.observe(observation(time, fill,
+    start.x, start.z, { phase: 'auto', clock_s: 20, yaw_rad: start.yaw, inside_blue_zone: true })));
+  for (const time of [0, .17]) {
+    const hold = decideAt(time, null);
+    assert.ok(hold.reasons.includes('expert_wait_preload_read'));
+    assert.deepEqual(hold.gamepad, { right: 0, forward: 0, turn: 0, intake: false, score: false, outtake: false });
+  }
+  const clear = decideAt(.34, .08);
+  assert.equal(clear.solo_plan.kind, 'expert_cycle');
+  assert.ok(clear.gamepad.forward > 0);
+});
+
+test('the expert start hold expires and yields immediately to the loaded trench response', () => {
+  const start = expertPose(0);
+  const robot = robotAt(start.x, start.z);
+  for (const [time, fill] of [[.67, null], [.17, .52]]) {
+    const planner = new ExpertCycles();
+    const state = (at, load) => planner.observe(observation(at, load, start.x, start.z,
+      { phase: 'auto', clock_s: 20, inside_blue_zone: true }));
+    planner.command(robot, idle, state(0, null));
+    const blocked = planner.command(robot, idle, state(time, fill));
+    assert.ok(blocked.reasons.includes('expert_loaded_trench'));
+    assert.ok(!blocked.reasons.includes('expert_wait_preload_read'));
+  }
+});
+
 test('the expert route falls back at the opposite trench start', () => {
   const planner = new ExpertCycles();
   const start = expertPose(0);
