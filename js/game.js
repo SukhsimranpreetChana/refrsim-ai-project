@@ -86,7 +86,9 @@ export function createGame(world, settings, { onEvent = () => {}, prev = null } 
     const robot = new Robot({ cfg: cfgOf(e), alliance: e.alliance, physics, scene, field, fuel, match, climber: (e.you && CLIMBER_OPTIONS[settings.climber]) || cfgOf(e).climber || null });
     // (the team's own auto, from its side: js/teamAutos.js)
     const custom = e.team ? { auto: e.team, mirror: false } : customSelection(e.auto, e.customSide);
-    const pose = startPose(e.startKey || e.start, robot, e.alliance, custom);
+    const pose = e === youEntry && settings.playerPose
+      ? settings.playerPose
+      : startPose(e.startKey || e.start, robot, e.alliance, custom);
     robot.spawn(pose.x, pose.z, pose.yaw);
     robot.loadFuel(pre.slice(k, k + e.preload));
     k += e.preload;

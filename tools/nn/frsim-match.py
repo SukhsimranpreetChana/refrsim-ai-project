@@ -78,13 +78,15 @@ class MatchLog:
 
 
 class LivePolicy:
-    def __init__(self, path, adapter=None, *, solo_plan=False, solo_feed=False, code_root=ROOT, gamepad=None):
+    def __init__(self, path, adapter=None, *, solo_plan=False, solo_feed=False, code_root=ROOT, gamepad=None,
+                 expert_route=None):
         self.path = path
         self.code_root = code_root
         self.adapter = adapter
         self.solo_plan = solo_plan
         self.solo_feed = solo_feed
         self.gamepad = gamepad
+        self.expert_route = expert_route
         self.process = None
         self.responses = SimpleQueue()
 
@@ -113,6 +115,8 @@ class LivePolicy:
             command.append('--solo-plan')
         if self.gamepad is not None:
             command.append('--expert-cycles')
+        if self.expert_route is not None:
+            command.extend(['--expert-route', str(self.expert_route.resolve())])
         self.process = subprocess.Popen(
             command,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding='utf-8', bufsize=1,
@@ -589,7 +593,9 @@ def run_batch(args, adapter, keyboard, log, baseline_root, gamepad=None, *, base
             source = baseline_root if baseline else ROOT
             checkpoint = source / CHECKPOINT.relative_to(ROOT) if baseline else args.policy
             heads = source / TRANSFER.relative_to(ROOT) if baseline else adapter
-            with LivePolicy(checkpoint, heads, solo_feed=True, code_root=source, gamepad=gamepad) as policy:
+            route = None if baseline else args.expert_route
+            with LivePolicy(checkpoint, heads, solo_feed=True, code_root=source, gamepad=gamepad,
+                            expert_route=route) as policy:
                 revision = baseline_revision if baseline else saved
                 log_policy(args, policy, log, group=kind, commit=revision, field_markings=True)
                 if window:
@@ -691,6 +697,7 @@ def main():
                         help='stockpile in a Blue 4414 solo match where Space feeds outside the zone')
     parser.add_argument('--expert-cycles', action='store_true',
                         help='track a 4414 solo expert route with a virtual Xbox controller')
+    parser.add_argument('--expert-route', type=Path, help='select an expert route JSON file')
     parser.add_argument('--game-build', default=None, help='FRSim build shown in the game menu, for the log')
     parser.add_argument('--drive-frame', choices=('camera', 'robot'), default='camera')
     parser.add_argument('--log', type=Path, default=Path('runs/frsim-4414-full-match.jsonl'),
@@ -715,6 +722,11 @@ def main():
         parser.error('--base-policy and --adapter are mutually exclusive')
     if args.expert_cycles and not args.solo_feed:
         parser.error('--expert-cycles requires --solo-feed')
+    if args.expert_route is not None:
+        if not args.expert_cycles:
+            parser.error('--expert-route requires --expert-cycles')
+        if not args.expert_route.is_file():
+            parser.error(f'expert route file not found at {args.expert_route}')
     batch = args.rounds > 1 or args.compare_baseline
     if args.rounds < 1 or args.target_fuel < 1 or (batch and not args.solo_feed):
         parser.error('use positive rounds and target FUEL, with --solo-feed for a private solo batch')
@@ -739,7 +751,8 @@ def main():
                         revision = EXPERT_BASELINE if args.expert_cycles else LIVE_BASELINE
                         baseline_root = archived_baseline(Path(staging), revision)
                     return run_batch(args, adapter, keyboard, log, baseline_root, gamepad, baseline_revision=revision)
-            with LivePolicy(args.policy, adapter, solo_plan=args.solo_plan, solo_feed=args.solo_feed, gamepad=gamepad) as policy:
+            with LivePolicy(args.policy, adapter, solo_plan=args.solo_plan, solo_feed=args.solo_feed, gamepad=gamepad,
+                            expert_route=args.expert_route) as policy:
                 log_policy(args, policy, log)
                 result, _ = run_match(args, keyboard, policy, log)
                 return result['reason']

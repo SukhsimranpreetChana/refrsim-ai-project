@@ -1,8 +1,11 @@
 // Closed-loop driving along a scoring and FUEL-feeding route learned from a solo replay.
 import { readFileSync } from 'node:fs';
+import { BLUE } from '../../js/constants.js';
+import { Field } from '../../js/field.js';
 import { underTrench } from '../../js/nav.js';
-import { fieldNavigation, keyboardCommand } from './frsim-controls.mjs';
+import { blueBumperEdge, feedLane, fieldNavigation, keyboardCommand } from './frsim-controls.mjs';
 import { DrivePlanner } from './frsim-drive-planner.mjs';
+import { AdaptiveRefill } from './frsim-adaptive-refill.mjs';
 
 const episode = JSON.parse(readFileSync(new URL('./frsim-4414-expert-route.json', import.meta.url)));
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
@@ -12,9 +15,55 @@ const phaseEnds = { auto: 20, transition: 33, shift1: 58, shift2: 83, shift3: 10
 
 export const expertRouteSource = { total: episode.blue_total, personal_fuel: episode.personal_fuel };
 
-export function expertPose(time) {
-  const track = episode.pose_x_z_yaw;
-  const index = clamp(time * episode.samples_per_second, 0, track.length - 1);
+export function loadExpertRoute(path) {
+  const route = JSON.parse(readFileSync(path, 'utf8'));
+  const poses = route?.pose_x_z_yaw;
+  const hz = route?.samples_per_second;
+  if (!Number.isFinite(hz) || hz <= 0 || !Array.isArray(poses) || (poses.length - 1) / hz < phaseEnds.endgame
+      || poses.some(pose => !Array.isArray(pose) || pose.length !== 3 || !pose.every(Number.isFinite))) {
+    throw new Error('Expected a full-match expert route with finite x, z and yaw samples');
+  }
+  for (const [phase, window] of Object.entries(route.feed_windows_s ?? {})) {
+    if (!Object.hasOwn(phaseEnds, phase) || !Array.isArray(window) || window.length !== 2
+        || !window.every(Number.isFinite) || window[0] > window[1]) {
+      throw new Error('Expected valid phase windows for passing');
+    }
+  }
+  for (const spans of [route.planned_spans_s, route.settled_volley_s, route.scoring_pauses_s]) {
+    if (spans === undefined) continue;
+    if (!Array.isArray(spans) || spans.some(span => !Array.isArray(span) || span.length !== 2
+      || !span.every(Number.isFinite) || span[0] < 0 || span[1] > phaseEnds.endgame || span[0] > span[1])) {
+      throw new Error('Expected ordered route time spans within the match clock');
+    }
+  }
+  if (route.refill_scans !== undefined && (!Array.isArray(route.refill_scans)
+      || route.refill_scans.some(scan => {
+        if (!scan || typeof scan !== 'object') return true;
+        const { at, from, center, to, range, travel_cost, min_z = -1.95, max_z = 2.03 } = scan;
+        return ![at, from, center, to, range, travel_cost, min_z, max_z].every(Number.isFinite)
+          || at < phaseEnds.shift4 || at > from || from >= center || center >= to || to > phaseEnds.endgame
+          || range <= 0 || range > 1.65 || travel_cost < 0 || min_z >= max_z;
+      }))) {
+    throw new Error('Expected a valid End Game refill scan');
+  }
+  if (route.guarded_feed_phases !== undefined && (!Array.isArray(route.guarded_feed_phases)
+      || route.guarded_feed_phases.some(phase => !/^shift[1-4]$/.test(phase)))) {
+    throw new Error('Expected valid shifts for guarded route passing');
+  }
+  const refill = route.adaptive_refill;
+  if (refill !== undefined && (!refill || typeof refill !== 'object' || Array.isArray(refill)
+      || !Object.values(refill).every(Number.isFinite)
+      || (refill.sweepPace ?? 2.79) <= 0
+      || (refill.leaveFill ?? .18) < 0 || (refill.leaveFill ?? .18) > 1
+      || (refill.repeatAt ?? 147) < 133 || (refill.repeatAt ?? 147) >= 163)) {
+    throw new Error('Expected a valid adaptive refill profile');
+  }
+  return route;
+}
+
+export function expertPose(time, route = episode) {
+  const track = route.pose_x_z_yaw;
+  const index = clamp(time * route.samples_per_second, 0, track.length - 1);
   const i = Math.floor(index), mix = index - i;
   const [x, z, yaw] = track[i];
   const [nextX, nextZ, nextYaw] = track[Math.min(i + 1, track.length - 1)];
@@ -35,8 +84,10 @@ function gamepadControl(control, input, robot, maxSpeed) {
 }
 
 export class ExpertCycles {
-  constructor({ speed = 14.1 * .3048 } = {}) {
+  constructor({ speed = 14.1 * .3048, route = episode } = {}) {
     this.speed = speed;
+    this.route = route;
+    this.poseAt = time => expertPose(time, route);
     this.guard = new DrivePlanner({ feed: true, analog: true });
     this.clock = null;
     this.startedOnRoute = null;
@@ -44,6 +95,8 @@ export class ExpertCycles {
     this.lastLight = -Infinity;
     this.lastSeen = null;
     this.heading = null;
+    this.refillOffsets = new Map();
+    this.adaptiveRefill = route.adaptive_refill ? new AdaptiveRefill(route.adaptive_refill) : null;
   }
 
   observe(input) {
@@ -82,8 +135,42 @@ export class ExpertCycles {
     return base + clamp(time - this.clock.time, 0, .98);
   }
 
+  refillPose(input, time) {
+    const scans = this.route.refill_scans;
+    const poseAt = this.poseAt;
+    if (input.phase !== 'endgame' || !scans || time === null) return poseAt;
+    for (const { at, from, center, range, travel_cost, min_z = -1.95, max_z = 2.03 } of scans) {
+      if (this.refillOffsets.has(from) || time < at || time >= from + .25) continue;
+      const stripeX = poseAt(center).x;
+      const visible = input.fuel.filter(([x, z]) => Math.abs(x - stripeX) <= 1.65 && z >= min_z && z <= max_z);
+      if (visible.length < 13) continue;
+      let bestOffset = 0, bestValue = -Infinity;
+      for (const dx of [0, -range, -.5 * range, .5 * range, range]) {
+        const fuel = visible.reduce((sum, [x]) => sum + Math.max(0, 1 - Math.abs(x - (stripeX + dx)) / .76), 0);
+        const value = fuel - travel_cost * Math.abs(dx);
+        if (value > bestValue) {
+          bestValue = value;
+          bestOffset = dx;
+        }
+      }
+      this.refillOffsets.set(from, bestOffset);
+    }
+    return at => {
+      const pose = poseAt(at);
+      for (const { from, center, to } of scans) {
+        const offset = this.refillOffsets.get(from);
+        if (!offset || at < from || at > to) continue;
+        const fraction = at < center ? (at - from) / (center - from) : (to - at) / (to - center);
+        return { ...pose, x: pose.x + offset * Math.sin(Math.PI * .5 * fraction) };
+      }
+      return pose;
+    };
+  }
+
   command(robot, model, input) {
     const t = this.matchTime(input);
+    const routePose = this.refillPose(input, t);
+    const expertPose = this.adaptiveRefill?.pose(input, t, routePose) ?? routePose;
     const { x, z } = robot.pos;
     if (t !== null && this.startedOnRoute === null) {
       const start = expertPose(0);
@@ -114,7 +201,22 @@ export class ExpertCycles {
     const behind = expertPose(t - .13), ahead = expertPose(t + .20);
     const active = input.hub_lights.blue === true, inside = input.inside_blue_zone === true;
     const shootTiming = this.guard.solo.scoreTiming(robot, input);
-    const shoot = inside && (active || shootTiming !== null);
+    // FUEL already in the feed path can leave after the score trigger is released.
+    const nearAutoExit = input.phase === 'auto' && t >= 18
+      && x + .35 * Math.max(0, input.velocity_mps?.[0] ?? 0) > Field.allianceLineX(BLUE) + .32;
+    const pauseScoring = this.route.scoring_pauses_s?.some(([from, to]) => t >= from && t <= to);
+    const shoot = inside && !nearAutoExit && !pauseScoring && (active || shootTiming !== null);
+    const fill = input.observed_hopper_fill ?? input.hopper_fill ?? .28;
+    const settle = this.route.settled_volley_s?.some(([from, to]) => t >= from && t <= to);
+    const readyToSettle = this.adaptiveRefill?.settled(t, settle) ?? settle;
+    if (readyToSettle && !pauseScoring && input.phase === 'endgame' && active && inside && x <= -5.08 && fill > .14) {
+      const command = { vx: 0, vz: 0, omega: 0, shoot: true, intake: false, pass: false, outtake: false };
+      const control = keyboardCommand(robot, command, input, { analog: true, keepHome: true,
+        scoreTiming: shootTiming, keyboardTurnRate: gamepadTurnRate });
+      control.reasons.unshift('settled_refill_volley');
+      return gamepadControl({ ...control, solo_plan: { kind: 'settled_refill_volley',
+        target: robot.pos, command } }, input, robot, this.speed);
+    }
     const face = expertPose(t + .18).yaw;
     const omega = Number.isFinite(input.yaw_rad) ? clamp(7 * angleError(face, robot.yaw), -gamepadTurnRate, gamepadTurnRate) : 0;
     // Track the demonstrated speed, with feedback from the current pose and a
@@ -153,10 +255,18 @@ export class ExpertCycles {
     vz /= limit;
 
     const trench = underTrench(x, z, .32);
-    const feedWindow = episode.feed_windows_s[input.phase];
+    const feedWindow = this.route.feed_windows_s?.[input.phase];
     const feedTime = feedWindow && t >= feedWindow[0] - .55 && t <= feedWindow[1] + .45;
+    let safeDemonstration = true;
+    if (this.route.guarded_feed_phases?.includes(input.phase)) {
+      const [driveX, driveZ] = input.velocity_mps ?? [0, 0];
+      const predictedX = x + .50 * Math.min(vx, driveX, 0);
+      const predictedZ = z + .46 * (Math.abs(vz) > Math.abs(driveZ) ? vz : driveZ);
+      safeDemonstration = predictedX > blueBumperEdge(input.yaw_rad) + .54 && z * predictedZ > 0
+        && feedLane(x, z) && feedLane(predictedX, predictedZ) && Math.abs(omega) < 3.6;
+    }
     const demonstratedPass = gap < 1.35 && !trench && input.inside_blue_zone === false && input.hub_lights.blue === false
-      && input.hub_lights.red === true && feedTime;
+      && input.hub_lights.red === true && feedTime && safeDemonstration;
     const intake = !trench;
     const plan = { kind: rejoin ? 'expert_rejoin' : 'expert_cycle', target, reference_time_s: t, route_error_m: gap,
       command: { vx, vz, omega, intake, shoot, pass: rejoin && !!feedTime && !demonstratedPass && input.inside_blue_zone === false,
@@ -165,7 +275,8 @@ export class ExpertCycles {
     const px = x + .24 * vx, pz = z + .24 * vz;
     // A verified replay route can pass closer to the wall or tower than the
     // generic grid. Use that clearance only while tracking the same path.
-    const routeClear = !rejoin && Math.hypot(px - future.x, pz - future.z) < 1.18
+    const planned = this.route.planned_spans_s?.some(([from, to]) => t >= from && t <= to);
+    const routeClear = !planned && !rejoin && Math.hypot(px - future.x, pz - future.z) < 1.18
       && (input.trench_open || !underTrench(px, pz, .12));
     const ctl = keyboardCommand(robot, plan.command, input, { analog: true, scoreTiming: shootTiming,
       keyboardTurnRate: gamepadTurnRate, routeClear, feed: rejoin && !!feedTime });

@@ -10,7 +10,7 @@ import { OpponentAI } from '../../js/opponent.js';
 import { underTrench } from '../../js/nav.js';
 import { decide, liveObservation, loadLivePolicy, seen } from './frsim-live-policy.mjs';
 import { DEFAULT_HEADING_BUDGET, DrivePlanner, FRSIM_HEADING_TURN_RATE } from './frsim-drive-planner.mjs';
-import { ExpertCycles, expertPose } from './frsim-expert-cycles.mjs';
+import { ExpertCycles, expertPose, loadExpertRoute } from './frsim-expert-cycles.mjs';
 
 const shiftNames = ['transition', 'shift1', 'shift2', 'shift3', 'shift4', 'endgame'];
 const defaultPolicy = 'js/nn/shared/all-robot-model.json';
@@ -83,6 +83,7 @@ async function main() {
     'solo-plan': { type: 'boolean' },
     'solo-feed': { type: 'boolean' },
     'expert-cycles': { type: 'boolean' },
+    'expert-route': { type: 'string' },
     fps: { type: 'string', default: '6' },
   } });
   const seed = Number(args.seed), pose = args.pose?.split(',').map(Number);
@@ -107,6 +108,8 @@ async function main() {
   if (expert && (!args.benchmark || !feed || args.drive !== 'analog')) {
     throw new Error('Expert cycles use --benchmark --solo-feed --drive analog');
   }
+  if (args['expert-route'] && !expert) throw new Error('--expert-route needs --expert-cycles');
+  const route = args['expert-route'] ? loadExpertRoute(args['expert-route']) : undefined;
   if (solo && (!args.benchmark || args.drive === 'legacy')) {
     throw new Error('Solo planning needs --benchmark with the pace or analog controller');
   }
@@ -121,7 +124,7 @@ async function main() {
   const sampleSeconds = interval * PHYSICS_DT;
   const turnKeys = { j: 0, l: 0 };
   const counts = { lateral: 0, turns: 0, shoot: 0, feed: 0, frames: 0 };
-  const planner = expert ? new ExpertCycles({ speed: ROBOTS['4414'].drive.maxSpeed }) : args.drive === 'legacy' ? null : new DrivePlanner({
+  const planner = expert ? new ExpertCycles({ speed: ROBOTS['4414'].drive.maxSpeed, route }) : args.drive === 'legacy' ? null : new DrivePlanner({
     analog: args.drive === 'analog', solo, feed, headingBudget,
   });
   const fuelByPhase = Object.fromEntries(['auto', ...shiftNames].map(shift => [shift, 0]));
@@ -135,16 +138,18 @@ async function main() {
   let distance = 0, stopped = 0, loadedTrench = 0;
   let priorPose = null;
   let coach;
+  let playerPose = expert ? expertPose(0, route) : null;
+  if (pose) {
+    const [x, z, yaw] = pose;
+    playerPose = { x, z, yaw };
+  }
+  // Place the robot before it is loaded so physical preload FUEL stays in its hopper.
   const result = await runGame({ alliance: BLUE, robot: '4414', matchMode: 'practice',
-    driver: args.benchmark ? 'external' : args.teacher, driverSkill: 'champs', auto: 'none', start: args.start },
+    driver: args.benchmark ? 'external' : args.teacher, driverSkill: 'champs', auto: 'none',
+    start: args.start, playerPose },
   {
     seed,
     configure(game) {
-      if (pose) game.robot.spawn(...pose);
-      else if (expert) {
-        const start = expertPose(0);
-        game.robot.spawn(start.x, start.z, start.yaw);
-      }
       if (args.benchmark) {
         const match = game.match;
         const entered = match.fuelEnteredHub.bind(match);
@@ -253,7 +258,8 @@ async function main() {
   if (args.out) await writeFile(args.out, Buffer.concat(rows));
   if (args.benchmark) {
     console.log(JSON.stringify({ seed, start: args.start, pose, drive: args.drive, hopper_occlusion: Boolean(args['hopper-occlusion']),
-      solo_plan: solo, solo_feed: feed, expert_cycles: expert, hopper_false_full: Boolean(args['hopper-false-full']),
+      solo_plan: solo, solo_feed: feed, expert_cycles: expert, expert_route: args['expert-route'],
+      hopper_false_full: Boolean(args['hopper-false-full']),
       endgame_heading_dropout: headingDropout, heading_budget_s: headingBudget,
       reward: { robot_fuel: personalFuel, fuel_by_phase: robotFuel, active_drought_s: +activeDrought.toFixed(2),
         idle_cost_per_second: idleCost, foul_points_given: result.blue.foulPtsGiven,
@@ -261,8 +267,8 @@ async function main() {
       phase_start: phaseStart, sample_hz: 1 / sampleSeconds,
       longest_empty_volley_s: +(longestEmptyVolley * sampleSeconds).toFixed(2),
       fuel_by_phase: fuelByPhase, controls: counts, guards,
-      traveled_m: +distance.toFixed(1), commanded_still_s: +(stopped / 6).toFixed(1),
-      loaded_trench_s: +(loadedTrench / 6).toFixed(1), blue: result.blue, robot: result.robots[0] }));
+      traveled_m: +distance.toFixed(1), commanded_still_s: +(stopped * sampleSeconds).toFixed(1),
+      loaded_trench_s: +(loadedTrench * sampleSeconds).toFixed(1), blue: result.blue, robot: result.robots[0] }));
     return;
   }
   console.log(JSON.stringify({ seed, start: args.start, pose, samples: rows.length / 2,

@@ -4,13 +4,14 @@ import { readFile } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { parseArgs } from 'node:util';
 import { BLUE, HALF_L, HALF_W, TIMING } from '../../js/constants.js';
 import { ROBOTS } from '../../js/robotConfigs.js';
 import { ACT_BIN, FUEL_OBS_GRID, OBS_LAYOUT, actionToCmd, buildObs } from '../../js/nn/obs.js';
 import { Policy } from '../../js/nn/policy.js';
 import { keyboardCommand } from './frsim-controls.mjs';
 import { DrivePlanner } from './frsim-drive-planner.mjs';
-import { ExpertCycles, expertRouteSource } from './frsim-expert-cycles.mjs';
+import { ExpertCycles, expertRouteSource, loadExpertRoute } from './frsim-expert-cycles.mjs';
 
 const phases = ['transition', 'shift1', 'shift2', 'shift3', 'shift4', 'endgame'];
 const ends = [130, 105, 80, 55, 30, 0];
@@ -152,16 +153,24 @@ export async function loadLivePolicy(path, adapter) {
 }
 
 async function main() {
-  const files = process.argv.slice(2);
-  const expert = files.at(-1) === '--expert-cycles';
-  if (expert) files.pop();
-  const feed = files.at(-1) === '--solo-feed';
-  const solo = feed || files.at(-1) === '--solo-plan';
-  if (solo) files.pop();
+  const { values, positionals: files } = parseArgs({ allowPositionals: true, options: {
+    'solo-feed': { type: 'boolean' },
+    'solo-plan': { type: 'boolean' },
+    'expert-cycles': { type: 'boolean' },
+    'expert-route': { type: 'string' },
+  } });
+  if (files.length < 1 || files.length > 2) throw new Error('Pass a policy and optional transfer heads');
+  const expert = Boolean(values['expert-cycles']);
+  const feed = Boolean(values['solo-feed']);
+  const solo = feed || Boolean(values['solo-plan']);
+  const routePath = values['expert-route'];
+  if (routePath !== undefined && !expert) throw new Error('--expert-route requires --expert-cycles');
+  const route = routePath === undefined ? undefined : loadExpertRoute(routePath);
   const { policy, metadata } = await loadLivePolicy(files[0], files[1]);
-  const planner = expert ? new ExpertCycles() : new DrivePlanner({ solo, feed });
+  const planner = expert ? new ExpertCycles({ route }) : new DrivePlanner({ solo, feed });
+  const routeMetadata = route ? { path: resolve(routePath) } : expertRouteSource;
   console.log(JSON.stringify({ ...metadata, solo_plan: solo, solo_feed: feed,
-    expert_route: expert ? expertRouteSource : null }));
+    expert_route: expert ? routeMetadata : null }));
   const lines = createInterface({ input: process.stdin });
   for await (const line of lines) {
     if (line.trim()) console.log(JSON.stringify(decide(JSON.parse(line), policy, planner)));

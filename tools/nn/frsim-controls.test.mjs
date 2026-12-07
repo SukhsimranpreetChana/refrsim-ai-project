@@ -6,7 +6,7 @@ import { towerRect } from '../../js/nav.js';
 import { ROBOTS } from '../../js/robotConfigs.js';
 import { fieldNavigation, keyboardCommand } from './frsim-controls.mjs';
 import { DrivePlanner } from './frsim-drive-planner.mjs';
-import { ExpertCycles, expertPose } from './frsim-expert-cycles.mjs';
+import { ExpertCycles, expertPose, loadExpertRoute } from './frsim-expert-cycles.mjs';
 import { SoloPlanner, scoringWindow } from './frsim-solo-planner.mjs';
 
 const cfg = ROBOTS['4414'];
@@ -95,6 +95,86 @@ test('the expert route commands continuous progress from its supported start', (
   assert.ok(Math.abs(second.gamepad.turn) <= 1);
 });
 
+test('a custom expert route selects its own path and settled End Game volley', () => {
+  const route = loadExpertRoute(new URL('./frsim-4414-700-route.json', import.meta.url));
+  const planner = new ExpertCycles({ route });
+  const start = expertPose(0, route);
+  const opening = observation(0, .08, start.x, start.z, { phase: 'auto', clock_s: 20, inside_blue_zone: true });
+  planner.command(robotAt(start.x, start.z), idle, planner.observe(opening));
+
+  const pose = expertPose(142, route);
+  assert.notDeepEqual(pose, expertPose(142));
+  const late = observation(142, .48, pose.x, pose.z, { phase: 'endgame', clock_s: 21, inside_blue_zone: true });
+  const volley = planner.command(robotAt(pose.x, pose.z), idle, planner.observe(late));
+  assert.equal(volley.solo_plan.kind, 'settled_refill_volley');
+  assert.deepEqual(volley.gamepad, { right: 0, forward: 0, turn: 0, intake: false, score: true, outtake: false });
+});
+
+test('the refill route moves its pickup toward visible FUEL and rejoins after the sweep', () => {
+  const route = loadExpertRoute(new URL('./frsim-4414-refill-route.json', import.meta.url));
+  const planner = new ExpertCycles({ route });
+  const scan = route.refill_scans[0];
+  const center = expertPose(scan.center, route);
+  const fuel = Array.from({ length: 24 }, (_, index) => [center.x + scan.range, -.9 + .08 * index]);
+  const pose = planner.refillPose({ phase: 'endgame', fuel }, scan.at);
+  assert.equal(pose(scan.center).x, center.x + scan.range);
+  assert.deepEqual(pose(scan.from - .1), expertPose(scan.from - .1, route));
+  assert.deepEqual(pose(scan.to + .1), expertPose(scan.to + .1, route));
+  assert.equal(planner.refillPose({ phase: 'endgame', fuel: [] }, scan.from)(scan.center).x, pose(scan.center).x);
+});
+
+test('the adaptive refill follows a visible FUEL strip before settling inside the zone', () => {
+  const route = loadExpertRoute(new URL('./frsim-4414-747-route.json', import.meta.url));
+  const { adaptiveRefill } = new ExpertCycles({ route });
+  const reference = time => expertPose(time, route);
+  const input = { phase: 'endgame', position_x_m: -2.4, position_z_m: 2.6,
+    yaw_rad: 0, observed_hopper_fill: .08, fuel: [], inside_blue_zone: false };
+  assert.equal(adaptiveRefill.pose(input, 136.65, reference), reference);
+
+  input.fuel = Array.from({ length: 56 }, (_, index) => [1.32 + .1 * (index % 4), 1.68 - .24 * (index >> 2)]);
+  const pickup = adaptiveRefill.pose(input, 136.65, reference);
+  assert.ok(pickup(138.3).x > .55);
+  assert.ok(pickup(141.9).x <= -5.05);
+  assert.equal(adaptiveRefill.settled(139, false), false);
+  assert.equal(adaptiveRefill.settled(142, false), true);
+});
+
+test('a route scoring pause preserves drive and intake and releases the score trigger', () => {
+  const route = loadExpertRoute(new URL('./frsim-4414-755-route.json', import.meta.url));
+  const start = expertPose(0, route);
+  const position = expertPose(121, route);
+  const late = observation(121, .52, position.x, position.z, { phase: 'shift4', clock_s: 42,
+    yaw_rad: position.yaw, inside_blue_zone: true });
+  const run = candidate => {
+    const planner = new ExpertCycles({ route: candidate });
+    planner.command(robotAt(start.x, start.z), idle, planner.observe(observation(0, .08, start.x, start.z,
+      { phase: 'auto', clock_s: 20, inside_blue_zone: true })));
+    return planner.command({ ...robotAt(position.x, position.z), yaw: position.yaw }, idle, planner.observe(late));
+  };
+  const normal = run({ ...route, scoring_pauses_s: [] });
+  const paused = run(route);
+  assert.equal(normal.executed.shoot, true);
+  assert.deepEqual(paused.executed, { ...normal.executed, shoot: false });
+  assert.equal(paused.gamepad.score, false);
+  assert.equal(paused.gamepad.intake, true);
+});
+
+test('a guarded expert pass accounts for motion toward the center of the field', () => {
+  const route = loadExpertRoute(new URL('./frsim-4414-frontier-route.json', import.meta.url));
+  const planner = new ExpertCycles({ route });
+  const start = expertPose(0, route);
+  planner.command(robotAt(start.x, start.z), idle, planner.observe(observation(0, .08, start.x, start.z,
+    { phase: 'auto', clock_s: 20, inside_blue_zone: true })));
+  const pose = expertPose(42, route);
+  const robot = { ...robotAt(pose.x, pose.z), yaw: pose.yaw };
+  const passing = { phase: 'shift1', clock_s: 121, yaw_rad: pose.yaw,
+    hub_lights: { blue: false, red: true }, inside_blue_zone: false };
+  const clear = planner.observe(observation(42, .45, pose.x, pose.z, passing));
+  assert.equal(planner.command(robot, idle, clear).executed.pass, true);
+  const turningIn = planner.observe(observation(42, .45, pose.x, pose.z, { ...passing, velocity_mps: [0, 3.4] }));
+  assert.equal(planner.command(robot, idle, turningIn).executed.pass, false);
+});
+
 test('a missing hopper reading at the expert start holds position until clearance is confirmed', () => {
   const planner = new ExpertCycles();
   const start = expertPose(0);
@@ -123,6 +203,22 @@ test('the expert start hold expires and yields immediately to the loaded trench 
     assert.ok(blocked.reasons.includes('expert_loaded_trench'));
     assert.ok(!blocked.reasons.includes('expert_wait_preload_read'));
   }
+});
+
+test('the expert controller releases the score trigger before the late AUTO exit', () => {
+  const planner = new ExpertCycles();
+  const start = expertPose(0);
+  const initial = { phase: 'auto', clock_s: 20, yaw_rad: start.yaw, inside_blue_zone: true };
+  planner.command({ ...robotAt(start.x, start.z), yaw: start.yaw }, idle,
+    planner.observe(observation(0, .08, start.x, start.z, initial)));
+
+  const pose = expertPose(19);
+  const live = planner.observe(observation(19, .08, pose.x, pose.z,
+    { ...initial, clock_s: 1, yaw_rad: pose.yaw }));
+  const control = planner.command({ ...robotAt(pose.x, pose.z), yaw: pose.yaw }, idle, live);
+
+  assert.equal(control.solo_plan.kind, 'expert_cycle');
+  assert.equal(control.gamepad.score, false);
 });
 
 test('the expert route falls back at the opposite trench start', () => {

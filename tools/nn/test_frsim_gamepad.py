@@ -1,3 +1,6 @@
+from importlib.util import module_from_spec, spec_from_file_location
+import json
+from pathlib import Path
 import sys
 import time
 from types import SimpleNamespace
@@ -81,6 +84,31 @@ class GamepadLeaseTest(TestCase):
             assert drive.abort_reason == 'focus_lost' and drive.keys() == [] and pad.device.sent[-1]['rt'] == 0
         finally:
             drive.close('end')
+
+
+class LiveRouteTest(TestCase):
+    def test_windows_driver_forwards_the_selected_route_to_the_policy(self):
+        directory = Path(__file__).resolve().parent
+        spec = spec_from_file_location('frsim_match', directory / 'frsim-match.py')
+        match = module_from_spec(spec)
+        spec.loader.exec_module(match)
+        path = directory / 'frsim-4414-755-route.json'
+        route = json.loads(path.read_text())
+
+        def observation(t, phase, clock, fill):
+            x, z, yaw = route['pose_x_z_yaw'][t * route['samples_per_second']]
+            return {'phase': phase, 'clock_s': clock, 'capture_s': t, 'hopper_fill': fill,
+                    'position_x_m': x, 'position_z_m': z, 'yaw_rad': yaw, 'velocity_mps': [0, 0],
+                    'omega_rad_s': 0, 'inside_blue_zone': True, 'hub_lights': {'blue': True, 'red': False},
+                    'scores': {'blue': 0, 'red': 0}, 'fuel': [], 'drive_frame': 'robot'}
+
+        with match.LivePolicy(match.CHECKPOINT, match.TRANSFER, solo_feed=True,
+                              gamepad=object(), expert_route=path) as policy:
+            self.assertEqual(policy.metadata['expert_route'], {'path': str(path)})
+            policy.decide(observation(0, 'auto', 20, .08))
+            controls = policy.decide(observation(121, 'shift4', 42, .52))['controls']
+        self.assertTrue(controls['gamepad']['intake'])
+        self.assertFalse(controls['gamepad']['score'])
 
 
 if __name__ == '__main__':
