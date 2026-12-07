@@ -1,9 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { BLUE, BUMP, HUB } from '../../js/constants.js';
-import { assignStarts, startPose } from '../../js/auto.js';
+import { startPose } from '../../js/auto.js';
 import { Field } from '../../js/field.js';
-import { matchEntries } from '../../js/game.js';
 import { towerRect } from '../../js/nav.js';
 import { BUMPER_T, ROBOTS } from '../../js/robotConfigs.js';
 import { fieldNavigation, keyboardCommand } from './frsim-controls.mjs';
@@ -279,17 +278,53 @@ test('the expert route accepts Right Trench position variation and early diagona
   }
 });
 
-test('Diagonal midfield selects its own angled Right Trench spawn in Blue 4414 practice', () => {
-  const settings = { matchMode: 'practice', alliance: BLUE, robot: '4414', auto: 'diagonal4414', start: 'leftTrench' };
-  const [{ start, plan }] = assignStarts(matchEntries(settings));
-  const size = { halfL: cfg.frame.length / 2 + BUMPER_T, halfW: cfg.frame.width / 2 + BUMPER_T };
-  const angled = startPose(start, size, BLUE, null, plan);
-  const stock = startPose('rightTrench', size, BLUE);
-  assert.equal(start, 'rightTrench');
-  assert.equal(angled.z, stock.z);
-  assert.ok(angled.yaw > .20 && angled.yaw < .32);
-  assert.ok(angled.x > stock.x);
-  assert.equal(matchEntries({ ...settings, matchMode: '1v1' })[0].plan, undefined);
+test('FRSim’s diagonal route takes either trench from the observed start pose', () => {
+  const route = loadExpertRoute(new URL('./frsim-4414-diagonal-route.json', import.meta.url));
+  for (const [x, z] of [[-3.512, -3.50], [-4.29, -3.26], [-4.62, 3.43], [-3.82, 3.32]]) {
+    const planner = new ExpertCycles({ route });
+    const side = Math.sign(z);
+    const launch = planner.observe(observation(0, 0, x, z, { phase: 'auto', clock_s: 20, yaw_rad: null }));
+    const result = planner.command(robotAt(x, z), idle, launch);
+    assert.equal(result.solo_plan?.kind, 'expert_cycle');
+    assert.ok(result.reasons.includes('expert_trench_exit'));
+    assert.ok(result.executed.vx > 1.5);
+    assert.equal(result.gamepad.turn, 0);
+    assert.equal(result.gamepad.intake, false);
+    assert.equal(result.gamepad.score, false);
+    assert.equal(Math.sign(result.solo_plan.target.z), side);
+
+    const mid = robotAt(-1.23, side * 2.52);
+    const observed = planner.observe(observation(1.3, 0, mid.pos.x, mid.pos.z,
+      { phase: 'auto', clock_s: 19, clock_age_s: .30, yaw_rad: side * .27 }));
+    const sweep = planner.command({ ...mid, yaw: side * .27 }, idle, observed);
+    assert.equal(sweep.solo_plan?.kind, 'expert_cycle');
+    assert.ok(sweep.executed.vz * side < 0);
+    assert.deepEqual(planner.poseAt(60), expertPose(60, route));
+  }
+});
+
+test('FRSim’s diagonal launch preserves trench clearance for a loaded robot', () => {
+  const route = loadExpertRoute(new URL('./frsim-4414-diagonal-route.json', import.meta.url));
+  const planner = new ExpertCycles({ route });
+  const robot = robotAt(-3.51, -3.50);
+  const input = planner.observe(observation(0, .62, robot.pos.x, robot.pos.z,
+    { phase: 'auto', clock_s: 20, high_hopper_fuel: true }));
+  const control = planner.command(robot, idle, input);
+  assert.ok(control.reasons.includes('expert_loaded_trench'));
+  assert.ok(!control.reasons.includes('expert_trench_exit'));
+});
+
+test('the diagonal route waits until it has cleared the trench before feeding', () => {
+  const route = loadExpertRoute(new URL('./frsim-4414-diagonal-route.json', import.meta.url));
+  const planner = new ExpertCycles({ route });
+  const start = expertPose(0, route);
+  planner.command(robotAt(start.x, start.z), idle, planner.observe(observation(0, .08, start.x, start.z,
+    { phase: 'auto', clock_s: 20 })));
+  const decideAt = (time, x, z) => planner.command(robotAt(x, z), idle, planner.observe(observation(time, .38, x, z,
+    { phase: 'shift1', clock_s: 163 - time, inside_blue_zone: false, hub_lights: { blue: false, red: true } })));
+  assert.equal(decideAt(36.25, -2.47, 3.41).gamepad.score, false);
+  const beyond = expertPose(37.08, route);
+  assert.equal(decideAt(37.08, beyond.x, beyond.z).gamepad.score, true);
 });
 
 test('an expert feed corridor uses the right trigger only in the observed inactive window', () => {

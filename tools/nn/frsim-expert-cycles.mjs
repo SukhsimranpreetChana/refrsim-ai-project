@@ -12,6 +12,10 @@ const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 const angleError = (target, yaw) => Math.atan2(Math.sin(target - yaw), Math.cos(target - yaw));
 const gamepadTurnRate = 4.8;
 const phaseEnds = { auto: 20, transition: 33, shift1: 58, shift2: 83, shift3: 108, shift4: 133, endgame: 163 };
+const trenchInnerZ = HALF_W - TRENCH.clearWidth;
+const trenchCenterZ = HALF_W - TRENCH.clearWidth / 2;
+const blueTrenchEnd = Field.hubCenter(BLUE).x + TRENCH.depth / 2;
+const validPose = pose => Array.isArray(pose) && pose.length === 3 && pose.every(Number.isFinite);
 
 export const expertRouteSource = { total: episode.blue_total, personal_fuel: episode.personal_fuel };
 
@@ -20,8 +24,15 @@ export function loadExpertRoute(path) {
   const poses = route?.pose_x_z_yaw;
   const hz = route?.samples_per_second;
   if (!Number.isFinite(hz) || hz <= 0 || !Array.isArray(poses) || (poses.length - 1) / hz < phaseEnds.endgame
-      || poses.some(pose => !Array.isArray(pose) || pose.length !== 3 || !pose.every(Number.isFinite))) {
+      || poses.some(pose => !validPose(pose))) {
     throw new Error('Expected a full-match expert route with finite x, z and yaw samples');
+  }
+  const alternate = route.opposite_trench_opening;
+  if (alternate !== undefined && (!Array.isArray(alternate) || alternate.length <= phaseEnds.auto * hz
+      || alternate.length >= poses.length || alternate.some(pose => !validPose(pose))
+      || Math.abs(poses[0][1]) < trenchInnerZ || Math.abs(alternate[0][1]) < trenchInnerZ
+      || poses[0][1] * alternate[0][1] >= 0)) {
+    throw new Error('Expected an opening from the opposite trench that rejoins the full-match route');
   }
   for (const [phase, window] of Object.entries(route.feed_windows_s ?? {})) {
     if (!Object.hasOwn(phaseEnds, phase) || !Array.isArray(window) || window.length !== 2
@@ -98,10 +109,11 @@ export class ExpertCycles {
   constructor({ speed = 14.1 * .3048, route = episode } = {}) {
     this.speed = speed;
     this.route = route;
-    this.poseAt = time => expertPose(time, route);
+    this.poseAt = time => expertPose(time, this.route);
     this.guard = new DrivePlanner({ feed: true, analog: true });
     this.clock = null;
     this.startedOnRoute = null;
+    this.trenchStartSide = null;
     this.lightSince = null;
     this.lastLight = -Infinity;
     this.lastSeen = null;
@@ -180,30 +192,36 @@ export class ExpertCycles {
 
   command(robot, model, input) {
     const t = this.matchTime(input);
-    const routePose = this.refillPose(input, t);
-    const expertPose = this.adaptiveRefill?.pose(input, t, routePose) ?? routePose;
     const { x, z } = robot.pos;
     if (t !== null && this.startedOnRoute === null) {
-      const start = expertPose(0);
-      const trenchInnerZ = HALF_W - TRENCH.clearWidth;
+      const start = this.poseAt(0);
+      const alternate = this.route.opposite_trench_opening;
       const fromLine = x - Field.allianceLineX(BLUE);
-      const trenchExit = Field.hubCenter(BLUE).x + TRENCH.depth / 2;
-      const sideZ = z * Math.sign(start.z);
       // Vision may acquire the robot after its AUTO has already driven out of the TRENCH.
-      const earlyReach = clamp((t + .30) * robot.cfg.drive.maxSpeed, 1.15, 4.60);
-      const laneInnerZ = trenchInnerZ - .16 - .72 * Math.max(0, x - trenchExit);
-      const sameTrench = Math.abs(start.z) >= trenchInnerZ && fromLine >= -1.15 && fromLine <= earlyReach
-        && sideZ >= laneInnerZ && sideZ <= HALF_W + .10;
+      const earlyReach = clamp((t + .30) * (alternate ? this.speed : robot.cfg.drive.maxSpeed), 1.15, 4.60);
+      const laneInnerZ = trenchInnerZ - .16 - .72 * Math.max(0, x - blueTrenchEnd);
+      const inTrenchLane = Math.abs(start.z) >= trenchInnerZ && fromLine >= -1.15 && fromLine <= earlyReach
+        && Math.abs(z) >= laneInnerZ && Math.abs(z) <= HALF_W + .10;
+      const sameTrench = inTrenchLane && z * start.z > 0;
+      const adaptiveTrench = alternate && inTrenchLane && Math.abs(z) >= 1.65;
       this.startedOnRoute = input.phase === 'auto' && t <= 2.2
-        && (Math.hypot(x - start.x, z - start.z) < .88 || sameTrench);
+        && (Math.hypot(x - start.x, z - start.z) < .88 || sameTrench || !!adaptiveTrench);
+      if (this.startedOnRoute && adaptiveTrench) {
+        this.trenchStartSide = Math.sign(z);
+        if (!sameTrench) {
+          this.route = { ...this.route, pose_x_z_yaw: [...alternate, ...this.route.pose_x_z_yaw.slice(alternate.length)] };
+        }
+      }
     }
+    const routePose = this.refillPose(input, t);
+    const expertPose = this.adaptiveRefill?.pose(input, t, routePose) ?? routePose;
     let target = this.startedOnRoute && t !== null ? expertPose(t) : null;
     const gap = target ? Math.hypot(target.x - x, target.z - z) : Infinity;
     const blockedTrench = !input.trench_open && underTrench(x, z, .06);
     if (target && blockedTrench && input.phase === 'auto' && t <= .65
         && !input.carrying_fuel && !input.high_hopper_fuel && (input.observed_hopper_fill ?? 0) < .24) {
       const start = expertPose(0);
-      if (Math.hypot(x - start.x, z - start.z) < .48) {
+      if (this.trenchStartSide !== null || Math.hypot(x - start.x, z - start.z) < .48) {
         // Wait briefly for a usable hopper reading before leaving the starting trench.
         const stop = { vx: 0, vz: 0, omega: 0, intake: false, shoot: false, pass: false, outtake: false };
         const control = keyboardCommand(robot, stop, input, { analog: true });
@@ -217,6 +235,19 @@ export class ExpertCycles {
       control.reasons.push(this.startedOnRoute === false ? 'expert_start_mismatch'
         : blockedTrench ? 'expert_loaded_trench' : 'expert_route_unavailable');
       return gamepadControl(control, input, robot, this.speed);
+    }
+
+    if (this.trenchStartSide !== null && input.phase === 'auto' && t <= 2.4 && x < blueTrenchEnd + .44
+        && z * this.trenchStartSide >= trenchInnerZ - .16 && input.trench_open) {
+      // Preserve the pre-match angle and center the chassis until its rear clears the trench.
+      const laneZ = this.trenchStartSide * trenchCenterZ;
+      const lateralError = laneZ - z;
+      const command = { vx: this.speed * clamp(1 - 1.45 * Math.abs(lateralError), .34, .94),
+        vz: clamp(4 * lateralError, -.84, .84), omega: 0, intake: false, shoot: false, pass: false, outtake: false };
+      const control = keyboardCommand(robot, command, input, { analog: true, routeClear: true });
+      control.reasons.push('expert_trench_exit');
+      return gamepadControl({ ...control, solo_plan: { kind: 'expert_cycle', target, reference_time_s: t,
+        route_error_m: gap, command } }, input, robot, this.speed);
     }
 
     const behind = expertPose(t - .13), ahead = expertPose(t + .20);
@@ -277,7 +308,10 @@ export class ExpertCycles {
 
     const trench = underTrench(x, z, .32);
     const feedWindow = this.route.feed_windows_s?.[input.phase];
-    const feedTime = feedWindow && t >= feedWindow[0] - .55 && t <= feedWindow[1] + .45;
+    // A short feed beside the trench can deflect toward the HUB. Clear the arm and skirt first.
+    const feedX = x + .42 * Math.min(0, vx, input.velocity_mps?.[0] ?? 0);
+    const besideTrench = this.route.opposite_trench_opening && Math.abs(z) >= trenchInnerZ && feedX < blueTrenchEnd + 1.50;
+    const feedTime = feedWindow && !besideTrench && t >= feedWindow[0] - .55 && t <= feedWindow[1] + .45;
     let safeDemonstration = true;
     if (this.route.guarded_feed_phases?.includes(input.phase)) {
       const [driveX, driveZ] = input.velocity_mps ?? [0, 0];

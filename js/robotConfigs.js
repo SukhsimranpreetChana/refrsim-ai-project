@@ -1336,7 +1336,6 @@ ROBOT_ORDER.push('7769');
 
 export const AUTO_ROUTINES = {
   best: { name: 'Best for this robot', desc: 'The team\'s own AUTO where their code is public (8793, 2910, 1678, 604, 1114, 581: from the side it starts on), otherwise the highest-scoring AUTO found for the robot (its own start position, NEUTRAL ZONE sweeps and DEPOT runs), or else the preload and a NEUTRAL ZONE sweep.' },
-  diagonal4414: { name: 'Diagonal midfield (4414)', desc: 'Starts Blue 4414 angled inward at Right Trench, clears the arm, then turns diagonally to collect midfield FUEL.' },
   none: { name: 'No auto', desc: 'Robot sits still.' },
   preload: { name: 'Score preload', desc: 'Spin up and shoot the preloaded FUEL from the start line.' },
   depot: { name: 'Preload + Depot', desc: 'Shoot the preload, collect the 24 FUEL in the DEPOT, drive back and shoot.' },

@@ -171,6 +171,7 @@ async function main() {
   const routeMetadata = route ? { path: resolve(routePath) } : expertRouteSource;
   console.log(JSON.stringify({ ...metadata, solo_plan: solo, solo_feed: feed,
     expert_route: expert ? routeMetadata : null,
+    expert_route_either_trench: expert && !!route?.opposite_trench_opening,
     expert_route_start: expert ? expertPose(0, route) : null }));
   const lines = createInterface({ input: process.stdin });
   for await (const line of lines) {

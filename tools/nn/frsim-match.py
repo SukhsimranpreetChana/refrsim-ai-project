@@ -425,7 +425,10 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
                         finish = 'expert_start_mismatch'
                         expected = policy.metadata['expert_route_start']
                         x, z = row['position_x_m'], row['position_z_m']
-                        if abs(expected['z']) > 2.75:
+                        if policy.metadata.get('expert_route_either_trench'):
+                            reason_detail = ('Place Blue 4414 at either trench in FRSim’s Starting spot map. '
+                                             'Arm with F8 before starting a fresh Normal match.')
+                        elif abs(expected['z']) > 2.75:
                             trench = 'Right Trench' if expected['z'] > 0 else 'Left Trench'
                             reason_detail = (f'This expert route needs a fresh start in {trench}. '
                                              'Select that lane and arm with F8 before starting the match.')
