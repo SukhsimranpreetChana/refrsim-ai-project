@@ -105,7 +105,7 @@ function departure(robot, canTrench) {
   }).sort((a, b) => a.cost - b.cost)[0].target;
 }
 
-export function sweepCandidates(robot, input, nav, atHome, minX = -7.70, maxX = 2.8, straight = atHome) {
+export function sweepCandidates(robot, input, nav, atHome, minX = -7.70, maxX = 2.8, straight = atHome, options = null) {
   const cells = new Map();
   const { x, z } = robot.pos;
   for (const [bx, bz] of input.fuel) {
@@ -127,20 +127,28 @@ export function sweepCandidates(robot, input, nav, atHome, minX = -7.70, maxX = 
     const d = distance(robot.pos, target);
     if (d < .60) continue;
     const ux = (target.x - x) / d, uz = (target.z - z) / d;
+    const through = options ? 1.18 : .65;
     const end = {
-      x: clamp(target.x + .65 * ux, atHome ? -7.70 : minX, atHome ? homeX : input.phase === 'auto' ? -.06 : maxX),
-      z: clamp(target.z + .65 * uz, -3.49, 3.49),
+      x: clamp(target.x + through * ux, atHome ? -7.70 : minX, atHome ? homeX : input.phase === 'auto' ? -.06 : maxX),
+      z: clamp(target.z + through * uz, -3.49, 3.49),
     };
-    if (!nav.free(end.x, end.z) || (straight && !nav.los(x, z, end.x, end.z))) continue;
+    if (!nav.free(end.x, end.z) || (straight && !nav.los(x, z, end.x, end.z))
+        || (options?.accept && !options.accept(end))) continue;
+    const run = options ? distance(robot.pos, end) : d + .90;
+    if (options && (run < .60 || run > options.maxRun)) continue;
+    const dx = options ? (end.x - x) / run : ux;
+    const dz = options ? (end.z - z) / run : uz;
     let fuel = 0;
     for (const [bx, bz] of input.fuel) {
-      const along = (bx - x) * ux + (bz - z) * uz;
-      const cross = (bz - z) * ux - (bx - x) * uz;
-      if (along > .25 && along <= d + .9 && Math.abs(cross) <= .45) fuel++;
+      const along = (bx - x) * dx + (bz - z) * dz;
+      const cross = (bz - z) * dx - (bx - x) * dz;
+      if (along > .25 && along <= run && Math.abs(cross) <= (options ? .53 : .45)) fuel++;
     }
     const depth = atHome ? Math.abs(end.x - replay.scoring_zone_x_m) : 0;
-    candidates.push({ ...end, face: Math.atan2(-uz, ux), fuel, pickup: target,
-      merit: fuel / (.9 + d) - .12 * depth });
+    // A nearby handful can be useful on a deadline, but it should not beat a full intake-width sweep.
+    const merit = options ? fuel - 3.2 * run - .55 * depth
+      : fuel / (.9 + d) - .12 * depth;
+    candidates.push({ ...end, face: Math.atan2(-dz, dx), fuel, pickup: target, merit });
   }
   return candidates.sort((a, b) => b.merit - a.merit).slice(0, 5);
 }

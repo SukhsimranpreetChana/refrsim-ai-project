@@ -5,7 +5,17 @@ from PIL import Image
 from scipy.ndimage import distance_transform_edt, find_objects, label, maximum_filter
 
 from frsim_camera import FIELD_SIZE, HOME_CLEAR_X_M, OPTICAL_CENTER, project, rail_pixel
+from frsim_field_tags import FIELD_CONSTANTS, js_value
 from frsim_world_pose import Heading, WorldPose, body_rail, rear_heading
+
+
+INCH = js_value(FIELD_CONSTANTS, 'IN')
+HUB_HALF_WIDTH = 47 * INCH / 2
+HUB_X = js_value(FIELD_CONSTANTS, 'FIELD_L') / 2 - 158.6 * INCH - HUB_HALF_WIDTH
+BUMP_HALF_DEPTH = 44.4 * INCH / 2
+BUMP_WIDTH = 73 * INCH
+BUMP_HEIGHT = 6.513 * INCH
+FUEL_RADIUS = .075
 
 
 def yellow(rgb):
@@ -42,8 +52,26 @@ def high_hopper_fuel(rgb, projection, x, z):
     return bool(yellow(rgb[v - 10:v + 10, u - 36:u + 36]).mean() >= .24)
 
 
+def fuel_surface_depth(center, rays):
+    """Intersect the camera rays with the carpet and the two faces of each BUMP."""
+    depth = (FUEL_RADIUS - center[1]) / rays[:, 1]
+    for hub in (-HUB_X, HUB_X):
+        for side in (-1, 1):
+            slope = -side * BUMP_HEIGHT / BUMP_HALF_DEPTH
+            denominator = rays[:, 1] - slope * rays[:, 0]
+            parallel = np.abs(denominator) < 1e-8
+            height = FUEL_RADIUS + BUMP_HEIGHT + slope * (center[0] - hub)
+            hit = (height - center[1]) / np.where(parallel, 1., denominator)
+            dx = side * (center[0] + hit * rays[:, 0] - hub)
+            z = np.abs(center[2] + hit * rays[:, 2])
+            on_ramp = (~parallel & (hit > 0) & (dx >= 0) & (dx <= BUMP_HALF_DEPTH)
+                       & (z >= HUB_HALF_WIDTH) & (z <= HUB_HALF_WIDTH + BUMP_WIDTH))
+            depth = np.where(on_ramp, np.minimum(depth, hit), depth)
+    return depth
+
+
 def visible_fuel(rgb, projection, rail):
-    """Estimate visible ball centers on a plane 7.5 cm above the carpet."""
+    """Estimate visible ball centers above the field surface."""
     if projection is None:
         return [], None
     center, basis, focal = projection
@@ -64,10 +92,10 @@ def visible_fuel(rgb, projection, rail):
     rays = np.column_stack(((px - OPTICAL_CENTER) / focal, np.ones(len(px)))) @ basis
     downward = rays[:, 1] < -.075
     pixels, rays = px[downward], rays[downward]
-    depth = (.075 - center[1]) / rays[:, 1]
+    depth = fuel_surface_depth(center, rays)
     points = center + depth[:, None] * rays
     widths = radius[np.rint(pixels[:, 1] / 2).astype(int), np.rint(pixels[:, 0] / 2).astype(int)]
-    expected = .075 * focal / (2 * depth)
+    expected = FUEL_RADIUS * focal / (2 * depth)
     on_field = ((np.abs(points[:, 0]) < 8.25) & (np.abs(points[:, 2]) < 4.02)
                 & (widths >= expected * .36) & (widths <= expected * 2.1))
     camera = {'center': center.tolist(), 'basis': basis.tolist(), 'focal': focal,

@@ -1,17 +1,4 @@
-# Blue 4414 scoring checkpoint
-
-The 803 route scored **803 personal FUEL with zero fouls** in a full 6 Hz headless match on seed 72603. Both new routes sweep midfield earlier in Shift 1 and release the score trigger at the center crossing and through a sharp Shift 4 turn. The 803 route also changes the loaded return over the BUMP. End Game pickup paths use visible FUEL.
-
-| Seed | 755 route | 800 route | 803 route |
-| --- | ---: | ---: | ---: |
-| 68815 | 755 | 764 | 768 |
-| 71910 | 755 | 742 | 703 |
-| 72603 | 716 | 800 | 803 |
-| 72604 | 682 | 741 | 751 |
-
-These runs placed Blue 4414 at x = −3.7415 m, z = +3.414 m with eight preload FUEL and let the benchmark controller drive during AUTO and Teleop. The even seeds used simulated hopper occlusion. All runs in the table recorded zero fouls.
-
-## Live 4414 in FRSim on Windows
+# Live Blue 4414 in FRSim on Windows
 
 Open [FRSim REBUILT](https://rebuilt.frsim.com/) and choose **Singleplayer**, **Blue**, and **4414 RIPCURRENT**. Select **Normal match** under **Rules**. Place 4414 at either starting trench and leave the robot facing straight down the field. The driver centers the robot through the trench before turning toward midfield.
 
@@ -30,12 +17,29 @@ python -c "import vgamepad as vg; pad = vg.VX360Gamepad(); pad.update(); print('
 Run the controller from PowerShell in the GitHub checkout. Use the game window's capture rectangle for `--screen`. Focus FRSim, hold **F8** once to arm, and select **Start Match**.
 
 ```powershell
-python tools/nn/frsim-match.py --screen '0,0,2560,1384' --solo-feed --expert-cycles --expert-route tools/nn/frsim-4414-live-route.json --log runs/frsim-4414-live-v2.jsonl
+python tools/nn/frsim-match.py --screen '0,0,2560,1384' --solo-feed --expert-cycles --expert-route tools/nn/frsim-4414-live-route.json --log runs/frsim-4414-stockpile-live.jsonl
 ```
 
-Look for `Expert route active.` in the terminal. During a parked volley the driver holds the chassis heading and releases the intake. It can briefly release the intake after a stalled pickup, commit to a missed pile, or push a dense batch over an open bump during an inactive shift. Ground detections come from the current camera image and a short memory of recent views. Leave FRSim focused through the results screen so the log can read personal FUEL.
+Look for `Expert route active.` in the terminal. Leave FRSim focused through the results screen so the log can read personal FUEL.
 
-## Headless benchmark
+The driver clears the starting TRENCH before correcting toward the midfield sweep. It estimates how many balls fit along the entire intake path before leaving the current route for a pile. Field tags locate the robot relative to the HUB, BUMPS and TRENCHES. The camera projects FUEL onto the carpet and ramp surfaces and keeps a short record of piles hidden by field structures.
+
+During an inactive shift, the driver passes in clear lanes and saves the last pickup for the next scoring window. A loose-FUEL push requires an open TRENCH, a clear route under the arm and a pile already in the lane. A loaded return uses a BUMP. The driver holds the chassis heading and releases the intake for a parked volley.
+
+The passing cutoff and opening sweep were checked against the 1,266- and 1,282-point solo FRSim replays and the 1,119-point recording. The latest Windows match log showed 507 on the Blue HUD. The revised controller still needs a full Windows match with confirmed personal FUEL.
+
+Three 6 Hz headless runs with one frame of observation delay scored 616, 673 and 721 personal FUEL with zero fouls. The hopper held 76–110 FUEL at the starts of the scoring shifts in those runs. A separate staged push moved 20 of 20 loose balls through each TRENCH.
+
+## Earlier headless benchmarks
+
+| Seed | 755 route | 800 route | 803 route |
+| --- | ---: | ---: | ---: |
+| 68815 | 755 | 764 | 768 |
+| 71910 | 755 | 742 | 703 |
+| 72603 | 716 | 800 | 803 |
+| 72604 | 682 | 741 | 751 |
+
+These 6 Hz runs placed Blue 4414 at x = −3.7415 m, z = +3.414 m with eight preload FUEL. The even seeds used simulated hopper occlusion. All runs in the table recorded zero fouls.
 
 Reproduce the earlier 803 headless benchmark with the expert route driving both AUTO and Teleop. Personal FUEL appears under `reward.robot_fuel`.
 

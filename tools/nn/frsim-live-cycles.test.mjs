@@ -27,9 +27,12 @@ test('a straight FRSim start turns inward after clearing the trench', () => {
   assert.ok(first.reasons.includes('expert_trench_exit'));
   assert.equal(first.gamepad.turn, 0);
   const next = pilot.command(robotAt(-2.22, -3.32), idle, auto(1.05, -2.22, -3.32, 19));
-  assert.ok(next.reasons.includes('expert_diagonal_after_trench'));
+  assert.ok(next.reasons.includes('auto_diagonal'));
   assert.ok(next.executed.vx > 0 && next.executed.vz > 0);
   assert.equal(next.executed.intake, true);
+  const sweep = pilot.command(robotAt(-.82, -2.12), idle, auto(1.88, -.82, -2.12, 19));
+  assert.ok(sweep.reasons.includes('auto_midfield_sweep'));
+  assert.ok(sweep.executed.vz > 1);
 });
 
 test('remembered fuel can survive a different camera view and clears after an empty view', () => {
@@ -47,6 +50,18 @@ test('remembered fuel can survive a different camera view and clears after an em
   map.observe({ ...state, capture_s: 2.2, fuel: [], camera });
   map.observe({ ...state, capture_s: 2.5, fuel: [] });
   assert.equal(map.remembered, 0);
+});
+
+test('a HUB occluding a pile does not clear it from the field map', () => {
+  const map = new FuelMap();
+  const camera = { center: [-5.5, 2.5, 0], basis: [[0, 0, 1], [0, -1, 0], [1, 0, 0]],
+    focal: 550, optical_center: [640, 300], size: [1280, 900], mask: [0, 0, 0, 0] };
+  const patch = [[-2.48, 0], [-2.46, .05]];
+  const state = { position_x_m: -5, position_z_m: 0, capture_s: 0, fuel: patch, camera };
+  map.observe(state);
+  map.observe({ ...state, capture_s: 1, fuel: [] });
+  map.observe({ ...state, capture_s: 1.2, fuel: [] });
+  assert.deepEqual(map.points, patch);
 });
 
 test('a parked scoring volley holds heading and retracts the intake', () => {
@@ -77,21 +92,73 @@ test('a stalled, loaded intake retracts briefly before resuming', () => {
   assert.equal(planner.shape(bot, state(2.04), replay).executed.intake, true);
 });
 
-test('a clear bump lane stages behind a pile and pushes straight home', () => {
+test('a clear trench stages behind a pile and pushes straight home', () => {
   const planner = new LiveCycles(4.3);
-  const fuel = Array.from({ length: 20 }, (_, i) => [-2.82 + .16 * (i % 5), 1.27 + .16 * Math.floor(i / 5)]);
+  const fuel = Array.from({ length: 20 }, (_, i) => [-2.82 + .16 * (i % 5), 3.14 + .16 * Math.floor(i / 5)]);
   const state = time => observation(time, { phase: 'shift1', clock_s: 122, inside_blue_zone: false, fuel,
-    hub_lights: { blue: false, red: true }, yaw_rad: Math.PI });
+    hub_lights: { blue: false, red: true }, yaw_rad: Math.PI, trench_open: true });
   const replay = control({ vx: 1.8, intake: true });
-  const approach = planner.choose(robotAt(-2.56, 1.52, Math.PI), state(0), replay);
-  assert.equal(approach.kind, 'push_fuel_home');
+  const approach = planner.choose(robotAt(-2.56, 3.37, Math.PI), state(0), replay);
+  assert.equal(approach.kind, 'push_fuel_through_trench');
   assert.ok(approach.command.vx > 0);
   const stage = approach.target;
   const push = planner.choose(robotAt(stage.x, stage.z, Math.PI), state(1), replay);
-  assert.equal(push.kind, 'push_fuel_home');
+  assert.equal(push.kind, 'push_fuel_through_trench');
   assert.ok(push.command.vx < -2);
   assert.equal(push.command.vz, 0);
   assert.equal(push.command.omega, 0);
   assert.equal(push.command.intake, false);
   assert.equal(push.command.pass, false);
+});
+
+test('a dense pile on a bump never becomes a push route', () => {
+  const planner = new LiveCycles(4.3);
+  const fuel = Array.from({ length: 30 }, (_, i) => [-2.82 + .14 * (i % 6), 1.22 + .14 * Math.floor(i / 6)]);
+  const state = observation(0, { phase: 'shift1', clock_s: 122, inside_blue_zone: false, fuel,
+    hub_lights: { blue: false, red: true }, yaw_rad: Math.PI, trench_open: true });
+  const plan = planner.choose(robotAt(-2.56, 1.52, Math.PI), state, control({ vx: 1.8, intake: true }));
+  assert.equal(plan.kind, 'feed_stockpile');
+  assert.equal(plan.command.intake, true);
+});
+
+test('an off-shift follows the pass lane, then holds a load for the opening volley', () => {
+  const planner = new LiveCycles(4.3);
+  const replay = control({ vx: -.9, intake: true });
+  const off = { phase: 'shift1', inside_blue_zone: false, hub_lights: { blue: false, red: true }, hopper_fill: .68 };
+  const feeding = planner.choose(robotAt(-.75, 1.72), observation(0, { ...off, clock_s: 123 }), replay);
+  assert.equal(feeding.kind, 'feed_stockpile');
+  assert.equal(feeding.command.pass, true);
+  const feedingReplay = control({ vx: -.9, intake: true, pass: true });
+  const packing = planner.choose(robotAt(-1.50, 1.52),
+    observation(17, { ...off, clock_s: 108, clock_age_s: .1 }), feedingReplay);
+  assert.equal(packing.kind, 'pack_hopper');
+  assert.equal(packing.command.pass, false);
+  const returning = planner.choose(robotAt(-2.36, 1.52), observation(20, { ...off, clock_s: 106 }), replay);
+  assert.equal(returning.kind, 'return_with_reserve');
+  assert.ok(returning.command.vx < 0);
+  assert.equal(returning.command.pass, false);
+  const home = robotAt(-5.55, 1.52);
+  const hold = planner.choose(home, observation(20.8, { ...off, clock_s: 106, inside_blue_zone: true,
+    hub_lights: { blue: false, red: null } }), replay);
+  assert.equal(hold.kind, 'hold_reserve');
+  assert.equal(hold.command.shoot, false);
+  const scoring = planner.choose(home, observation(21, { clock_s: 105, hopper_fill: .68 }), replay);
+  assert.equal(scoring.kind, 'score_reserved_load');
+  assert.equal(scoring.command.shoot, true);
+  assert.equal(scoring.command.intake, false);
+});
+
+test('a dense intake-width run wins over a smaller pile closer to the robot', () => {
+  const planner = new LiveCycles(4.3);
+  const large = Array.from({ length: 30 }, (_, i) => [-5.68 + .12 * (i % 5), -.64 + .15 * Math.floor(i / 5)]);
+  const small = Array.from({ length: 8 }, (_, i) => [-6.95 + .13 * (i % 4), -2.12 + .14 * Math.floor(i / 4)]);
+  const fuel = [...large, ...small];
+  const bot = robotAt(-5.5, -2.32);
+  const input = observation(0, { position_x_m: bot.pos.x, position_z_m: bot.pos.z, hopper_fill: .1, fuel });
+  planner.fuel.observe(input);
+  const replay = { ...control({ vx: -1.0, intake: true }), solo_plan: { route_error_m: 1.2 } };
+  const plan = planner.choose(bot, input, replay);
+  assert.equal(plan.kind, 'sweep_visible_fuel');
+  assert.ok(plan.expected_fuel >= 26);
+  assert.ok(plan.target.z > 0);
 });

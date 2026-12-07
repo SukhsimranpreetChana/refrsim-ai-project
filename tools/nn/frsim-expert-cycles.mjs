@@ -203,10 +203,11 @@ export class ExpertCycles {
   command(robot, model, input) {
     let control = this.routeCommand(robot, model, input);
     if (!this.live || !this.startedOnRoute) return control;
-    const plan = this.live.choose(robot, input, control);
+    const plan = this.live.choose(robot, input, control, this.trenchStartSide);
     if (plan) {
       control = keyboardCommand(robot, plan.command, input,
-        { analog: true, feed: plan.command.pass, keepHome: plan.command.shoot, keyboardTurnRate: gamepadTurnRate });
+        { analog: true, feed: plan.command.pass, keepHome: plan.command.shoot,
+          keyboardTurnRate: gamepadTurnRate, routeClear: plan.reuseMotion });
       control.reasons.unshift(plan.kind);
       control.solo_plan = plan;
     }
