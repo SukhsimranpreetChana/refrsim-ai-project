@@ -21,8 +21,18 @@ class VirtualXbox:
         try:
             import vgamepad
             self.device = vgamepad.VX360Gamepad()
-        except (ImportError, OSError, AssertionError) as error:
-            raise RuntimeError('Expert cycles need a working vgamepad Xbox 360 device on Windows') from error
+        except (ImportError, OSError, AssertionError, RuntimeError) as error:
+            if isinstance(error, ModuleNotFoundError) and error.name == 'vgamepad':
+                detail = 'Install the vgamepad Python package with "python -m pip install vgamepad".'
+            elif 'VIGEM_ERROR_BUS_NOT_FOUND' in str(error):
+                detail = (
+                    'VIGEM_ERROR_BUS_NOT_FOUND. Install the ViGEmBus Windows driver with '
+                    '"winget install --id ViGEm.ViGEmBus --exact --source winget --version 1.22.0". '
+                    'Restart Windows if prompted, then retry the match.'
+                )
+            else:
+                detail = str(error) or type(error).__name__
+            raise RuntimeError(f'Could not initialize a virtual Xbox 360 controller. {detail}') from error
         self.left_bumper = vgamepad.XUSB_BUTTON.XUSB_GAMEPAD_LEFT_SHOULDER
 
     def apply(self, state):

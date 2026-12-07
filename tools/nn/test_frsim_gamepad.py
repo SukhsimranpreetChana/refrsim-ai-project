@@ -53,6 +53,18 @@ class Keyboard:
 
 
 class GamepadLeaseTest(TestCase):
+    def test_missing_windows_bus_reports_the_driver_install_command(self):
+        error = RuntimeError('Error: VIGEM_ERROR_BUS_NOT_FOUND')
+        with self.assertRaisesRegex(RuntimeError, r'winget install --id ViGEm\.ViGEmBus') as raised:
+            with patch('builtins.__import__', side_effect=error):
+                VirtualXbox()
+        self.assertIs(raised.exception.__cause__, error)
+
+    def test_missing_python_package_reports_the_pip_install_command(self):
+        with patch.dict(sys.modules, {'vgamepad': None}):
+            with self.assertRaisesRegex(RuntimeError, r'python -m pip install vgamepad'):
+                VirtualXbox()
+
     def test_reports_neutral_on_stale_frame_timeout_and_focus_loss(self):
         api = SimpleNamespace(VX360Gamepad=Device, XUSB_BUTTON=SimpleNamespace(XUSB_GAMEPAD_LEFT_SHOULDER='LB'))
         with patch.dict(sys.modules, {'vgamepad': api}):

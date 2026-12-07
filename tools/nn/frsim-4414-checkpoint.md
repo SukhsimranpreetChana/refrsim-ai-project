@@ -13,7 +13,19 @@ These runs used the right TRENCH start and eight preload FUEL. The even seeds us
 
 ## Windows practice match
 
-Use your existing FRSim virtual Xbox and Tesseract setup. Select Blue 4414, Singleplayer Normal, and the right TRENCH start. The command uses the 800 route, which had the better average across these four seeds. Use your window's capture rectangle for `--screen`, then focus FRSim and arm the controller with F8.
+The live controller uses Tesseract, the `vgamepad` Python package, and the ViGEmBus Windows driver. If startup reports `VIGEM_ERROR_BUS_NOT_FOUND`, install the driver using PowerShell or the [official ViGEmBus installer](https://github.com/nefarius/ViGEmBus/releases/tag/v1.22.0).
+
+```powershell
+winget install --id ViGEm.ViGEmBus --exact --source winget --version 1.22.0
+```
+
+Restart Windows if prompted. If Python reports a missing `vgamepad` module, run `python -m pip install vgamepad` with the same Python you use for FRSim. Check that Python can create the virtual controller before starting a match.
+
+```powershell
+python -c "import vgamepad as vg; pad = vg.VX360Gamepad(); pad.update(); print('Virtual Xbox 360 OK')"
+```
+
+Select Blue 4414, Singleplayer Normal, and the right TRENCH start. The command uses the 800 route, which had the better average across these four seeds. Use your window's capture rectangle for `--screen`, then focus FRSim and arm the controller with F8.
 
 ```powershell
 python tools/nn/frsim-match.py --screen '0,0,2560,1384' --solo-feed --expert-cycles --expert-route tools/nn/frsim-4414-800-route.json --log runs/frsim-4414-800-live.jsonl
