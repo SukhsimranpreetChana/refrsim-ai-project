@@ -1,6 +1,6 @@
 // Closed-loop driving along a scoring and FUEL-feeding route learned from a solo replay.
 import { readFileSync } from 'node:fs';
-import { BLUE } from '../../js/constants.js';
+import { BLUE, HALF_W, TRENCH } from '../../js/constants.js';
 import { Field } from '../../js/field.js';
 import { underTrench } from '../../js/nav.js';
 import { blueBumperEdge, feedLane, fieldNavigation, keyboardCommand } from './frsim-controls.mjs';
@@ -185,11 +185,17 @@ export class ExpertCycles {
     const { x, z } = robot.pos;
     if (t !== null && this.startedOnRoute === null) {
       const start = expertPose(0);
-      // The menu's stock TRENCH spawn can be further behind the replay pose.
-      const behindInTrench = Math.abs(start.z) > 2.85 && Math.abs(z - start.z) < .45
-        && x >= start.x - 1.25 && x < start.x;
+      const trenchInnerZ = HALF_W - TRENCH.clearWidth;
+      const fromLine = x - Field.allianceLineX(BLUE);
+      const trenchExit = Field.hubCenter(BLUE).x + TRENCH.depth / 2;
+      const sideZ = z * Math.sign(start.z);
+      // Vision may acquire the robot after its AUTO has already driven out of the TRENCH.
+      const earlyReach = clamp((t + .30) * robot.cfg.drive.maxSpeed, 1.15, 4.60);
+      const laneInnerZ = trenchInnerZ - .16 - .72 * Math.max(0, x - trenchExit);
+      const sameTrench = Math.abs(start.z) >= trenchInnerZ && fromLine >= -1.15 && fromLine <= earlyReach
+        && sideZ >= laneInnerZ && sideZ <= HALF_W + .10;
       this.startedOnRoute = input.phase === 'auto' && t <= 2.2
-        && (Math.hypot(x - start.x, z - start.z) < .88 || behindInTrench);
+        && (Math.hypot(x - start.x, z - start.z) < .88 || sameTrench);
     }
     let target = this.startedOnRoute && t !== null ? expertPose(t) : null;
     const gap = target ? Math.hypot(target.x - x, target.z - z) : Infinity;

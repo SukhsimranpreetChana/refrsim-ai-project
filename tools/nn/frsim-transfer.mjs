@@ -84,9 +84,11 @@ async function main() {
     'solo-feed': { type: 'boolean' },
     'expert-cycles': { type: 'boolean' },
     'expert-route': { type: 'string' },
+    'menu-auto': { type: 'string' },
     fps: { type: 'string', default: '6' },
   } });
   const seed = Number(args.seed), pose = args.pose?.split(',').map(Number);
+  const menuAuto = args['menu-auto'];
   const headingBudget = Number(args['heading-budget'] ?? DEFAULT_HEADING_BUDGET);
   const idleCost = Number(args['active-idle-cost']);
   const fps = Number(args.fps);
@@ -94,6 +96,9 @@ async function main() {
     throw new Error('Expected integer --seed and optional --pose X,Z,YAW');
   }
   if ((!args.benchmark || args.relabel) && !args.out) throw new Error('Pass --out FILE to save one demonstration');
+  if (menuAuto !== undefined && (!args.benchmark || pose || !['best', 'diagonal4414'].includes(menuAuto))) {
+    throw new Error('--menu-auto accepts best or diagonal4414 with --benchmark and uses the menu spawn');
+  }
   if (!Number.isFinite(fps) || fps <= 0 || fps > 1 / PHYSICS_DT) throw new Error('Expected valid capture FPS');
   if (args.relabel && !args.benchmark) throw new Error('--relabel needs --benchmark to collect learner states');
   if (args['hopper-false-full'] && !args.benchmark) throw new Error('--hopper-false-full needs --benchmark');
@@ -137,15 +142,16 @@ async function main() {
   const guards = {};
   let distance = 0, stopped = 0, loadedTrench = 0;
   let priorPose = null;
+  let midfieldArrival = null;
   let coach;
-  let playerPose = expert ? expertPose(0, route) : null;
+  let playerPose = expert && !menuAuto ? expertPose(0, route) : null;
   if (pose) {
     const [x, z, yaw] = pose;
     playerPose = { x, z, yaw };
   }
   // Place the robot before it is loaded so physical preload FUEL stays in its hopper.
   const result = await runGame({ alliance: BLUE, robot: '4414', matchMode: 'practice',
-    driver: args.benchmark ? 'external' : args.teacher, driverSkill: 'champs', auto: 'none',
+    driver: menuAuto ? 'human' : args.benchmark ? 'external' : args.teacher, driverSkill: 'champs', auto: menuAuto ?? 'none',
     start: args.start, playerPose },
   {
     seed,
@@ -187,6 +193,9 @@ async function main() {
       if (args.benchmark) {
         const robot = game.robot, match = game.match;
         const inZone = robot.inAllianceZone();
+        if (menuAuto && match.isAuto && midfieldArrival === null && robot.pos.x >= -1 && Math.abs(robot.pos.z) <= 2) {
+          midfieldArrival = +match.phaseTime.toFixed(3);
+        }
         const onShift = match.isTeleop && state.hub_lights.blue;
         const progress = personalFuel > priorFuel || robot.stats.intaked > priorIntake;
         noProgress = onShift && !progress ? noProgress + sampleSeconds : 0;
@@ -235,7 +244,9 @@ async function main() {
           longestEmptyVolley = Math.max(longestEmptyVolley, emptyVolley);
         } else emptyVolley = 0;
         // The live key is Space in both cases. The game selects its target from the zone.
-        Object.assign(game.robot.cmd, command, { shoot: command.shoot || pass, pass: false });
+        const output = { ...command, shoot: command.shoot || pass, pass: false };
+        if (menuAuto) game.driver = output;
+        else Object.assign(game.robot.cmd, output);
         for (const reason of controls.reasons) guards[reason] = (guards[reason] ?? 0) + 1;
         const { x, z } = game.robot.pos;
         if (game.robot.stored.length >= .65 * game.robot.cfg.storage.capacity && underTrench(x, z, .12)) loadedTrench++;
@@ -259,6 +270,7 @@ async function main() {
   if (args.benchmark) {
     console.log(JSON.stringify({ seed, start: args.start, pose, drive: args.drive, hopper_occlusion: Boolean(args['hopper-occlusion']),
       solo_plan: solo, solo_feed: feed, expert_cycles: expert, expert_route: args['expert-route'],
+      menu_auto: menuAuto, auto_midfield_s: menuAuto ? midfieldArrival : undefined,
       hopper_false_full: Boolean(args['hopper-false-full']),
       endgame_heading_dropout: headingDropout, heading_budget_s: headingBudget,
       reward: { robot_fuel: personalFuel, fuel_by_phase: robotFuel, active_drought_s: +activeDrought.toFixed(2),

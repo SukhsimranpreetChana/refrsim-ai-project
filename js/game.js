@@ -15,7 +15,7 @@
 import { Robot } from './robot.js';
 import { Match } from './match.js';
 import { HumanPlayer } from './humanPlayer.js';
-import { AutoRunner, startPose, customSelection, assignStarts } from './auto.js';
+import { AutoRunner, startPose, customSelection, assignStarts, DIAGONAL_AUTO_4414 } from './auto.js';
 import { OpponentAI, opponentAuto } from './opponent.js';
 import { RobotRules } from './rules.js';
 import { NNDriver } from './nn/driver.js';
@@ -36,6 +36,10 @@ export const DEFAULT_SLOTS = [
 export const slotAlliance = (i) => (i < 3 ? BLUE : RED);
 const cfgOf = (e) => ROBOTS[e.robot] || ROBOTS['2910'];
 
+export function canRunDiagonalAuto(settings) {
+  return settings.matchMode === 'practice' && settings.robot === '4414' && settings.alliance === BLUE;
+}
+
 // The robots in the match: { alliance, station (0-2), robot, auto, start, customSide, driver
 // ('human' or an AI strategy), skill, brain, plan, preload, you }
 export function matchEntries(s) {
@@ -48,9 +52,11 @@ export function matchEntries(s) {
       teleop: sl.teleop, scriptedAuto: sl.scriptedAuto,
     }));
   }
+  const diagonal = s.auto === 'diagonal4414';
   const out = [{
-    alliance: s.alliance, station: s.ds ?? 1, robot: s.robot, auto: s.auto, start: s.start, customSide: s.customSide,
-    driver: s.driver || 'human', skill: s.driverSkill, brain: s.driverBrain, plan: s.autoPlan, preload, you: true,
+    alliance: s.alliance, station: s.ds ?? 1, robot: s.robot, auto: diagonal ? 'best' : s.auto, start: s.start, customSide: s.customSide,
+    driver: s.driver || 'human', skill: s.driverSkill, brain: s.driverBrain,
+    plan: diagonal && canRunDiagonalAuto(s) ? DIAGONAL_AUTO_4414 : s.autoPlan, preload, you: true,
     policy: s.driverPolicy,
   }];
   if (s.matchMode !== 'practice' && s.opponent && s.opponent !== 'off') {
@@ -88,7 +94,7 @@ export function createGame(world, settings, { onEvent = () => {}, prev = null } 
     const custom = e.team ? { auto: e.team, mirror: false } : customSelection(e.auto, e.customSide);
     const pose = e === youEntry && settings.playerPose
       ? settings.playerPose
-      : startPose(e.startKey || e.start, robot, e.alliance, custom);
+      : startPose(e.startKey || e.start, robot, e.alliance, custom, e.plan);
     robot.spawn(pose.x, pose.z, pose.yaw);
     robot.loadFuel(pre.slice(k, k + e.preload));
     k += e.preload;

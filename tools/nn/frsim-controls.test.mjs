@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { BLUE, BUMP, HUB } from '../../js/constants.js';
-import { startPose } from '../../js/auto.js';
+import { assignStarts, startPose } from '../../js/auto.js';
 import { Field } from '../../js/field.js';
+import { matchEntries } from '../../js/game.js';
 import { towerRect } from '../../js/nav.js';
 import { BUMPER_T, ROBOTS } from '../../js/robotConfigs.js';
 import { fieldNavigation, keyboardCommand } from './frsim-controls.mjs';
@@ -264,6 +265,31 @@ test('the 800 route engages from the menu’s stock Right Trench spawn', () => {
   const result = planner.command(robot, idle, state);
   assert.equal(result.solo_plan?.kind, 'expert_cycle');
   assert.ok(result.gamepad.forward > 0);
+});
+
+test('the expert route accepts Right Trench position variation and early diagonal motion', () => {
+  const route = loadExpertRoute(new URL('./frsim-4414-800-route.json', import.meta.url));
+  for (const [x, z, clock] of [[-5.26, 3.15, 20], [-2.18, 2.55, 19], [-1.03, 1.90, 18]]) {
+    const planner = new ExpertCycles({ route });
+    const yaw = .27;
+    const robot = { ...robotAt(x, z), yaw };
+    const state = planner.observe(observation(0, .08, x, z, { phase: 'auto', clock_s: clock, yaw_rad: yaw }));
+    const result = planner.command(robot, idle, state);
+    assert.ok(['expert_cycle', 'expert_rejoin'].includes(result.solo_plan?.kind));
+  }
+});
+
+test('Diagonal midfield selects its own angled Right Trench spawn in Blue 4414 practice', () => {
+  const settings = { matchMode: 'practice', alliance: BLUE, robot: '4414', auto: 'diagonal4414', start: 'leftTrench' };
+  const [{ start, plan }] = assignStarts(matchEntries(settings));
+  const size = { halfL: cfg.frame.length / 2 + BUMPER_T, halfW: cfg.frame.width / 2 + BUMPER_T };
+  const angled = startPose(start, size, BLUE, null, plan);
+  const stock = startPose('rightTrench', size, BLUE);
+  assert.equal(start, 'rightTrench');
+  assert.equal(angled.z, stock.z);
+  assert.ok(angled.yaw > .20 && angled.yaw < .32);
+  assert.ok(angled.x > stock.x);
+  assert.equal(matchEntries({ ...settings, matchMode: '1v1' })[0].plan, undefined);
 });
 
 test('an expert feed corridor uses the right trigger only in the observed inactive window', () => {

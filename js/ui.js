@@ -9,7 +9,7 @@ import { OPP_STRATEGIES, OPP_ORDER, OPP_SKILLS, SKILL_ORDER, BRAIN_SPEC } from '
 import { PIN_LIMIT } from './rules.js';
 import { fmtValue } from './tuning.js';
 import { modelCapacity } from './hopper.js';
-import { DEFAULT_SLOTS, SLOT_DRIVERS, slotAlliance } from './game.js';
+import { canRunDiagonalAuto, DEFAULT_SLOTS, SLOT_DRIVERS, slotAlliance } from './game.js';
 import { nnLibrary } from './nn/library.js';
 import { PRESETS, PRESET_ORDER } from './graphics.js';
 
@@ -55,12 +55,16 @@ export function saveSettings(s) {
 
 // ------------------------------------------------------------------ menu options
 // Each option: label, values(s) -> [[value, text]], get(s), set(s, v), desc(s)
-const autoValues = () => [...Object.entries(AUTO_ROUTINES).map(([k, v]) => [k, v.name]), ...loadAutos().map((a) => [CUSTOM_PREFIX + a.id, '✎ ' + a.name])];
+const autoValues = (includeDiagonal = false) => [
+  ...Object.entries(AUTO_ROUTINES).filter(([k]) => includeDiagonal || k !== 'diagonal4414').map(([k, v]) => [k, v.name]),
+  ...loadAutos().map((a) => [CUSTOM_PREFIX + a.id, '✎ ' + a.name]),
+];
+const selectedAuto = (s) => s.auto === 'diagonal4414' && !canRunDiagonalAuto(s) ? 'best' : s.auto;
 const autoDesc = (k, robot) => (isCustom(k) ? 'Custom auto from the Auto Editor; it starts where you drew it.'
   : k === 'best' && TEAM_AUTOS[robot] ? `${ROBOTS[robot].team}'s own AUTOs, from their code: ${TEAM_AUTOS[robot].map((a) => a.name).join(', ')}. It runs the one from the side it starts on.`
     : AUTO_ROUTINES[k].desc);
 // 'best' on a robot with its team's own autos starts where you put it (that picks the auto)
-const startMatters = (auto, robot) => auto !== 'best' || !!TEAM_AUTOS[robot];
+const startMatters = (auto, robot) => auto !== 'diagonal4414' && (auto !== 'best' || !!TEAM_AUTOS[robot]);
 const teamPick = (robot, start) => { const a = teamAutoFor(robot, start); return a ? `Runs ${ROBOTS[robot].team}'s "${a.name}" (${a.source}), from where it starts in their code.` : ''; };
 const robotName = (k) => `${ROBOTS[k].team} ${ROBOTS[k].archetype}`;
 const robotValues = () => ROBOT_ORDER.map((k) => [k, robotName(k)]);
@@ -73,15 +77,16 @@ const OPT = {
   robot: opt('robot', 'Robot', robotValues),
   alliance: opt('alliance', 'Alliance', [[BLUE, 'Blue'], [RED, 'Red']]),
   ds: opt('ds', 'Driver station', DRIVER_STATIONS.map((d, i) => [i, d.name]), 'Where you stand behind your ALLIANCE WALL (for the Driver Station camera).'),
-  auto: opt('auto', 'Auto routine', autoValues, (s) => autoDesc(s.auto, s.robot) + ' Drivers can\'t control the robot in AUTO (G402).'),
+  auto: { ...opt('auto', 'Auto routine', (s) => autoValues(canRunDiagonalAuto(s)),
+    (s) => autoDesc(selectedAuto(s), s.robot) + ' Drivers can\'t control the robot in AUTO (G402).'), get: selectedAuto },
   start: {
     label: 'Starting position',
     values: (s) => (isCustom(s.auto) ? [['drawn', 'As drawn in editor'], ['mirror', 'Mirrored left ↔ right']] : START_ORDER.map((k) => [k, START_POSITIONS[k].name])),
     get: (s) => (isCustom(s.auto) ? s.customSide : s.start),
     set: (s, v) => { if (isCustom(s.auto)) s.customSide = v; else s.start = v; },
     desc: (s) => (isCustom(s.auto) ? 'Custom autos start where you placed them; mirror to run it from the other side.'
-      : s.auto === 'best' && TEAM_AUTOS[s.robot] ? teamPick(s.robot, s.start)
-      : s.auto === 'best' ? '"Best for this robot" picks its own starting position; this only applies to the other routines.'
+      : selectedAuto(s) === 'best' && TEAM_AUTOS[s.robot] ? teamPick(s.robot, s.start)
+      : selectedAuto(s) === 'best' ? '"Best for this robot" picks its own starting position; this only applies to the other routines.'
         : 'BUMPERS overlap the ROBOT STARTING LINE without touching a BUMP (G303).'),
   },
   preload: opt('preload', 'Preloaded FUEL', [0, 1, 2, 3, 4, 5, 6, 7, 8].map((n) => [n, String(n)]), 'Up to 8 FUEL per robot. Unused preload FUEL is staged in the NEUTRAL ZONE.'),
@@ -145,7 +150,7 @@ function slotOpts(i) {
       desc: (s) => SLOT_ROLE_DESC[g(s).driver],
     },
     so('robot', 'Robot', robotValues, () => 'Which robot fills this slot.'),
-    so('auto', 'Auto routine', autoValues, (s) => autoDesc(g(s).auto, g(s).robot)),
+    so('auto', 'Auto routine', () => autoValues(), (s) => autoDesc(g(s).auto, g(s).robot)),
     {
       label: 'Starting position', values: () => START_ORDER.map((k) => [k, START_POSITIONS[k].name]), get: (s) => g(s).start, set: (s, v) => { g(s).start = v; },
       show: (s) => startMatters(g(s).auto, g(s).robot) && !isCustom(g(s).auto),
@@ -168,7 +173,7 @@ const MODE_ORDER = ['practice', '1v1', '3v3'];
 const sec = (label) => ({ type: 'section', label });
 const o = (id) => ({ type: 'opt', opt: OPT[id] });
 const btn = (label, act, extra = {}) => ({ type: 'btn', label, act, ...extra });
-const hideForBest = (it) => ({ ...it, hidden: (s) => !startMatters(s.auto, s.robot) });
+const hideFixedStart = (it) => ({ ...it, hidden: (s) => !startMatters(selectedAuto(s), s.robot) });
 // a robot picker: a detail card with arrows, over a strip of every robot (compact: the strip alone)
 const pick = (key, compact = false) => ({ type: 'robot', key, compact });
 // START and BACK sit in the footer under the page, always in view
@@ -183,13 +188,13 @@ const PAGES = {
   ],
   practice: () => [
     sec('Robot'), pick('robot'),
-    sec('Match'), o('auto'), hideForBest(o('start')), o('preload'), o('alliance'), o('ds'),
+    sec('Match'), o('auto'), hideFixedStart(o('start')), o('preload'), o('alliance'), o('ds'),
     o('driver'), { ...o('driverSkill'), hidden: (s) => s.driver === 'human' },
     { ...o('nnNet'), hidden: (s) => s.driver !== 'nn' },
     START(), BACK(),
   ],
   '1v1': (ui) => [
-    sec('Your robot'), pick('robot'), o('auto'), hideForBest(o('start')), o('preload'), o('alliance'),
+    sec('Your robot'), pick('robot'), o('auto'), hideFixedStart(o('start')), o('preload'), o('alliance'),
     sec('AI opponent'), pick('oppRobot', true), o('opponent'), o('oppSkill'),
     { ...o('nnNet'), hidden: (s) => s.opponent !== 'nn' && s.driver !== 'nn' },
     { type: 'toggle', label: ui.adv ? 'Fewer options ▴' : 'More options ▾', desc: 'Driver station, Training mode, the defense drill and watch mode.' },

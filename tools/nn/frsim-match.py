@@ -425,11 +425,13 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
                         finish = 'expert_start_mismatch'
                         expected = policy.metadata['expert_route_start']
                         x, z = row['position_x_m'], row['position_z_m']
-                        opposite = abs(expected['z']) > 2.85 and z * expected['z'] < 0
-                        hint = 'Select the opposite TRENCH' if opposite else 'Return to the route start'
-                        reason_detail = (f'Expert route rejected the start at x={x:.2f} m, z={z:.2f} m. '
-                                         f'Expected x={expected["x"]:.2f} m, z={expected["z"]:.2f} m. '
-                                         f'{hint} and arm before starting a fresh match.')
+                        if abs(expected['z']) > 2.75:
+                            trench = 'Right Trench' if expected['z'] > 0 else 'Left Trench'
+                            reason_detail = (f'This expert route needs a fresh start in {trench}. '
+                                             'Select that lane and arm with F8 before starting the match.')
+                        else:
+                            reason_detail = (f'Start near x={expected["x"]:.2f} m, z={expected["z"]:.2f} m. '
+                                             'Arm with F8 before starting a fresh match.')
                         fallbacks[finish] += 1
                         log.emit('expert_route_start', accepted=False, capture_s=round(timestamp, 3),
                                  phase=phase, clock_s=row['clock_s'], expected=expected, observed={'x': x, 'z': z})

@@ -26,13 +26,15 @@ export const START_ORDER = ['leftTrench', 'leftBump', 'hub', 'rightBump', 'right
 // overlap it: 8793's under the TRENCH's arm, its stowed intake behind it), facing as theirs does
 // (its startYaw, deg in blue field coordinates: their trajectory's first heading), or else
 // forward, toward the NEUTRAL ZONE.
-export function startPose(key, robot, alliance, custom = null) {
-  let fy, fx = ALLIANCE_ZONE_DEPTH - 0.02 - robot.halfL, yaw = 0;
+export function startPose(key, robot, alliance, custom = null, plan = null) {
+  const { startFx, startYaw = 0 } = custom?.auto ?? plan ?? {};
+  const defaultFx = ALLIANCE_ZONE_DEPTH - 0.02 - robot.halfL;
+  const fx = startFx === undefined ? defaultFx : clamp(startFx, defaultFx, ALLIANCE_ZONE_DEPTH + robot.halfL - 0.05);
+  const yaw = ((custom?.mirror ? -1 : 1) * startYaw * Math.PI) / 180;
+  let fy;
   if (custom) {
     fy = custom.mirror ? FIELD_W - custom.auto.startFy : custom.auto.startFy;
     fy = clamp(fy, robot.halfW + 0.02, FIELD_W - robot.halfW - 0.02);
-    if (custom.auto.startFx !== undefined) fx = clamp(custom.auto.startFx, ALLIANCE_ZONE_DEPTH - robot.halfL - 0.02, ALLIANCE_ZONE_DEPTH + robot.halfL - 0.05);
-    if (custom.auto.startYaw !== undefined) yaw = ((custom.mirror ? -1 : 1) * custom.auto.startYaw * Math.PI) / 180;
   } else fy = START_POSITIONS[key].fy;
   const w = fw(fx, fy, alliance);
   return { x: w.x, z: w.z, yaw: wrapAngle(yaw + (alliance === 'blue' ? 0 : Math.PI)) };
@@ -163,7 +165,9 @@ export function mirrorPlan(plan) {
   return {
     ...plan,
     start: FLIP_START[plan.start],
-    trips: plan.trips.filter((t) => !t.depot).map((t) => ({ ...t, a: FIELD_W - t.a, b: FIELD_W - t.b, shootAt: [t.shootAt[0], FIELD_W - t.shootAt[1]] })),
+    ...(plan.startYaw === undefined ? {} : { startYaw: -plan.startYaw }),
+    trips: plan.trips.filter((t) => !t.depot).map((t) => ({ ...t, a: FIELD_W - t.a, b: FIELD_W - t.b,
+      ...(t.exit ? { exit: [t.exit[0], FIELD_W - t.exit[1]] } : {}), shootAt: [t.shootAt[0], FIELD_W - t.shootAt[1]] })),
   };
 }
 
@@ -187,6 +191,16 @@ BEST_AUTOS[7769] = { start: 'rightBump', preload: 'stand', trips: [
 
 // Lanes to and from the NEUTRAL ZONE on the right side (low fy); mirrored for the left.
 const ROUTE_FY = { trench: 0.64, bump: HUB.fy - HUB.size / 2 - BUMP.width / 2 };
+
+// Angle inward at the Right Trench spawn. Clear the arm before turning across the FUEL line.
+export const DIAGONAL_AUTO_4414 = { start: 'rightTrench', startFx: HALF_L - 4.02, startYaw: .27 * 180 / Math.PI,
+  preload: 'move', guardExit: true, trips: [
+    { out: 'trench', exit: [5.85, .80], fx: 8.48, a: 2.12, b: 6.65, speed: .57, home: 'bump', shootAt: [2.66, 5.55],
+      flow: true, shortReturn: true, reserve: 4 },
+    { out: 'bump', fx: 7.32, a: 6.65, b: 3.95, speed: .47, home: 'bump', shootAt: [2.95, 5.72],
+      outGate: 3.7, flow: true, shortReturn: true, shootOnExit: true, intakeHome: true },
+  ],
+};
 
 // Take the outside of the pile first. After the first volley, pick a sweep
 // from the remaining FUEL and allow time to bring its load back for Transition.
@@ -345,7 +359,8 @@ export class AutoRunner {
       const fx = Math.min(trip.fx, maxFx);
       const outY = lane(trip.out, trip.a), homeY = lane(trip.home, trip.b);
       const flow = !!trip.flow;
-      const out = [[trip.outGate ?? 3.1, outY], [5.9, outY], [fx - (trip.approach ?? 0.35), trip.a]];
+      const gate = trip.exit ? [trip.exit] : [[trip.outGate ?? 3.1, outY], [5.9, outY]];
+      const out = [...gate, [fx - (trip.approach ?? 0.35), trip.a]];
       steps.push({ type: 'drive', pts: out, intake: true, shoot: first || trip.shootOnExit ? 'hub' : false, speed: 1.0,
         flow, chooseSweep: trip.chooseSweep });
       first = false;

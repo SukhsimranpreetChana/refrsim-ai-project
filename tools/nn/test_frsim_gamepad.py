@@ -148,7 +148,7 @@ class LiveRouteTest(TestCase):
             outcome, _ = match.run_match(args, Mock(foreground=Mock(return_value=window),
                                                     key_down=Mock(return_value=False)), policy, log, window=window)
         self.assertEqual(outcome['reason'], 'expert_start_mismatch')
-        self.assertIn('Select the opposite TRENCH', outcome['detail'])
+        self.assertIn('Right Trench', outcome['detail'])
         drive.return_value.observe.assert_not_called()
         drive.return_value.close.assert_called_once_with('expert_start_mismatch')
 
