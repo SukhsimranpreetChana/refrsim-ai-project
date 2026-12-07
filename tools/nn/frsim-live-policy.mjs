@@ -12,6 +12,9 @@ import { Policy } from '../../js/nn/policy.js';
 import { keyboardCommand } from './frsim-controls.mjs';
 import { DrivePlanner } from './frsim-drive-planner.mjs';
 import { ExpertCycles, expertPose, expertRouteSource, loadExpertRoute } from './frsim-expert-cycles.mjs';
+import { seen } from './frsim-fuel-map.mjs';
+
+export { seen };
 
 const phases = ['transition', 'shift1', 'shift2', 'shift3', 'shift4', 'endgame'];
 const ends = [130, 105, 80, 55, 30, 0];
@@ -22,19 +25,6 @@ const blocks = Object.fromEntries(OBS_LAYOUT.map(([name, size]) => {
   offset += size;
   return [name, { start, size }];
 }));
-
-const dot = (a, b) => a.reduce((sum, n, i) => sum + n * b[i], 0);
-export function seen(x, z, camera) {
-  if (!camera || Math.abs(x) > HALF_L || Math.abs(z) > HALF_W) return false;
-  const v = [x - camera.center[0], .075 - camera.center[1], z - camera.center[2]];
-  const depth = dot(v, camera.basis[2]);
-  if (depth < .4) return false;
-  const u = camera.optical_center[0] + camera.focal * dot(v, camera.basis[0]) / depth;
-  const w = camera.optical_center[1] + camera.focal * dot(v, camera.basis[1]) / depth;
-  const [left, top, right, bottom] = camera.mask;
-  return u >= 6 && u < camera.size[0] - 6 && w >= 120 && w < camera.size[1] - 6
-    && (u < left || u > right || w < top || w > bottom);
-}
 
 export function liveObservation(input, policy) {
   const { position_x_m: x, position_z_m: z, velocity_mps: velocity, hopper_fill: fill,

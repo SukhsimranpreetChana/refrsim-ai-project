@@ -6,6 +6,7 @@ import { underTrench } from '../../js/nav.js';
 import { blueBumperEdge, feedLane, fieldNavigation, keyboardCommand } from './frsim-controls.mjs';
 import { DrivePlanner } from './frsim-drive-planner.mjs';
 import { AdaptiveRefill } from './frsim-adaptive-refill.mjs';
+import { LiveCycles } from './frsim-live-cycles.mjs';
 
 const episode = JSON.parse(readFileSync(new URL('./frsim-4414-expert-route.json', import.meta.url)));
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
@@ -33,6 +34,9 @@ export function loadExpertRoute(path) {
       || Math.abs(poses[0][1]) < trenchInnerZ || Math.abs(alternate[0][1]) < trenchInnerZ
       || poses[0][1] * alternate[0][1] >= 0)) {
     throw new Error('Expected an opening from the opposite trench that rejoins the full-match route');
+  }
+  if (route.live_cycles !== undefined && typeof route.live_cycles !== 'boolean') {
+    throw new Error('Expected a boolean live_cycles setting');
   }
   for (const [phase, window] of Object.entries(route.feed_windows_s ?? {})) {
     if (!Object.hasOwn(phaseEnds, phase) || !Array.isArray(window) || window.length !== 2
@@ -110,7 +114,8 @@ export class ExpertCycles {
     this.speed = speed;
     this.route = route;
     this.poseAt = time => expertPose(time, this.route);
-    this.guard = new DrivePlanner({ feed: true, analog: true });
+    this.guard = new DrivePlanner({ feed: true, analog: true,
+      ...(route.live_cycles ? { headingBudget: .52, headingTurnRate: gamepadTurnRate } : {}) });
     this.clock = null;
     this.startedOnRoute = null;
     this.trenchStartSide = null;
@@ -120,6 +125,7 @@ export class ExpertCycles {
     this.heading = null;
     this.refillOffsets = new Map();
     this.adaptiveRefill = route.adaptive_refill ? new AdaptiveRefill(route.adaptive_refill) : null;
+    this.live = route.live_cycles ? new LiveCycles(speed) : null;
   }
 
   observe(input) {
@@ -145,7 +151,11 @@ export class ExpertCycles {
       }
       this.heading = { yaw, time: observation.capture_s };
     }
-    return { ...observation, yaw_rad: yaw, trench_open: observation.trench_open || visiblyLight };
+    const estimated = this.live && yaw == null ? observation.pickup_heading : null;
+    const state = { ...observation, yaw_rad: yaw ?? estimated?.yaw_rad ?? null,
+      yaw_source: estimated?.source ?? observation.yaw_source, trench_open: observation.trench_open || visiblyLight };
+    this.live?.fuel.observe(state, this.guard.previous);
+    return state;
   }
 
   matchTime(input) {
@@ -191,6 +201,22 @@ export class ExpertCycles {
   }
 
   command(robot, model, input) {
+    let control = this.routeCommand(robot, model, input);
+    if (!this.live || !this.startedOnRoute) return control;
+    const plan = this.live.choose(robot, input, control);
+    if (plan) {
+      control = keyboardCommand(robot, plan.command, input,
+        { analog: true, feed: plan.command.pass, keepHome: plan.command.shoot, keyboardTurnRate: gamepadTurnRate });
+      control.reasons.unshift(plan.kind);
+      control.solo_plan = plan;
+    }
+    control = this.live.shape(robot, input, control);
+    // The hopper estimate needs the actions actually sent by the replay controller too.
+    this.guard.previous = control.executed;
+    return gamepadControl(control, input, robot, this.speed);
+  }
+
+  routeCommand(robot, model, input) {
     const t = this.matchTime(input);
     const { x, z } = robot.pos;
     if (t !== null && this.startedOnRoute === null) {
@@ -214,7 +240,8 @@ export class ExpertCycles {
       }
     }
     const routePose = this.refillPose(input, t);
-    const expertPose = this.adaptiveRefill?.pose(input, t, routePose) ?? routePose;
+    const fuelView = this.live && input.phase === 'endgame' ? { ...input, fuel: this.live.fuel.points } : input;
+    const expertPose = this.adaptiveRefill?.pose(fuelView, t, routePose) ?? routePose;
     let target = this.startedOnRoute && t !== null ? expertPose(t) : null;
     const gap = target ? Math.hypot(target.x - x, target.z - z) : Infinity;
     const blockedTrench = !input.trench_open && underTrench(x, z, .06);
@@ -249,8 +276,24 @@ export class ExpertCycles {
       return gamepadControl({ ...control, solo_plan: { kind: 'expert_cycle', target, reference_time_s: t,
         route_error_m: gap, command } }, input, robot, this.speed);
     }
+    if (this.live && this.trenchStartSide !== null && input.phase === 'auto' && t <= 1.55
+        && x >= blueTrenchEnd + .44 && x <= -1.35 && z * this.trenchStartSide > 2.91) {
+      const pickup = { x: -.25, z: this.trenchStartSide * 1.55 };
+      if (fieldNavigation(input.trench_open).los(x, z, pickup.x, pickup.z)) {
+        const dx = pickup.x - x, dz = pickup.z - z;
+        const gain = this.speed / Math.hypot(dx, dz);
+        const turn = Number.isFinite(input.yaw_rad) ? 3.8 * angleError(Math.atan2(-dz, dx), robot.yaw) : 0;
+        const command = { vx: dx * gain, vz: dz * gain, omega: turn, intake: true, shoot: false, pass: false, outtake: false };
+        const control = keyboardCommand(robot, command, input, { analog: true, keyboardTurnRate: gamepadTurnRate });
+        control.reasons.push('expert_diagonal_after_trench');
+        return gamepadControl({ ...control, solo_plan: { kind: 'expert_cycle', target: pickup, reference_time_s: t,
+          route_error_m: gap, command } }, input, robot, this.speed);
+      }
+    }
 
-    const behind = expertPose(t - .13), ahead = expertPose(t + .20);
+    const delay = this.live ? clamp((input.frame_age_ms ?? 0) / 1000, 0, .18) : 0;
+    const followAt = delay > 0 ? Math.min(phaseEnds[input.phase], t + delay) : t;
+    const behind = expertPose(followAt - .13), ahead = expertPose(followAt + .20);
     const active = input.hub_lights.blue === true, inside = input.inside_blue_zone === true;
     const shootTiming = this.guard.solo.scoreTiming(robot, input);
     // FUEL already in the feed path can leave after the score trigger is released.
@@ -269,12 +312,17 @@ export class ExpertCycles {
       return gamepadControl({ ...control, solo_plan: { kind: 'settled_refill_volley',
         target: robot.pos, command } }, input, robot, this.speed);
     }
-    const face = expertPose(t + .18).yaw;
-    const omega = Number.isFinite(input.yaw_rad) ? clamp(7 * angleError(face, robot.yaw), -gamepadTurnRate, gamepadTurnRate) : 0;
+    const face = expertPose(followAt + .18).yaw;
+    const turnRate = input.yaw_source === 'rear_rail' ? input.omega_rad_s : this.guard.previous?.omega;
+    const headingNow = robot.yaw + delay * clamp(turnRate ?? 0, -gamepadTurnRate, gamepadTurnRate);
+    const omega = Number.isFinite(input.yaw_rad) ? clamp(7 * angleError(face, headingNow), -gamepadTurnRate, gamepadTurnRate) : 0;
     // Track the demonstrated speed, with feedback from the current pose and a
-    // small contribution from the checkpoint when it agrees on direction.
-    let vx = (ahead.x - behind.x) / .33 + 3.35 * (target.x - x);
-    let vz = (ahead.z - behind.z) / .33 + 3.35 * (target.z - z);
+    // small contribution from the checkpoint when it agrees on direction. A live frame is
+    // already old by the time it drives the gamepad. Compare both poses at the same time.
+    const aim = delay > 0 ? expertPose(followAt) : target;
+    const [observedVx, observedVz] = input.velocity_mps ?? [0, 0];
+    let vx = (ahead.x - behind.x) / .33 + 3.35 * (aim.x - x - delay * clamp(observedVx, -this.speed, this.speed));
+    let vz = (ahead.z - behind.z) / .33 + 3.35 * (aim.z - z - delay * clamp(observedVz, -this.speed, this.speed));
     if (vx * model.vx + vz * model.vz > 0 && gap < .65) {
       vx = .94 * vx + .06 * model.vx;
       vz = .94 * vz + .06 * model.vz;
@@ -285,12 +333,19 @@ export class ExpertCycles {
       const nav = fieldNavigation(input.trench_open);
       const remain = phaseEnds[input.phase] - t;
       let best = null;
-      for (const lead of [.65, 1.35, 2.2, 3.0]) {
-        const at = expertPose(t + Math.min(Math.max(0, remain - .08), lead));
-        if (!nav.free(at.x, at.z)) continue;
-        const length = nav.distance(x, z, at.x, at.z);
-        const cost = length / (.86 * this.speed) + .24 * lead;
-        if (!best || cost < best.cost) best = { at, cost };
+      const held = this.live?.rejoin;
+      if (held?.phase === input.phase && t < held.until && Math.hypot(x - held.at.x, z - held.at.z) > .50
+          && nav.free(held.at.x, held.at.z)) {
+        best = { at: held.at, cost: nav.distance(x, z, held.at.x, held.at.z) / (.86 * this.speed) };
+      } else {
+        for (const lead of [.65, 1.35, 2.2, 3.0]) {
+          const at = expertPose(t + Math.min(Math.max(0, remain - .08), lead));
+          if (!nav.free(at.x, at.z)) continue;
+          const length = nav.distance(x, z, at.x, at.z);
+          const cost = length / (.86 * this.speed) + .24 * lead;
+          if (!best || cost < best.cost) best = { at, cost };
+        }
+        if (best && this.live) this.live.rejoin = { at: best.at, until: t + .70, phase: input.phase };
       }
       if (!best || best.cost > Math.min(3.5, remain + 1.6)) {
         const control = this.guard.command(robot, model, input);
@@ -301,6 +356,8 @@ export class ExpertCycles {
       const point = nav.plan(x, z, target.x, target.z).find(p => Math.hypot(p.x - x, p.z - z) > .25) ?? target;
       vx = 4.8 * (point.x - x);
       vz = 4.8 * (point.z - z);
+    } else if (this.live) {
+      this.live.rejoin = null;
     }
     const limit = Math.max(1, Math.hypot(vx, vz) / this.speed);
     vx /= limit;

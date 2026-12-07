@@ -221,14 +221,13 @@ class LiveHud:
                 if points is not None:
                     prior = self.prior_scores.get(side)
                     if prior is not None and self.job_time - prior[1] <= 3. and prior[0] >= self.confirmed.get(side, 0):
-                        if points == prior[0]:
-                            self.confirmed[side] = points
-                            self.score_time[side] = self.job_time
-                        elif not ending and side in self.confirmed:
-                            advance = 0 < points - prior[0] <= 32 * (self.job_time - prior[1]) + 3
-                            plausible = prior[0] - self.confirmed[side] <= 32 * (prior[1] - self.score_time[side]) + 3
-                            if advance and plausible:
-                                self.confirmed[side], self.score_time[side] = prior
+                        plausible = side not in self.confirmed or (
+                            prior[0] - self.confirmed[side] <= 32 * (prior[1] - self.score_time[side]) + 3)
+                        advance = 0 < points - prior[0] <= 32 * (self.job_time - prior[1]) + 3
+                        if plausible and points == prior[0]:
+                            self.confirmed[side], self.score_time[side] = points, self.job_time
+                        elif plausible and advance and not ending and side in self.confirmed:
+                            self.confirmed[side], self.score_time[side] = prior
                     self.prior_scores[side] = (points, self.job_time)
             self.job = None
         if self.job is None and timestamp - self.job_time >= .26:
@@ -415,6 +414,7 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
                                         window_title=args.window_title, gamepad=getattr(policy, 'gamepad', None))
                 network = None
                 if phase in PLAYING_PHASES and row['position_x_m'] is not None:
+                    row['frame_age_ms'] = round((time.monotonic() - captured) * 1000)
                     network = policy.decide(row)
                     proposals += 1
                 waiting_for_route = False

@@ -177,7 +177,8 @@ function clearOfBlockage(x, z, proposal, input, nav) {
 }
 
 export class DrivePlanner {
-  constructor({ analog = false, solo = false, feed = false, headingBudget = DEFAULT_HEADING_BUDGET } = {}) {
+  constructor({ analog = false, solo = false, feed = false, headingBudget = DEFAULT_HEADING_BUDGET,
+    headingTurnRate = FRSIM_HEADING_TURN_RATE } = {}) {
     this.analog = analog;
     this.solo = solo || feed ? new SoloPlanner({ feed }) : null;
     this.load = new HopperMemory();
@@ -194,6 +195,7 @@ export class DrivePlanner {
     this.unstick = null;
     this.headingAnchor = null;
     this.headingBudget = headingBudget;
+    this.headingTurnRate = headingTurnRate;
   }
 
   estimateHeading(input, time) {
@@ -217,7 +219,7 @@ export class DrivePlanner {
     // Small, measured turns on flat home carpet can keep a visually anchored
     // heading usable while 4414's rail is hidden. Crossings clear the anchor.
     if (age > 22 || left < 0 || right < 0 || left + right > this.headingBudget) return input;
-    const projected = anchor.yaw + FRSIM_HEADING_TURN_RATE * (left - right);
+    const projected = anchor.yaw + this.headingTurnRate * (left - right);
     const pickup_heading = { yaw_rad: Math.atan2(Math.sin(projected), Math.cos(projected)),
       source: 'turn_key_estimate', age_s: age };
     return { ...input, pickup_heading };

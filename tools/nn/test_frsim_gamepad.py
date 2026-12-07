@@ -107,6 +107,24 @@ class GamepadLeaseTest(TestCase):
 
 
 class LiveRouteTest(TestCase):
+    def test_repeated_bad_final_hud_read_does_not_replace_recent_score(self):
+        match = load_match()
+        hud = match.LiveHud(Mock())
+        pixels = bytes(3 * match.WIDTH * match.HEIGHT)
+
+        def capture(points, stamp, ending=False):
+            hud.job = Future()
+            hud.job.set_result(('final_scoring' if ending else 'endgame', 0, {'blue': points}))
+            hud.job_time = stamp
+            return hud.observe(pixels, stamp, ending)['scores']['blue']
+
+        self.assertIsNone(capture(534, 1.0))
+        self.assertEqual(capture(534, 1.7), 534)
+        self.assertEqual(capture(3023, 2.0, True), 534)
+        self.assertEqual(capture(3023, 2.7, True), 534)
+        self.assertEqual(capture(539, 3.2, True), 534)
+        self.assertEqual(capture(539, 3.9, True), 539)
+
     def test_implausible_hud_clock_and_unreadable_endgame_keep_phase_time(self):
         match = load_match()
         hud = match.LiveHud(Mock())

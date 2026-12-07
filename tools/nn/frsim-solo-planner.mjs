@@ -105,7 +105,7 @@ function departure(robot, canTrench) {
   }).sort((a, b) => a.cost - b.cost)[0].target;
 }
 
-function sweepCandidates(robot, input, nav, atHome, minX = -7.70, maxX = 2.8, straight = atHome) {
+export function sweepCandidates(robot, input, nav, atHome, minX = -7.70, maxX = 2.8, straight = atHome) {
   const cells = new Map();
   const { x, z } = robot.pos;
   for (const [bx, bz] of input.fuel) {
