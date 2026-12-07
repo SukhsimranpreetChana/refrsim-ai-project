@@ -9,7 +9,7 @@ The 803 route scored **803 personal FUEL with zero fouls** in a full 6 Hz headle
 | 72603 | 716 | 800 | 803 |
 | 72604 | 682 | 741 | 751 |
 
-These runs used the right TRENCH start and eight preload FUEL. The even seeds used simulated hopper occlusion. All runs in the table recorded zero fouls.
+These runs placed Blue 4414 at x = −3.7415 m, z = +3.414 m with eight preload FUEL and let the benchmark controller drive during AUTO and Teleop. The even seeds used simulated hopper occlusion. All runs in the table recorded zero fouls.
 
 ## Windows practice match
 
@@ -25,13 +25,15 @@ Restart Windows if prompted. If Python reports a missing `vgamepad` module, run 
 python -c "import vgamepad as vg; pad = vg.VX360Gamepad(); pad.update(); print('Virtual Xbox 360 OK')"
 ```
 
-Select Blue 4414, Singleplayer Normal, and the right TRENCH start. The command uses the 800 route, which had the better average across these four seeds. Use your window's capture rectangle for `--screen`, then focus FRSim and arm the controller with F8.
+Select **Blue 4414**, **Singleplayer Normal**, **Right Trench**, eight preload FUEL, and **Best for this robot** for AUTO. The route starts on the side with a positive z coordinate near +3.4 m. Use your window's capture rectangle for `--screen`. Focus FRSim, press **F8** to arm, and start a fresh match.
 
 ```powershell
-python tools/nn/frsim-match.py --screen '0,0,2560,1384' --solo-feed --expert-cycles --expert-route tools/nn/frsim-4414-800-route.json --log runs/frsim-4414-800-live.jsonl
+python tools/nn/frsim-match.py --screen '0,0,2560,1384' --solo-feed --expert-cycles --expert-route tools/nn/frsim-4414-800-route.json --log runs/frsim-4414-right-trench-live.jsonl
 ```
 
-The Windows route selector passed offline input tests. Live match scoring remains unverified.
+Look for `Expert route active.` in the terminal. A rejected start stops input and prints both the observed and expected positions. Leave FRSim focused through the results screen so the log can read personal FUEL.
+
+The game runs its own AUTO in the Windows session. With the menu spawn and **Best for this robot** AUTO, the 800 route scored 746 and 728 personal FUEL with zero fouls in the project simulator on seeds 72603 and 68815. The corrected Windows run remains unverified.
 
 ## Headless benchmark
 

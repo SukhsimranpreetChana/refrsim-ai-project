@@ -1,13 +1,21 @@
 from importlib.util import module_from_spec, spec_from_file_location
+from concurrent.futures import Future
 import json
 from pathlib import Path
 import sys
 import time
 from types import SimpleNamespace
 from unittest import TestCase, main
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from frsim_match_drive import MatchDrive, VirtualXbox
+
+
+def load_match():
+    spec = spec_from_file_location('frsim_match', Path(__file__).with_name('frsim-match.py'))
+    match = module_from_spec(spec)
+    spec.loader.exec_module(match)
+    return match
 
 
 class Device:
@@ -99,11 +107,54 @@ class GamepadLeaseTest(TestCase):
 
 
 class LiveRouteTest(TestCase):
+    def test_implausible_hud_clock_and_unreadable_endgame_keep_phase_time(self):
+        match = load_match()
+        hud = match.LiveHud(Mock())
+        pixels = bytes(3 * match.WIDTH * match.HEIGHT)
+
+        def capture(phase, clock, stamp):
+            hud.job = Future()
+            hud.job.set_result((phase, clock, {}))
+            hud.job_time = stamp
+            return hud.observe(pixels, stamp, False)
+
+        self.assertEqual(capture('auto', 20, 0)['clock_s'], 20)
+        self.assertEqual(capture('auto', 3619, 1)['clock_s'], 19)
+        self.assertEqual(capture('auto', None, 2.4)['clock_s'], 18)
+        self.assertEqual(capture('shift4', 32, 131)['clock_s'], 32)
+        self.assertEqual(capture('endgame', None, 133)['clock_s'], 30)
+        later = capture('endgame', None, 138.25)
+        self.assertEqual(later['clock_s'], 25)
+        self.assertEqual(later['clock_age_s'], .25)
+        self.assertFalse(capture('endgame', None, 164)['end_confirmed'])
+
+    def test_live_match_stops_before_applying_input_at_the_opposite_trench(self):
+        match = load_match()
+        window = (10, 'Rebuilt Sim test')
+        args = SimpleNamespace(screen=(0, 0, 2560, 1384), fps=6., seconds=240., solo_feed=True,
+                               window_title='Rebuilt Sim', drive_frame='camera')
+        hud = Mock(confirmed={}, score_time={}, phase='auto')
+        hud.observe.return_value = {'phase': 'auto', 'clock_s': 20, 'end_confirmed': False}
+        vision = Mock()
+        vision.observe.return_value = {'position_x_m': -3.512, 'position_z_m': -3.5,
+                                       'yaw_rad': None, 'camera': None, 'scores': {'blue': 0, 'red': 0}}
+        policy = Mock(expert_route=match.ROOT / 'tools/nn/frsim-4414-800-route.json',
+                      metadata={'checkpoint': 'test', 'expert_route_start': {'x': -3.74, 'z': 3.413}})
+        policy.decide.return_value = {'controls': {'reasons': ['expert_start_mismatch']}}
+        log = Mock()
+        with patch.object(match, 'LiveHud', return_value=hud), patch.object(match, 'LiveVision', return_value=vision), \
+                patch.object(match, 'MatchDrive') as drive, \
+                patch.object(match, 'screen_images', return_value=iter([(1., Mock())])):
+            outcome, _ = match.run_match(args, Mock(foreground=Mock(return_value=window),
+                                                    key_down=Mock(return_value=False)), policy, log, window=window)
+        self.assertEqual(outcome['reason'], 'expert_start_mismatch')
+        self.assertIn('Select the opposite TRENCH', outcome['detail'])
+        drive.return_value.observe.assert_not_called()
+        drive.return_value.close.assert_called_once_with('expert_start_mismatch')
+
     def test_windows_driver_forwards_the_selected_route_to_the_policy(self):
         directory = Path(__file__).resolve().parent
-        spec = spec_from_file_location('frsim_match', directory / 'frsim-match.py')
-        match = module_from_spec(spec)
-        spec.loader.exec_module(match)
+        match = load_match()
         path = directory / 'frsim-4414-755-route.json'
         route = json.loads(path.read_text())
 

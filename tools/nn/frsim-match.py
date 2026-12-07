@@ -41,6 +41,14 @@ END_READBACK_SECONDS = 4.0
 RESULTS_WAIT_SECONDS = 10.0
 HUD_MAX_AGE = 1.45
 BATCH_FOCUS_WAIT = 25.
+PHASE_CLOCKS = {
+    'auto': (0, 20), 'transition': (130, 140), 'shift1': (105, 130),
+    'shift2': (80, 105), 'shift3': (55, 80), 'shift4': (30, 55), 'endgame': (0, 30),
+}
+PREVIOUS_PHASE = {
+    'auto': 'starting', 'transition': 'auto_scoring', 'shift1': 'transition', 'shift2': 'shift1',
+    'shift3': 'shift2', 'shift4': 'shift3', 'endgame': 'shift4',
+}
 
 
 class MatchLog:
@@ -169,11 +177,29 @@ class LiveHud:
         self.updated = -math.inf
         self.phase = None
         self.clock = None
+        self.clock_at = -math.inf
         self.teleop = False
         self.zero_end_reads = 0
         self.prior_scores = {}
         self.confirmed = {}
         self.score_time = {}
+
+    def update_clock(self, phase, clock):
+        limits = PHASE_CLOCKS.get(phase)
+        if limits is None:
+            self.clock, self.clock_at = clock, self.job_time
+            return
+        low, high = limits
+        if clock is not None and not low <= clock <= high:
+            clock = None
+        if phase != self.phase:
+            if clock is None and PREVIOUS_PHASE.get(phase) == self.phase and self.phase is not None:
+                clock = high
+            self.clock, self.clock_at = clock, self.job_time
+        elif clock is not None and clock != self.clock:
+            elapsed = self.job_time - self.clock_at
+            if self.clock is None or abs(self.clock - elapsed - clock) <= 2.5:
+                self.clock, self.clock_at = clock, self.job_time
 
     def observe(self, hud, timestamp, ending):
         lights = {side: badge_light(hud, x, 101, side) for side, x in HUB_BADGE_X.items()}
@@ -186,10 +212,11 @@ class LiveHud:
                 elif not self.teleop and 0 < clock <= 20 and all(lights.values()):
                     phase = 'auto'
             if phase is not None:
-                self.phase, self.clock = phase, clock
+                self.update_clock(phase, clock)
+                self.phase = phase
                 self.updated = self.job_time
                 self.teleop |= phase in PLAYING_PHASES and phase != 'auto'
-            self.zero_end_reads = self.zero_end_reads + 1 if phase == 'endgame' and clock == 0 else 0
+            self.zero_end_reads = self.zero_end_reads + 1 if phase == 'endgame' and clock == self.clock == 0 else 0
             for side, points in scores.items():
                 if points is not None:
                     prior = self.prior_scores.get(side)
@@ -212,8 +239,14 @@ class LiveHud:
             self.job = self.pool.submit(read_board, hud, read_scores)
 
         fresh = timestamp - self.updated <= HUD_MAX_AGE
-        return {'phase': self.phase if fresh else None, 'clock_s': self.clock if fresh else None,
-                'clock_age_s': round(timestamp - self.updated, 3) if fresh else None,
+        clock = self.clock if fresh else None
+        age = timestamp - self.clock_at if clock is not None else None
+        if clock is not None and self.phase in PHASE_CLOCKS:
+            seconds = math.floor(age)
+            clock = max(PHASE_CLOCKS[self.phase][0], clock - seconds)
+            age -= seconds
+        return {'phase': self.phase if fresh else None, 'clock_s': clock,
+                'clock_age_s': round(age, 3) if age is not None else None,
                 'end_confirmed': fresh and (self.phase == 'final_scoring' or self.zero_end_reads >= 2),
                 'hub_lights': lights, 'blue_hub_lit': lights['blue'],
                 'score_age_s': round(timestamp - self.score_time['blue'], 3) if 'blue' in self.score_time else None,
@@ -236,6 +269,9 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
     pregame_focus_lost_at = None
     resetting = window is not None
     requested_breakdown = False
+    selected_expert_route = getattr(policy, 'expert_route', None) is not None
+    read_results = fresh or selected_expert_route
+    expert_route_started = False
     retried_restart = False
     captured = 0.
     turn_keys = None
@@ -321,13 +357,13 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
                     print('Match ended. Reading the scoreboard.', file=sys.stderr, flush=True)
                 if ending is not None:
                     elapsed = timestamp - ending
-                    if fresh and blue_results_anchor(results_crop(frame)):
+                    if read_results and blue_results_anchor(results_crop(frame)):
                         if results_at is None:
                             log.emit('results_panel_seen', capture_s=round(timestamp, 3))
                             first_results_frame = frame
                         results_at = timestamp
                         terminal_frame = frame
-                    if (fresh and not requested_breakdown and args.breakdown_key == 'b'
+                    if (read_results and not requested_breakdown and args.breakdown_key == 'b'
                             and phase == 'final_scoring' and 1. >= elapsed >= .55):
                         requested_breakdown = True
                         log.emit('breakdown_requested', capture_s=timestamp)
@@ -335,7 +371,7 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
                         if stopped:
                             finish = stopped
                             break
-                    finished_readback = elapsed >= END_READBACK_SECONDS and (not fresh or terminal_frame is not None)
+                    finished_readback = elapsed >= END_READBACK_SECONDS and (not read_results or terminal_frame is not None)
                     if finished_readback or elapsed >= RESULTS_WAIT_SECONDS:
                         finish = 'match_end'
                         break
@@ -381,8 +417,32 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
                 if phase in PLAYING_PHASES and row['position_x_m'] is not None:
                     network = policy.decide(row)
                     proposals += 1
+                waiting_for_route = False
+                if selected_expert_route and network:
+                    controls = network['controls']
+                    waiting_for_route = not expert_route_started and 'expert_route_unavailable' in controls['reasons']
+                    if 'expert_start_mismatch' in controls['reasons']:
+                        finish = 'expert_start_mismatch'
+                        expected = policy.metadata['expert_route_start']
+                        x, z = row['position_x_m'], row['position_z_m']
+                        opposite = abs(expected['z']) > 2.85 and z * expected['z'] < 0
+                        hint = 'Select the opposite TRENCH' if opposite else 'Return to the route start'
+                        reason_detail = (f'Expert route rejected the start at x={x:.2f} m, z={z:.2f} m. '
+                                         f'Expected x={expected["x"]:.2f} m, z={expected["z"]:.2f} m. '
+                                         f'{hint} and arm before starting a fresh match.')
+                        fallbacks[finish] += 1
+                        log.emit('expert_route_start', accepted=False, capture_s=round(timestamp, 3),
+                                 phase=phase, clock_s=row['clock_s'], expected=expected, observed={'x': x, 'z': z})
+                        break
                 row['frame_age_ms'] = round((time.monotonic() - captured) * 1000)
-                action = driver.observe(row, network, captured)
+                action = driver.observe(row, None if waiting_for_route else network, captured)
+                if selected_expert_route and not expert_route_started and action.get('gamepad') is not None:
+                    plan = (network['controls'].get('solo_plan') or {}).get('kind')
+                    if plan in ('expert_cycle', 'expert_rejoin'):
+                        expert_route_started = True
+                        log.emit('expert_route_start', accepted=True, capture_s=round(timestamp, 3), phase=phase,
+                                 clock_s=row['clock_s'])
+                        print('Expert route active.', file=sys.stderr, flush=True)
                 keys = driver.keys()
                 metrics.observe(row, keys, network['controls']['executed'] if network else {},
                                 network.get('heading') if network else None)
@@ -439,7 +499,7 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
     components = None
     personal = None
     robot_counters = None
-    if fresh and terminal_frame is not None:
+    if read_results and terminal_frame is not None:
         components, evidence = read_score_evidence(terminal_frame, final_score['blue'])
         personal = evidence.get('personal')
         robot_counters = evidence.get('robot_counters')
@@ -453,7 +513,7 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
             log.emit('score_evidence', capture='earlier_results', score_components=first_components, **evidence)
         if components is not None:
             final_score['blue'] = components['total_points']
-    elif fresh and ending is not None:
+    elif read_results and ending is not None:
         log.emit('results_panel_unseen', last_hud_score=last_score)
     result = {
         'reason': finish, 'detail': reason_detail, 'checkpoint': policy.metadata['checkpoint'],

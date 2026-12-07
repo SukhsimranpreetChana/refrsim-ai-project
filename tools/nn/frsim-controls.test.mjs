@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { BLUE, BUMP, HUB } from '../../js/constants.js';
+import { startPose } from '../../js/auto.js';
 import { Field } from '../../js/field.js';
 import { towerRect } from '../../js/nav.js';
-import { ROBOTS } from '../../js/robotConfigs.js';
+import { BUMPER_T, ROBOTS } from '../../js/robotConfigs.js';
 import { fieldNavigation, keyboardCommand } from './frsim-controls.mjs';
 import { DrivePlanner } from './frsim-drive-planner.mjs';
 import { ExpertCycles, expertPose, loadExpertRoute } from './frsim-expert-cycles.mjs';
@@ -250,6 +251,19 @@ test('the expert route falls back at the opposite trench start', () => {
   const result = planner.command(robot, idle, state);
   assert.ok(result.reasons.includes('expert_start_mismatch'));
   assert.notEqual(result.solo_plan?.kind, 'expert_cycle');
+});
+
+test('the 800 route engages from the menu’s stock Right Trench spawn', () => {
+  const route = loadExpertRoute(new URL('./frsim-4414-800-route.json', import.meta.url));
+  const planner = new ExpertCycles({ route });
+  const { x, z, yaw } = startPose('rightTrench', { halfL: cfg.frame.length / 2 + BUMPER_T }, BLUE);
+  const robot = { ...robotAt(x, z), yaw };
+  const state = planner.observe(observation(0, .08, x, z, {
+    phase: 'auto', clock_s: 20, yaw_rad: yaw, inside_blue_zone: true,
+  }));
+  const result = planner.command(robot, idle, state);
+  assert.equal(result.solo_plan?.kind, 'expert_cycle');
+  assert.ok(result.gamepad.forward > 0);
 });
 
 test('an expert feed corridor uses the right trigger only in the observed inactive window', () => {

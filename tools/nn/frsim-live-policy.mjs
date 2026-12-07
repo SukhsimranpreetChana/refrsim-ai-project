@@ -11,7 +11,7 @@ import { ACT_BIN, FUEL_OBS_GRID, OBS_LAYOUT, actionToCmd, buildObs } from '../..
 import { Policy } from '../../js/nn/policy.js';
 import { keyboardCommand } from './frsim-controls.mjs';
 import { DrivePlanner } from './frsim-drive-planner.mjs';
-import { ExpertCycles, expertRouteSource, loadExpertRoute } from './frsim-expert-cycles.mjs';
+import { ExpertCycles, expertPose, expertRouteSource, loadExpertRoute } from './frsim-expert-cycles.mjs';
 
 const phases = ['transition', 'shift1', 'shift2', 'shift3', 'shift4', 'endgame'];
 const ends = [130, 105, 80, 55, 30, 0];
@@ -170,7 +170,8 @@ async function main() {
   const planner = expert ? new ExpertCycles({ route }) : new DrivePlanner({ solo, feed });
   const routeMetadata = route ? { path: resolve(routePath) } : expertRouteSource;
   console.log(JSON.stringify({ ...metadata, solo_plan: solo, solo_feed: feed,
-    expert_route: expert ? routeMetadata : null }));
+    expert_route: expert ? routeMetadata : null,
+    expert_route_start: expert ? expertPose(0, route) : null }));
   const lines = createInterface({ input: process.stdin });
   for await (const line of lines) {
     if (line.trim()) console.log(JSON.stringify(decide(JSON.parse(line), policy, planner)));

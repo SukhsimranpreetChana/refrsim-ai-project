@@ -185,7 +185,11 @@ export class ExpertCycles {
     const { x, z } = robot.pos;
     if (t !== null && this.startedOnRoute === null) {
       const start = expertPose(0);
-      this.startedOnRoute = input.phase === 'auto' && t <= 2.2 && Math.hypot(x - start.x, z - start.z) < .88;
+      // The menu's stock TRENCH spawn can be further behind the replay pose.
+      const behindInTrench = Math.abs(start.z) > 2.85 && Math.abs(z - start.z) < .45
+        && x >= start.x - 1.25 && x < start.x;
+      this.startedOnRoute = input.phase === 'auto' && t <= 2.2
+        && (Math.hypot(x - start.x, z - start.z) < .88 || behindInTrench);
     }
     let target = this.startedOnRoute && t !== null ? expertPose(t) : null;
     const gap = target ? Math.hypot(target.x - x, target.z - z) : Infinity;
