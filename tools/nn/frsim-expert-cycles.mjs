@@ -50,6 +50,17 @@ export function loadExpertRoute(path) {
       || route.guarded_feed_phases.some(phase => !/^shift[1-4]$/.test(phase)))) {
     throw new Error('Expected valid shifts for guarded route passing');
   }
+  if (route.guarded_feed_windows_s !== undefined && (!route.guarded_feed_windows_s
+      || typeof route.guarded_feed_windows_s !== 'object' || Array.isArray(route.guarded_feed_windows_s)
+      || Object.entries(route.guarded_feed_windows_s).some(([phase, window]) => {
+        if (!/^shift[1-4]$/.test(phase) || !Array.isArray(window) || window.length !== 3
+            || !window.every(Number.isFinite)) return true;
+        const [start, end, clearance] = window;
+        return start < phaseEnds[phase] - 25 || end > phaseEnds[phase] || start >= end
+          || clearance <= 0 || clearance >= 2.5;
+      }))) {
+    throw new Error('Expected a shift time window and HUB clearance for guarded passing');
+  }
   const refill = route.adaptive_refill;
   if (refill !== undefined && (!refill || typeof refill !== 'object' || Array.isArray(refill)
       || !Object.values(refill).every(Number.isFinite)
@@ -264,6 +275,14 @@ export class ExpertCycles {
       const predictedZ = z + .46 * (Math.abs(vz) > Math.abs(driveZ) ? vz : driveZ);
       safeDemonstration = predictedX > blueBumperEdge(input.yaw_rad) + .54 && z * predictedZ > 0
         && feedLane(x, z) && feedLane(predictedX, predictedZ) && Math.abs(omega) < 3.6;
+    }
+    const guardedWindow = this.route.guarded_feed_windows_s?.[input.phase];
+    if (guardedWindow && t > guardedWindow[0] && t < guardedWindow[1]) {
+      const [driveX, driveZ] = input.velocity_mps ?? [0, 0];
+      const predictedX = x + .37 * Math.min(vx, driveX, 0);
+      const predictedZ = z + .37 * (Math.abs(vz) > Math.abs(driveZ) ? vz : driveZ);
+      safeDemonstration &&= Math.min(Math.abs(z), Math.abs(predictedZ)) >= guardedWindow[2]
+        && z * predictedZ > 0 && predictedX > blueBumperEdge(input.yaw_rad) + .47;
     }
     const demonstratedPass = gap < 1.35 && !trench && input.inside_blue_zone === false && input.hub_lights.blue === false
       && input.hub_lights.red === true && feedTime && safeDemonstration;

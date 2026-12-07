@@ -175,6 +175,27 @@ test('a guarded expert pass accounts for motion toward the center of the field',
   assert.equal(planner.command(robot, idle, turningIn).executed.pass, false);
 });
 
+test('a timed route guard releases the pass trigger during the midfield crossing', () => {
+  const route = loadExpertRoute(new URL('./frsim-4414-staged-route.json', import.meta.url));
+  const plan = (candidate, time) => {
+    const planner = new ExpertCycles({ route: candidate });
+    const start = expertPose(0, candidate);
+    planner.command(robotAt(start.x, start.z), idle, planner.observe(observation(0, .08, start.x, start.z,
+      { phase: 'auto', clock_s: 20, inside_blue_zone: true })));
+    const pose = expertPose(time, candidate);
+    const robot = { ...robotAt(pose.x, pose.z), yaw: pose.yaw };
+    const passing = observation(time, .46, pose.x, pose.z, { phase: 'shift1', clock_s: 163 - time,
+      yaw_rad: pose.yaw, hub_lights: { blue: false, red: true }, inside_blue_zone: false });
+    return planner.command(robot, idle, planner.observe(passing));
+  };
+  const crossing = plan(route, 39);
+  assert.equal(plan({ ...route, guarded_feed_windows_s: undefined }, 39).gamepad.score, true);
+  assert.equal(crossing.gamepad.score, false);
+  assert.equal(crossing.gamepad.intake, true);
+  assert.equal(plan(route, 42).gamepad.score, true);
+  assert.equal(plan(route, 52).gamepad.score, true);
+});
+
 test('a missing hopper reading at the expert start holds position until clearance is confirmed', () => {
   const planner = new ExpertCycles();
   const start = expertPose(0);
