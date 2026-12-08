@@ -116,6 +116,7 @@ class GamepadLeaseTest(TestCase):
                                 'solo_plan': {'kind': 'clear_starting_trench'}}}
         for moves in (False, True):
             with self.subTest(moves=moves):
+                pad.reset_mock()
                 clock = [10.]
                 with patch('frsim_match_drive.time.monotonic', side_effect=lambda: clock[0]):
                     drive = MatchDrive(keyboard, keyboard.window, 6., gamepad=pad)
@@ -127,6 +128,8 @@ class GamepadLeaseTest(TestCase):
                         if moves:
                             self.assertEqual(output['gamepad'], commands)
                             self.assertEqual(output['events'], [])
+                            self.assertGreater(pad.apply.call_count, 1)
+                            self.assertTrue(all(call.args == (commands,) for call in pad.apply.call_args_list))
                         else:
                             self.assertEqual(output['events'], ['gamepad_no_motion_keyboard_fallback'])
                             self.assertEqual(output['keyboard'], ['w'])
@@ -138,6 +141,21 @@ class GamepadLeaseTest(TestCase):
 
 
 class LiveRouteTest(TestCase):
+    def test_hud_gap_keeps_driving_inside_shift_and_stops_at_boundary(self):
+        match = load_match()
+        hud = match.LiveHud(Mock())
+        hud.phase, hud.teleop, hud.updated, hud.clock_at, hud.clock = 'shift2', True, 1., 1., 83
+        hud.job = Future()
+        pixels = bytes(3 * match.WIDTH * match.HEIGHT)
+        with patch.object(match, 'badge_light', side_effect=lambda _hud, _x, _y, side: side == 'blue'):
+            continuing = hud.observe(pixels, 3., False)
+            boundary = hud.observe(pixels, 3.65, False)
+        self.assertEqual((continuing['phase'], continuing['clock_s'], continuing['clock_source']), ('shift2', 81, 'tracked'))
+        self.assertIsNone(boundary['phase'])
+        self.assertFalse(boundary['end_confirmed'])
+        with patch.object(match, 'badge_light', return_value=None):
+            self.assertIsNone(hud.observe(pixels, 3., False)['phase'])
+
     def test_setup_wait_leaves_the_full_match_and_score_readback_time(self):
         match = load_match()
         args = SimpleNamespace(screen=(0, 0, 2560, 1384), fps=6., seconds=165., solo_feed=True,

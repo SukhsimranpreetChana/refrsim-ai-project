@@ -10,6 +10,7 @@ from frsim_space_test import KEY_LABELS, KEY_UP, PLAYING_PHASES
 KEY_CODES = {label: code for code, label in KEY_LABELS.items()}
 CONTROL_AGE = .42
 TURN_BURST_MIN = .064
+PAD_REFRESH = .14
 
 
 def game_window_matches(armed, foreground, title):
@@ -59,6 +60,7 @@ class InputLease:
         self.title = title or window[1]
         self.gamepad = gamepad
         self.gamepad_state = None
+        self.gamepad_updated = -math.inf
         self.lock = threading.Lock()
         self.done = threading.Event()
         self.pressed = set()
@@ -94,11 +96,11 @@ class InputLease:
             # Record attempted presses too, so a partial SendInput failure still gets a key up.
             self.pressed |= down
             self.keyboard.key_events([KEY_CODES[key] for key in sorted(down)], 0)
-        if self.gamepad is not None and gamepad != self.gamepad_state:
-            if gamepad is not None:
-                self.gamepad_state = gamepad
-            self.gamepad.apply(gamepad)
+        if (self.gamepad is not None and gamepad is not None
+                and (gamepad != self.gamepad_state or time.monotonic() - self.gamepad_updated >= PAD_REFRESH)):
             self.gamepad_state = gamepad
+            self.gamepad.apply(gamepad)
+            self.gamepad_updated = time.monotonic()
 
     def watch(self):
         try:

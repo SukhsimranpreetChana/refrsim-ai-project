@@ -103,7 +103,8 @@ export class LiveCycles {
     if (!window || replay.reasons?.includes('expert_loaded_trench')) return null;
 
     const fill = Math.max(input.hopper_fill ?? 0, input.remembered_fill ?? 0);
-    if (phase === 'auto') return this.openingTrip(robot, input, replay, startSide, fill, window.close);
+    if (phase === 'auto') return this.openingTrip(robot, input, startSide, fill, window.close,
+      { referenceTime: replay.solo_plan?.reference_time_s });
     const off = input.hub_lights.blue === false && /^shift[1-4]$/.test(phase)
       && (input.hub_lights.red === true || this.stockpile?.phase === phase);
     if (off) return this.bankFuel(robot, input, replay, fill, window.open);
@@ -164,15 +165,14 @@ export class LiveCycles {
       command: { ...stopped, ...drive(robot, target, speed, input), omega, intake: true, shoot } };
   }
 
-  openingTrip(robot, input, replay, side, fill, seconds) {
+  openingTrip(robot, input, side, fill, seconds, { referenceTime, observedExit = false }) {
     const { x, z } = robot.pos;
     if (!side || this.opening?.mode === 'finished') return null;
     // Drive straight until the whole chassis is out from under the arm.
     if (!this.opening) {
-      const time = replay.solo_plan?.reference_time_s;
       const movingInward = (input.velocity_mps?.[1] ?? 0) * side < -.85;
-      if (x < trenchEnd + .44 || z * side < 2.88 || x > -.48
-          || time == null || time < .96 || time > 1.95 || movingInward) return null;
+      const confident = observedExit || (referenceTime >= .96 && referenceTime <= 1.95 && !movingInward);
+      if (!confident || x < trenchEnd + .44 || z * side < (observedExit ? 2.73 : 2.88) || x > -.48) return null;
     }
     this.opening ??= { mode: 'diagonal', column: -.28 };
     const plan = this.opening;
@@ -184,7 +184,7 @@ export class LiveCycles {
       plan.mode = 'sweep';
     }
     if ((plan.mode === 'diagonal' || plan.mode === 'sweep')
-        && (z * side <= -2.25 || (plan.mode === 'sweep' && fill >= .84) || seconds <= 15.85)) {
+        && (z * side <= -2.25 || (plan.mode === 'sweep' && fill >= .84) || seconds <= (observedExit ? 14.5 : 15.85))) {
       plan.mode = 'return';
       plan.lane = loadedReturnLane(robot);
     }

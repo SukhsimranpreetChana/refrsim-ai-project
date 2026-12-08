@@ -76,6 +76,7 @@ async function main() {
     out: { type: 'string' }, policy: { type: 'string', default: defaultPolicy },
     adapter: { type: 'string' }, benchmark: { type: 'boolean' }, relabel: { type: 'boolean' },
     drive: { type: 'string', default: 'pace' },
+    'keyboard-controls': { type: 'boolean' }, 'delay-frame': { type: 'boolean' },
     'hopper-occlusion': { type: 'boolean' },
     'hopper-false-full': { type: 'boolean' },
     'endgame-heading-dropout': { type: 'boolean' },
@@ -108,6 +109,10 @@ async function main() {
   const expert = Boolean(args['expert-cycles']);
   const adaptive = Boolean(args['adaptive-cycles']);
   const solo = feed || Boolean(args['solo-plan']);
+  const keyboard = Boolean(args['keyboard-controls']);
+  const delayedFrame = Boolean(args['delay-frame']);
+  if (keyboard && !adaptive) throw new Error('--keyboard-controls needs --adaptive-cycles');
+  if (delayedFrame && !args.benchmark) throw new Error('--delay-frame needs --benchmark');
   if (adaptive && (expert || !args.benchmark || !feed || args.drive !== 'analog')) {
     throw new Error('Adaptive cycles use --benchmark --solo-feed --drive analog without --expert-cycles');
   }
@@ -144,6 +149,7 @@ async function main() {
   const guards = {};
   let distance = 0, stopped = 0, loadedTrench = 0;
   let priorPose = null;
+  let priorObservation = null;
   let coach;
   let playerPose = expert ? expertPose(0, route) : null;
   if (pose) {
@@ -190,7 +196,10 @@ async function main() {
         }
       }
       if (step % interval || !(game.match.isAuto || game.match.isTeleop)) return;
-      const state = observedState(game, rnd, args['hopper-occlusion']);
+      const current = observedState(game, rnd, args['hopper-occlusion']);
+      const state = delayedFrame && priorObservation?.phase === current.phase ? priorObservation : current;
+      if (delayedFrame) state.frame_age_ms = Math.round(1_000 * (current.capture_s - state.capture_s));
+      priorObservation = current;
       if (args.benchmark) {
         const robot = game.robot, match = game.match;
         const inZone = robot.inAllianceZone();
@@ -228,7 +237,18 @@ async function main() {
           robot.cmd = command;
           robot.passTarget = passTarget;
         }
-        const { pass, ...command } = controls.executed;
+        let { pass, ...command } = controls.executed;
+        if (keyboard) {
+          const { keys, turn } = controls.keyboard;
+          const forward = Number(keys.includes('w')) - Number(keys.includes('s'));
+          const right = Number(keys.includes('d')) - Number(keys.includes('a'));
+          const gear = Number(keys.find(key => /^[1-3]$/.test(key)) ?? 4);
+          const sign = Math.sign(state.camera.basis[2][0]);
+          const scale = sign * gear * robot.cfg.drive.maxSpeed / (4 * Math.max(1, Math.hypot(forward, right)));
+          pass = pass && keys.includes('space');
+          Object.assign(command, { vx: forward * scale, vz: right * scale, omega: turn * 4.8,
+            shoot: keys.includes('space') && command.shoot, intake: keys.includes('f'), outtake: keys.includes('o') });
+        }
         if (headingDropout && state.phase === 'endgame') {
           const turn = controls.turn;
           command.omega = turn * FRSIM_HEADING_TURN_RATE;
@@ -248,13 +268,13 @@ async function main() {
         if (game.robot.stored.length >= .65 * game.robot.cfg.storage.capacity && underTrench(x, z, .12)) loadedTrench++;
         if (priorPose !== null) distance += Math.hypot(x - priorPose[0], z - priorPose[1]);
         priorPose = [x, z];
-        if (Math.hypot(controls.executed.vx, controls.executed.vz) > .65 && Math.hypot(game.robot.vel.x, game.robot.vel.z) < .25) stopped++;
+        if (Math.hypot(command.vx, command.vz) > .65 && Math.hypot(game.robot.vel.x, game.robot.vel.z) < .25) stopped++;
         counts.frames++;
-        if (controls.keys.includes('a') || controls.keys.includes('d')
-            || (controls.keys.includes('analog') && Math.abs(controls.executed.vz) > .25)) counts.lateral++;
-        if (controls.turn) counts.turns++;
-        if (controls.executed.shoot) counts.shoot++;
-        if (controls.executed.pass) counts.feed++;
+        const keys = keyboard ? controls.keyboard.keys : controls.keys;
+        if (keys.includes('a') || keys.includes('d') || (keys.includes('analog') && Math.abs(command.vz) > .25)) counts.lateral++;
+        if (command.omega) counts.turns++;
+        if (command.shoot) counts.shoot++;
+        if (pass) counts.feed++;
         return;
       }
       const { obs } = liveObservation(state, policy);
@@ -266,7 +286,7 @@ async function main() {
   if (args.benchmark) {
     console.log(JSON.stringify({ seed, start: args.start, pose, drive: args.drive, hopper_occlusion: Boolean(args['hopper-occlusion']),
       solo_plan: solo, solo_feed: feed, adaptive_cycles: adaptive, expert_cycles: expert, expert_route: args['expert-route'],
-      hopper_false_full: Boolean(args['hopper-false-full']),
+      hopper_false_full: Boolean(args['hopper-false-full']), keyboard_controls: keyboard, delay_frame: delayedFrame,
       endgame_heading_dropout: headingDropout, heading_budget_s: headingBudget,
       reward: { robot_fuel: personalFuel, fuel_by_phase: robotFuel, active_drought_s: +activeDrought.toFixed(2),
         idle_cost_per_second: idleCost, foul_points_given: result.blue.foulPtsGiven,

@@ -51,6 +51,20 @@ test('the early trench exemption ends if a large load is observed', () => {
   assert.ok(full.gamepad.forward < 0);
 });
 
+test('the opening keeps sweeping when only the high hopper region reports a full load', () => {
+  const controller = new AdaptiveCycles(cfg.drive.maxSpeed, { teacher: true });
+  const auto = { phase: 'auto', clock_s: 20, fuel: [], scores: { blue: 0, red: 0 } };
+  step(controller, 0, -3.752, -3.468, auto);
+  const diagonal = step(controller, 1.17, -2.23, -3.46, { ...auto, clock_s: 19 });
+  assert.equal(diagonal.solo_plan.kind, 'auto_diagonal');
+  const dubious = { ...auto, clock_s: 17, hopper_fill: .11, high_hopper_fuel: true };
+  step(controller, 2.0, -.79, -2.20, dubious);
+  const sweep = step(controller, 2.17, -.52, -1.74, dubious);
+  assert.equal(sweep.solo_plan.kind, 'auto_midfield_sweep');
+  assert.equal(sweep.gamepad.intake, true);
+  assert.ok(sweep.executed.vz > 1.0);
+});
+
 test('an AUTO start on home carpet can move during an unreadable HUD', () => {
   const controller = new AdaptiveCycles(cfg.drive.maxSpeed);
   const frame = step(controller, 3, -5.34, -1.60, { phase: 'auto', clock_s: null,
@@ -117,6 +131,31 @@ test('the final second can still finish an active scoring load', () => {
     { phase: 'endgame', clock_s: 1, clock_age_s: .82, hopper_fill: .42, fuel: [] });
   assert.equal(command.solo_plan.kind, 'score_load');
   assert.equal(command.gamepad.score, true);
+});
+
+test('a full-looking corner cannot hold a scoreless End Game volley', () => {
+  const controller = new AdaptiveCycles(cfg.drive.maxSpeed, { teacher: true });
+  const endgame = { phase: 'endgame', clock_s: 20, scores: { blue: 156, red: 0 }, score_age_s: .85,
+    yaw_rad: null, yaw_source: 'unknown', chassis_visible: false, hopper_fill: .549, high_hopper_fuel: true };
+  let latest = step(controller, 0, -7.58, -3.216, endgame);
+  assert.equal(latest.solo_plan.kind, 'score_load');
+  while (controller.lastTime < 3.60) {
+    latest = step(controller, controller.lastTime + 1 / 6, -7.58, -3.216, endgame);
+  }
+  assert.equal(latest.solo_plan.kind, 'recover_stalled_volley');
+  assert.ok(latest.gamepad.forward > .23);
+  assert.ok(latest.keyboard.keys.includes('w'));
+  assert.equal(latest.gamepad.score, false);
+  assert.equal(controller.load.trenchOpen, false);
+});
+
+test('fresh score credits let a healthy volley finish', () => {
+  const controller = new AdaptiveCycles(cfg.drive.maxSpeed, { teacher: true });
+  for (let i = 0; i <= 32; i++) {
+    const output = step(controller, i / 6, -5.55, 1.40, { phase: 'endgame', clock_s: 20,
+      scores: { blue: 158 + Math.floor(i / 6) * 10, red: 0 }, score_age_s: .60, hopper_fill: .64, fuel: [] });
+    assert.equal(output.solo_plan.kind, 'score_load');
+  }
 });
 
 test('a loaded crossing holds the selected bump lane through the ramp', () => {

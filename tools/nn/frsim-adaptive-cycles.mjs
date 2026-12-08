@@ -183,6 +183,8 @@ class FuelDecision extends SoloPlanner {
     const speed = robot.cfg.drive.maxSpeed;
     const rate = .76 * robot.cfg.shooter.bps;
     const capacity = robot.cfg.storage.capacity;
+    const transition = this.teacher && !local && !feed && input.phase === 'auto' && left <= 8.9
+      && this.returnedAt > -Infinity;
     const directReturn = local || exit || feed ? 0 : home(robot, false).distance / (.81 * speed);
     const teacherSpeed = Math.hypot(model.vx, model.vz);
     const teacherHeading = Math.atan2(-model.vz, model.vx);
@@ -205,10 +207,15 @@ class FuelDecision extends SoloPlanner {
       const visibleFuel = Math.min(capacity - load, .87 * target.fuel);
       const carried = local ? 0 : load;
       const firstScore = local ? .38 + staging / (.81 * speed) + .46 * sweep / (.56 * speed) + aimTime : travel + .73;
-      const shots = feed ? visibleFuel : Math.min(carried + visibleFuel, Math.max(0, left - firstScore) * rate);
+      const withinWindow = Math.min(carried + visibleFuel, Math.max(0, left - firstScore) * rate);
+      // A second AUTO pickup can finish shooting in Transition. Discount that credit
+      // so an equally valuable sweep that scores sooner wins.
+      const afterAuto = transition ? .77 * Math.min(carried + visibleFuel - withinWindow,
+        Math.max(0, 9.4 - Math.max(0, firstScore - left)) * rate) : 0;
+      const shots = feed ? visibleFuel : withinWindow + afterAuto;
       const baselineShots = feed || local ? 0 : Math.min(load, Math.max(0, left - directReturn - .75) * rate);
       const gain = shots - baselineShots;
-      if (gain < (local ? .69 : 5) || travel > left + (local ? .18 : -.32)) continue;
+      if (gain < (local ? .69 : 5) || travel > left + (local ? .18 : transition ? 1.25 : -.32)) continue;
       const relative = angle(heading(this.teacher ? robot.pos : origin, this.teacher ? exit ?? target.entry ?? target : target),
         teacherHeading);
       const preference = teacherSpeed > .65 ? Math.cos(relative)
@@ -241,7 +248,7 @@ class FuelDecision extends SoloPlanner {
     this.job = { ...choice, stage: choice.exit ? 'depart' : choice.target.entry ? 'align' : 'sweep',
       until: input.capture_s + (choice.exit ? choice.exit.distance / 2.5 + 1.65
         : Math.max(1.12, staging / 2.35 + sweep / 1.85 + .85)),
-      anchor: robot.pos, advanced: input.capture_s };
+      anchor: robot.pos, advanced: input.capture_s, review: input.capture_s + .67 };
     this.search = null;
     this.volleyAt = null;
   }
@@ -351,10 +358,22 @@ class FuelDecision extends SoloPlanner {
         this.failed.push({ ...job.target, until: now + 2.8 });
         return null;
       } else {
+        if (this.teacher && now >= job.review && distance(robot.pos, job.target.entry) > 1.05) {
+          job.review = now + .67;
+          const visible = this.bestSweep(robot, model, input, left, load,
+            { local: job.local, feed: off, reserve: this.reserving });
+          if (visible && visible.target.fuel >= Math.max(job.target.fuel + 14, job.target.fuel * 1.35)
+              && visible.value > job.value + 6) {
+            this.setJob(visible, robot, input);
+            return this.pursue(robot, model, input, left, load, off);
+          }
+        }
         const pass = off && !this.reserving && feedLane(robot.pos.x, robot.pos.z);
         const travel = this.sweepMotion(robot, model, input, job.target.entry, job.local ? 2.53 : 3.12, job.target.face);
+        const collect = this.teacher && load < .68 * robot.cfg.storage.capacity && Number.isFinite(input.yaw_rad)
+          && Math.abs(travel.omega) < 1.35 && this.fuelInReach(robot, input.fuel, travel);
         return this.plan(pass ? 'feed_stockpile' : job.local ? 'line_up_home_sweep' : 'line_up_midfield_sweep',
-          robot, job.target.entry, travel, { intake: pass, pass, shoot: job.local && !off },
+          robot, job.target.entry, travel, { intake: pass || collect, pass, shoot: job.local && !off },
           { pickup: job.target, expected_fuel: job.target.fuel, predicted_fuel_scored: job.shots });
       }
     }
@@ -382,6 +401,20 @@ class FuelDecision extends SoloPlanner {
     return this.plan(pass ? 'feed_stockpile' : job.local ? 'sweep_home_fuel' : 'sweep_midfield_fuel',
       robot, job.target, travel, { intake: true, shoot: job.local && !off, pass },
       { expected_fuel: job.target.fuel, predicted_fuel_scored: job.shots, alternate_fuel: job.alternate });
+  }
+
+  fuelInReach(robot, fuel, motion) {
+    const c = Math.cos(robot.yaw), s = Math.sin(robot.yaw);
+    const x = robot.pos.x + .22 * motion.vx, z = robot.pos.z + .22 * motion.vz;
+    let reachable = 0;
+    for (const [bx, bz] of fuel) {
+      const dx = bx - x, dz = bz - z;
+      const forward = c * dx - s * dz;
+      const lateral = s * dx + c * dz;
+      if (forward > .26 && forward < 1.0 && Math.abs(lateral) < .48) reachable++;
+      if (reachable >= 3) return true;
+    }
+    return false;
   }
 
   look(robot, input, left, outside, off) {
@@ -426,6 +459,13 @@ class FuelDecision extends SoloPlanner {
     const inside = input.inside_blue_zone === true;
     const { x, z } = robot.pos;
     const left = Math.max(0, (active ? window.close : window.open) - (input.clock_age_s ?? 0));
+    const stalled = input.stalled_volley;
+    if (stalled && inside && left > 1.15 && distance(robot.pos, stalled.target) > .35
+        && now - stalled.at < 2.05) {
+      this.job = this.search = this.volleyAt = null;
+      return this.plan('recover_stalled_volley', robot, stalled.target,
+        move(robot, input, fieldNavigation(false), stalled.target, 2.45));
+    }
     if ((off ? phase : null) !== this.offPhase) {
       this.offPhase = off ? phase : null;
       this.reserving = false;
@@ -440,7 +480,8 @@ class FuelDecision extends SoloPlanner {
     }
     const raw = input.observed_hopper_fill;
     this.hopperLowAt = raw != null && raw < .15 && !input.high_hopper_fuel ? this.hopperLowAt ?? now : null;
-    this.fullReads = raw >= .77 || input.high_hopper_fuel ? this.fullReads + 1 : 0;
+    const packed = raw >= .77 || (input.high_hopper_fuel && raw >= .45);
+    this.fullReads = packed ? this.fullReads + 1 : 0;
     let fill = Math.max(input.hopper_fill ?? 0, input.remembered_fill ?? 0);
     const empty = this.hopperLowAt != null && now - this.hopperLowAt > .44;
     if (empty && inside && now - this.lastGainAt > 1.30) fill = Math.min(fill, .11);
@@ -448,6 +489,21 @@ class FuelDecision extends SoloPlanner {
     const visible = { ...input, fuel: this.motion.fuel.points };
     const nav = fieldNavigation(input.trench_open);
     const eta = home(robot, false).distance / (.81 * robot.cfg.drive.maxSpeed);
+
+    const midfieldSight = input.opening_side && phase === 'auto' && active && visible.fuel.filter(([bx, bz]) =>
+      bx > fieldX + .15 && bx <= .21 && bz * input.opening_side <= 3.05).length;
+    if (input.opening_side && phase === 'auto' && active && (this.motion.opening || midfieldSight < 14)) {
+      // The trench exit establishes where to approach the first pile. The current FUEL map
+      // chooses the sweep column, and corroborated load or time determines when to return.
+      const returning = this.motion.opening?.mode === 'return';
+      const opening = this.motion.openingTrip(robot, input, input.opening_side, this.fullReads >= 2 ? .84 : 0,
+        left, { observedExit: true });
+      if (opening) {
+        const shoot = opening.kind === 'auto_return_over_bump' && inside;
+        return { ...opening, drive_crossing: true, command: { ...opening.command, shoot } };
+      }
+      if (returning && inside) this.returnedAt = now;
+    }
 
     if (off) {
       const teacherHolding = this.teacher && !model.pass && fill >= .72 && left <= 5.2;
@@ -544,6 +600,40 @@ export class AdaptiveCycles extends DrivePlanner {
     this.visiblyLightAt = null;
     this.openingChecked = false;
     this.openingExit = null;
+    this.openingSide = null;
+    this.scoringAttempt = null;
+    this.stalledVolley = null;
+  }
+
+  watchVolley(input) {
+    const { capture_s: now, position_x_m: x, position_z_m: z, scores, velocity_mps: velocity } = input;
+    const pos = { x, z };
+    const stalled = this.stalledVolley;
+    if (stalled && distance(pos, stalled.origin) > .70) {
+      const evidence = input.chassis_visible && input.observed_hopper_fill >= .24;
+      const gathered = this.previous?.intake && Math.hypot(...(velocity ?? [0, 0])) > .55
+        && input.fuel.some(([bx, bz]) => Math.hypot(x - bx, z - bz) < 1.15);
+      if (evidence || gathered) this.stalledVolley = null;
+    }
+    const shooting = this.previous?.shoot && input.score_held !== false && input.inside_blue_zone === true
+      && input.hub_lights.blue === true && Number.isFinite(x) && Number.isFinite(z);
+    const prior = this.scoringAttempt;
+    if (!shooting || this.stalledVolley) this.scoringAttempt = null;
+    else if (!prior || now - prior.seen > .65 || distance(pos, prior.origin) > .48
+        || (scores.blue != null && scores.blue > (prior.score ?? -1))) {
+      this.scoringAttempt = { at: now, seen: now, origin: pos, score: scores.blue };
+    } else {
+      prior.seen = now;
+      const readable = (input.score_age_s ?? Infinity) < 1.9 && scores.blue != null;
+      if (now - prior.at >= (readable ? 3.15 : 4.8)) {
+        // A ball-colored backdrop or jam can keep the visual hopper reading high indefinitely.
+        // Leave the spot and suppress that reading for scoring until we have fresh cargo evidence.
+        const target = { x: clamp(x < -6.3 ? x + 1.25 : x - .82, -6.8, -5.32), z: clamp(z, -2.38, 2.38) };
+        this.stalledVolley = { at: now, origin: pos, target };
+        this.scoringAttempt = null;
+      }
+    }
+    return this.stalledVolley;
   }
 
   observe(input) {
@@ -559,12 +649,17 @@ export class AdaptiveCycles extends DrivePlanner {
       this.openingChecked = true;
       if (phase === 'auto' && inOpening && (clock == null || clock >= 17) && (input.scores.blue ?? 0) <= 8) {
         this.openingExit = { x: fieldX, z: Math.sign(z) * trench, until: now + 3.8 };
+        this.openingSide = Math.sign(z);
       }
     }
     if (this.openingExit && (!inOpening || phase !== 'auto' || now > this.openingExit.until
         || observed.carrying_fuel || observed.observed_hopper_fill > .27)) this.openingExit = null;
     const opening = this.openingExit;
-    const state = { ...observed, starting_exit: opening, trench_open: observed.trench_open || cleared || !!opening,
+    const stalled = this.watchVolley(observed);
+    const state = { ...observed, starting_exit: opening, opening_side: this.openingSide,
+      trench_open: observed.trench_open || cleared || !!opening,
+      ...(stalled ? { stalled_volley: stalled, high_hopper_fuel: false, observed_hopper_fill: 0,
+        hopper_fill: 0, remembered_fill: 0 } : {}),
       yaw_rad: observed.yaw_rad ?? heading?.yaw_rad ?? null,
       yaw_source: observed.yaw_source === 'unknown' && heading ? heading.source : observed.yaw_source };
     this.motion.fuel.observe(state, this.previous);

@@ -65,7 +65,7 @@ function fitFeedProfile(data, frames) {
   };
 }
 
-function observation(snap, mirror, direction, rnd, yawOffset, omega) {
+function observation(snap, mirror, direction, rnd, yawOffset, omega, liveNoise) {
   const robot = snap.robots[0];
   const x = robot.pos.x, z = mirror * robot.pos.z;
   const c = Math.cos(.5063), s = Math.sin(.5063);
@@ -83,13 +83,17 @@ function observation(snap, mirror, direction, rnd, yawOffset, omega) {
   }
   const phase = snap.meta.phase;
   const fill = robot.stored.length / Math.max(1, robot.capacity());
+  // The live camera can lose the chassis rail and see yellow field FUEL behind it.
+  // Include that sustained observation error while retaining the replay's true action labels.
+  const railOccluded = liveNoise && direction === 1 && x < -6.85 && Math.abs(z) > 1.85;
+  const falseFull = railOccluded && fill < .15;
   return {
     capture_s: snap.time,
     position_x_m: x + noise(.08), position_z_m: z + noise(.08),
-    yaw_rad: yawOffset == null || rnd() < .08 ? null : mirror * yawDelta(0, robot.yaw + yawOffset) + noise(.16),
+    yaw_rad: yawOffset == null || railOccluded || rnd() < .08 ? null : mirror * yawDelta(0, robot.yaw + yawOffset) + noise(.16),
     velocity_mps: rnd() < .12 ? null : [robot.vel.x + noise(.15), mirror * robot.vel.z + noise(.15)],
-    omega_rad_s: rnd() < .28 ? null : mirror * omega + noise(.20),
-    hopper_fill: rnd() < .16 ? null : Math.max(0, Math.min(1, fill + noise(.055))),
+    omega_rad_s: railOccluded || rnd() < .28 ? null : mirror * omega + noise(.20),
+    hopper_fill: falseFull ? .58 + noise(.07) : rnd() < .16 ? null : Math.max(0, Math.min(1, fill + noise(.055))),
     phase, clock_s: Math.ceil((phase === 'auto' ? TIMING.auto : TIMING.teleop) - snap.phaseTime),
     hub_lights: { [BLUE]: snap.meta.hubs.blue.active, [RED]: snap.meta.hubs.red.active },
     scores: { [BLUE]: snap.meta.score.blue.total, [RED]: snap.meta.score.red.total },
@@ -109,7 +113,7 @@ function intakeHeading(frames) {
   return { yaw_offset_rad: enough ? (reverse > forward ? Math.PI : 0) : null, forward, reverse };
 }
 
-function appendTargets(frames, policy, seed, yawOffset) {
+function appendTargets(frames, policy, seed, yawOffset, liveNoise) {
   const rnd = mulberry32(seed);
   const rows = [];
   const counts = { samples: 0, intake: 0, shoot: 0, pass: 0 };
@@ -133,7 +137,7 @@ function appendTargets(frames, policy, seed, yawOffset) {
     const turn = yawDelta(robot.yaw, later.yaw) / dt;
     for (const mirror of [-1, 1]) {
       for (const direction of [-1, 1]) {
-        const view = observation(snap, mirror, direction, rnd, yawOffset, previousTurn);
+        const view = observation(snap, mirror, direction, rnd, yawOffset, previousTurn, liveNoise);
         const { obs } = liveObservation(view, policy);
         const action = cmdToAction({ cfg, alliance: BLUE }, {
           vx: speedRatio * later.vel.x, vz: speedRatio * later.vel.z * mirror, omega: turn * mirror,
@@ -153,6 +157,7 @@ function appendTargets(frames, policy, seed, yawOffset) {
 async function main() {
   const { values: args } = parseArgs({ options: {
     replay: { type: 'string' }, profile: { type: 'string' }, out: { type: 'string' },
+    'live-noise': { type: 'boolean' },
     policy: { type: 'string', default: 'js/nn/shared/all-robot-model.json' },
   } });
   if (!args.replay || (!args.profile && !args.out)) throw new Error('Use --replay FILE and --profile or --out FILE');
@@ -169,13 +174,13 @@ async function main() {
   let samples = null;
   if (args.out) {
     const { policy } = await loadLivePolicy(args.policy);
-    const targets = appendTargets(frames, policy, sourceScore, alignment.yaw_offset_rad);
+    const targets = appendTargets(frames, policy, sourceScore, alignment.yaw_offset_rad, args['live-noise']);
     if (!targets.counts.samples) throw new Error('Replay has no consecutive playable frames');
     await writeFile(args.out, Buffer.concat(targets.rows));
     samples = targets.counts;
   }
   console.log(JSON.stringify({ source_score: sourceScore, personal_fuel: final.drivers[0].fuel, passes: final.drivers[0].fed,
-    ...profile, sampled_frames: frames.length, sample_hz: replayFps / step,
+    ...profile, sampled_frames: frames.length, sample_hz: replayFps / step, live_noise: Boolean(args['live-noise']),
     intake_heading: alignment, targets: samples }));
 }
 

@@ -36,11 +36,13 @@ TRANSFER = ROOT / 'tools/nn/frsim-4414-transfer-heads.json'
 TEACHER = ROOT / 'tools/nn/frsim-4414-teacher-heads.json'
 LIVE_BASELINE = '03824b72160b4489ef81d40f915e16da412ed961'
 EXPERT_BASELINE = 'fbcf164c87556975538594421fcac56b099a0f9a'
+ADAPTIVE_BASELINE = '3c0221e17d46d880a789f953423f77ef976baebe'
 PERSONAL_FUEL = 'game_personal_breakdown'
 SIDES = ('blue', 'red')
 END_READBACK_SECONDS = 4.0
 RESULTS_WAIT_SECONDS = 10.0
 HUD_MAX_AGE = 1.45
+HUD_CLOCK_GRACE = 3.4
 BATCH_FOCUS_WAIT = 25.
 PHASE_CLOCKS = {
     'auto': (0, 20), 'transition': (130, 140), 'shift1': (105, 130),
@@ -164,8 +166,9 @@ def try_read(reader, *args, **kwargs):
 
 
 def read_board(hud, read_scores):
-    phase = try_read(read_phase, hud, retry=True)
     clock = try_read(read_clock, hud)
+    by_clock = phase_from_teleop_clock(clock)
+    phase = by_clock if by_clock and by_clock.startswith('shift') else try_read(read_phase, hud, retry=True)
     scores = {side: try_read(read_score, hud, side, retry=True) for side in SIDES} if read_scores else {}
     return phase, clock, scores
 
@@ -242,14 +245,23 @@ class LiveHud:
             self.job = self.pool.submit(read_board, hud, read_scores)
 
         fresh = timestamp - self.updated <= HUD_MAX_AGE
-        clock = self.clock if fresh else None
+        bounds = PHASE_CLOCKS.get(self.phase)
+        estimated = (self.clock - (timestamp - self.clock_at)) if self.clock is not None else None
+        # Retain an interior TELEOP clock for a short OCR gap if the current HUD is still visible.
+        # Require a fresh read to cross a shift boundary or to stop the match.
+        tracking = (not fresh and not ending and self.teleop and bounds is not None
+                    and estimated is not None and bounds[0] + .6 < estimated <= bounds[1]
+                    and timestamp - self.clock_at <= HUD_CLOCK_GRACE
+                    and any(light is True for light in lights.values()))
+        clock = self.clock if fresh or tracking else None
         age = timestamp - self.clock_at if clock is not None else None
         if clock is not None and self.phase in PHASE_CLOCKS:
             seconds = math.floor(age)
             clock = max(PHASE_CLOCKS[self.phase][0], clock - seconds)
             age -= seconds
-        return {'phase': self.phase if fresh else None, 'clock_s': clock,
+        return {'phase': self.phase if fresh or tracking else None, 'clock_s': clock,
                 'clock_age_s': round(age, 3) if age is not None else None,
+                'clock_source': 'tracked' if tracking else 'hud' if clock is not None else None,
                 'end_confirmed': fresh and (self.phase == 'final_scoring' or self.zero_end_reads >= 2),
                 'hub_lights': lights, 'blue_hub_lit': lights['blue'],
                 'score_age_s': round(timestamp - self.score_time['blue'], 3) if 'blue' in self.score_time else None,
@@ -281,6 +293,7 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
     retried_restart = False
     captured = 0.
     turn_keys = None
+    score_held = False
     ending = None
     finish = 'capture_timeout'
     reason_detail = None
@@ -291,9 +304,10 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
     fallbacks = Counter()
 
     def on_capture(_, stamp):
-        nonlocal captured, turn_keys
+        nonlocal captured, turn_keys, score_held
         captured = stamp
         turn_keys = driver.turn_seconds() if driver else None
+        score_held = driver is not None and 'space' in driver.keys()
 
     if not window:
         print('Focus FRSim and hold F8 once to arm. Start the prepared practice match.', file=sys.stderr, flush=True)
@@ -387,7 +401,7 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
                     continue
 
                 row = pose.observe(frame, timestamp, turn=driver.last_turn if driver else 0.) | state | {
-                    'drive_frame': args.drive_frame, 'capture_s': timestamp, 'turn_key_s': turn_keys,
+                    'drive_frame': args.drive_frame, 'capture_s': timestamp, 'turn_key_s': turn_keys, 'score_held': score_held,
                 }
                 if start_state is None and phase == 'auto' and (row['clock_s'] or 0) >= 17 and row['position_x_m'] is not None:
                     start_state = {key: row[key] for key in ('capture_s', 'clock_s', 'position_x_m', 'position_z_m', 'yaw_rad', 'scores')}
@@ -688,10 +702,11 @@ def run_batch(args, adapter, keyboard, log, baseline_root, gamepad=None, *, base
             log.round_number = len(results) + 1
             source = baseline_root if baseline else ROOT
             checkpoint = source / CHECKPOINT.relative_to(ROOT) if baseline else args.policy
-            heads = source / TRANSFER.relative_to(ROOT) if baseline else adapter
+            baseline_heads = TEACHER if args.adaptive_cycles else TRANSFER
+            heads = source / baseline_heads.relative_to(ROOT) if baseline else adapter
             route = None if baseline else args.expert_route
             with LivePolicy(checkpoint, heads, solo_feed=True, code_root=source, gamepad=gamepad,
-                            expert_route=route, adaptive_cycles=args.adaptive_cycles and not baseline) as policy:
+                            expert_route=route, adaptive_cycles=args.adaptive_cycles) as policy:
                 revision = baseline_revision if baseline else saved
                 log_policy(args, policy, log, group=kind, commit=revision, field_markings=True)
                 if window:
@@ -853,7 +868,8 @@ def main():
                 with TemporaryDirectory(prefix='.frsim-batch-', dir=ROOT) as staging:
                     revision = baseline_root = None
                     if args.compare_baseline:
-                        revision = EXPERT_BASELINE if args.adaptive_cycles or args.expert_cycles else LIVE_BASELINE
+                        revision = ADAPTIVE_BASELINE if args.adaptive_cycles else (
+                            EXPERT_BASELINE if args.expert_cycles else LIVE_BASELINE)
                         baseline_root = archived_baseline(Path(staging), revision)
                     return run_batch(args, adapter, keyboard, log, baseline_root, gamepad, baseline_revision=revision)
             with LivePolicy(args.policy, adapter, solo_plan=args.solo_plan, solo_feed=args.solo_feed, gamepad=gamepad,
