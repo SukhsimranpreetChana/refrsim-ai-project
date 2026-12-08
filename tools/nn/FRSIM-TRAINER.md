@@ -2,6 +2,8 @@
 
 `frsim-train.py` improves the live 4414 driver in FRSim without losing ground. It keeps the best controller found so far as the **champion**. It tries one change at a time as a **challenger**, and promotes a challenger only after several live matches beat the champion's recent average.
 
+[FRSIM-ROADMAP.md](FRSIM-ROADMAP.md) has the plan for reaching 1,000 points and for a driver that decides on its own instead of following a route, so it can play multiplayer.
+
 ## Why scores kept dropping from 500–600 to about 100
 
 The logs in `runs/` show what happened:
@@ -124,6 +126,8 @@ python tools/nn/frsim-train.py play --screen '0,0,2560,1384' --record
 You don't need to press **Play again**. After each match the trainer presses **R**. If no match has started 5 seconds later, it reads the whole screen with OCR and clicks **Play again**, retrying every 2.5 seconds. The button reads "Counting" while the score animation runs, and it isn't clicked then.
 
 If OCR can't find the button, the trainer falls back on the menu's own controls. From the second miss it presses **A** on the virtual Xbox pad each attempt: FRSim's controller navigation selects the primary button (**Play again**) on the first press and activates it on the next. From the third miss it also presses Enter on every other attempt. After 30 seconds without a new match it stops and saves progress.
+
+The search runs on its own thread, because one whole-screen pass takes about 3 seconds. The first version ran it inline, and every HUD read went stale while it ran. A restarted match then never looked started, so the robot stood still while the trainer kept pressing A and Enter during AUTO. The trainer searches, clicks and presses buttons only after the HUD has shown no countdown or match for 2 seconds. It discards a result if a countdown or match showed up while the search ran. If it still misses the first seconds of a restarted match, it presses **R** straight away (`restart_missed_start` in the log), at most twice, instead of leaving the robot parked until the 30-second timeout.
 
 Each attempt is logged as `play_again_click` or `play_again_not_found` in the match log. A miss records which keys were pressed, and the first and fourth misses also save a small screenshot (`frame_jpeg`), so a miss can be diagnosed.
 

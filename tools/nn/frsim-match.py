@@ -46,6 +46,11 @@ RESULTS_WAIT_SECONDS = 10.0
 # which stays disabled while the score is counting, so keep trying for a while.
 RESTART_TIMEOUT = 30.
 PLAY_AGAIN_AFTER, PLAY_AGAIN_EVERY = 5., 2.5
+# The menu is searched for only once the HUD has shown no countdown or match for this long.
+MENU_QUIET_SECONDS = 2.
+# A restarted match whose first seconds were missed is restarted again, at most this many times.
+MISSED_START_RETRIES = 2
+MATCH_PHASES = PLAYING_PHASES | {'starting', 'auto_scoring'}
 HUD_MAX_AGE = 1.45
 HUD_CLOCK_GRACE = 3.4
 BATCH_FOCUS_WAIT = 25.
@@ -214,6 +219,8 @@ class LiveHud:
         self.prior_scores = {}
         self.confirmed = {}
         self.score_time = {}
+        # Capture time of the latest HUD read showing a countdown or a match in progress.
+        self.match_seen_at = -math.inf
 
     def update_clock(self, phase, clock):
         limits = PHASE_CLOCKS.get(phase)
@@ -246,6 +253,8 @@ class LiveHud:
                 self.update_clock(phase, clock)
                 self.phase = phase
                 self.updated = self.job_time
+                if phase in MATCH_PHASES:
+                    self.match_seen_at = self.job_time
                 self.teleop |= phase in PLAYING_PHASES and phase != 'auto'
             self.zero_end_reads = self.zero_end_reads + 1 if phase == 'endgame' and clock == self.clock == 0 else 0
             ceiling = score_ceiling(self.phase, self.clock, self.teleop)
@@ -301,6 +310,49 @@ class LiveHud:
                 'scores': {side: self.confirmed.get(side) for side in SIDES}}
 
 
+class MenuSearch:
+    """Look for the results screen's Play again button on a worker thread.
+
+    A whole-frame OCR pass takes about three seconds. Run inline, it left every HUD read older than
+    HUD_MAX_AGE, so a match it had just restarted never looked started: the robot stood still while
+    the trainer kept searching and pressing menu buttons during AUTO.
+    """
+
+    def __init__(self):
+        self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='frsim-menu')
+        self.job = None
+        self.started = None
+
+    def busy(self):
+        return self.job is not None
+
+    def start(self, frame, timestamp, picture=False):
+        self.started = timestamp
+        self.job = self.pool.submit(self._search, frame, picture)
+
+    @staticmethod
+    def _search(frame, picture):
+        return find_play_again(frame), frame_jpeg(frame) if picture else None
+
+    def take(self):
+        """(capture time, button centre or None, JPEG or None) once a search has finished, else None."""
+        if self.job is None or not self.job.done():
+            return None
+        job, self.job = self.job, None
+        try:
+            spot, picture = job.result()
+        except (OSError, ValueError, subprocess.SubprocessError):
+            spot, picture = None, None
+        return self.started, spot, picture
+
+    def discard(self):
+        """Forget a running search, e.g. after a restart made its frame meaningless."""
+        self.job = None
+
+    def close(self):
+        self.pool.shutdown(wait=False, cancel_futures=True)
+
+
 def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
     pose = LiveVision()
     pose_lost_at = None
@@ -325,6 +377,7 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
     last_wait_log = -math.inf
     retried_restart = False
     next_play_again, play_again_misses = 0., 0
+    missed_starts = 0
     captured = 0.
     turn_keys = None
     score_held = False
@@ -347,6 +400,7 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
         print('Focus FRSim and hold F8 once to arm. Start the prepared practice match.', file=sys.stderr, flush=True)
     with ThreadPoolExecutor(max_workers=1) as pool:
         board = LiveHud(pool)
+        menu = MenuSearch()
         try:
             for timestamp, frame in screen_images(args.screen, args.fps, None, on_capture=on_capture):
                 if ending is None and timestamp >= (played_at or 0.) + args.seconds:
@@ -391,6 +445,7 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
                     pregame_focus_lost_at = None
                     start_state = None
                     board, pose = LiveHud(pool), LiveVision()
+                    menu.discard()
                     armed_at = timestamp
                     retried_restart = False
                     log.emit('pregame_focus_recovered', capture_s=round(timestamp, 3))
@@ -443,7 +498,8 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
                         start_state['camera_forward_x'] = row['camera']['basis'][2][0]
                     log.emit('start_pose', **start_state)
                 if fresh and start_state is None:
-                    if phase in PLAYING_PHASES and (phase != 'auto' or (row['clock_s'] or 0) < 17):
+                    clock = row['clock_s']
+                    if phase in PLAYING_PHASES and (phase != 'auto' or (clock or 0) < 17):
                         if not resetting:
                             log.emit('restart_for_fresh_start', capture_s=timestamp)
                             stopped = restart_game(args, keyboard, window)
@@ -452,6 +508,23 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
                                 break
                             resetting, armed_at = True, timestamp
                             board, pose = LiveHud(pool), LiveVision()
+                            menu.discard()
+                            continue
+                        # A restarted match whose start went unseen used to leave the robot parked until
+                        # RESTART_TIMEOUT. Restart it now: the route and the score need the whole match.
+                        # The grace lets a restart key take effect before the old match on screen counts.
+                        if (missed_starts < MISSED_START_RETRIES and timestamp - armed_at >= 3.
+                                and (phase != 'auto' or (clock is not None and clock < 16))):
+                            missed_starts += 1
+                            log.emit('restart_missed_start', capture_s=round(timestamp, 3), phase=phase, clock_s=clock,
+                                     located=row['position_x_m'] is not None, attempt=missed_starts)
+                            stopped = restart_game(args, keyboard, window)
+                            if stopped:
+                                finish = stopped
+                                break
+                            armed_at, retried_restart = timestamp, False
+                            board, pose = LiveHud(pool), LiveVision()
+                            menu.discard()
                             continue
                     if resetting and timestamp - armed_at > RESTART_TIMEOUT:
                         finish = 'restart_unconfirmed'
@@ -464,15 +537,22 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
                         if stopped:
                             finish = stopped
                             break
-                    if (resetting and phase not in PLAYING_PHASES and timestamp - armed_at >= PLAY_AGAIN_AFTER
-                            and timestamp >= next_play_again):
+                    menu_screen = (resetting and phase not in MATCH_PHASES and timestamp - armed_at >= PLAY_AGAIN_AFTER
+                                   and timestamp - board.match_seen_at >= MENU_QUIET_SECONDS)
+                    searched = menu.take() if menu_screen else None
+                    if searched is not None:
+                        searched_at, spot, picture = searched
+                        # Act only if nothing has shown a countdown or a match since the searched frame.
+                        if board.match_seen_at < searched_at:
+                            stopped, found = play_again(args, keyboard, window, spot, log, searched_at,
+                                                        play_again_misses, getattr(policy, 'gamepad', None), picture)
+                            play_again_misses = 0 if found else play_again_misses + 1
+                            if stopped:
+                                finish = stopped
+                                break
+                    elif menu_screen and not menu.busy() and timestamp >= next_play_again:
                         next_play_again = timestamp + PLAY_AGAIN_EVERY
-                        stopped, found = play_again(args, keyboard, window, frame, log, timestamp, play_again_misses,
-                                                    getattr(policy, 'gamepad', None))
-                        play_again_misses = 0 if found else play_again_misses + 1
-                        if stopped:
-                            finish = stopped
-                            break
+                        menu.start(frame, timestamp, picture=play_again_misses in (0, 3))
                 played |= phase in PLAYING_PHASES and (not fresh or start_state is not None)
                 if not played:
                     if adaptive and timestamp - last_wait_log >= 2.:
@@ -577,6 +657,7 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
             finish, reason_detail = 'capture_or_policy_error', str(error)
         finally:
+            menu.close()
             if driver is not None:
                 driver.close(finish)
                 if driver.abort_reason == 'input_release_error':
@@ -659,18 +740,19 @@ def press_game_key(keyboard, window, title, code, seconds):
     return None
 
 
-def play_again(args, keyboard, window, frame, log, timestamp, misses, gamepad=None):
-    """Click the results screen's Play again button. Returns (stop reason or None, whether it was found).
+def play_again(args, keyboard, window, spot, log, timestamp, misses, gamepad=None, picture=None):
+    """Act on a finished MenuSearch. Returns (stop reason or None, whether the button was found).
 
-    Without OCR it falls back on the menu's own controls: FRSim's controller navigation moves focus
-    to the primary button (Play again) on the first A press and activates it on the next, and Enter
-    activates whichever button has focus.
+    spot is the button's centre in frame pixels, or None when OCR did not find it. Then the menu's
+    own controls are tried: FRSim's controller navigation moves focus to the primary button (Play
+    again) on the first A press and activates it on the next, and Enter activates whichever button
+    has focus. The caller must only get here while the HUD shows no countdown or match, because
+    A and Enter mean something else on the field.
     """
-    spot = find_play_again(frame)
     if spot is None:
         detail = {'capture_s': round(timestamp, 3), 'misses': misses + 1, 'pressed': []}
-        if misses in (0, 3):
-            detail['frame_jpeg'] = frame_jpeg(frame)
+        if picture is not None:
+            detail['frame_jpeg'] = picture
         stopped = None
         if misses >= 1:
             if not game_window_matches(window, keyboard.foreground(), args.window_title):
