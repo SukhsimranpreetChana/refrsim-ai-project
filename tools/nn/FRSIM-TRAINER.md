@@ -53,8 +53,16 @@ The live driver replays a 1,251-FUEL expert route by match time. At 70 s it driv
 
 | Setting | What it does | Main knobs |
 |---|---|---|
+| `field_play` | The decision-led driver for lit windows. Every 0.3 s it compares what the camera sees with what the route is about to do, and takes over only when it clearly does better. It sweeps a pile holding more FUEL than the route will pass in the next 4 s, makes a short trip to the HUB outflow when the hopper is empty and the route has nothing ahead, brings a full hopper home from a trip, and empties the hopper before the route sets off. AUTO, the transition and the dark shifts stay on the route. | `play_margin` 6, `play_horizon_s` 4, `play_min_fuel` 6, `play_trip_min_fuel` 10, `play_reach_m` 4, `play_sweep_speed` 1.0, `play_trip_fill` 0.2, `play_full_fill` 0.75, `play_handback_s` 2 |
 | `zone_sweep` | During a lit window inside the alliance zone, it sweeps the biggest pile within reach if the route won't pass it in the next few seconds. It chains sweeps to clear one side of the zone and keeps shooting while it drives. It only leaves the route if it can be back before the route heads out. | `zone_min_fuel` 8, `zone_margin` 6, `zone_reach_m` 3.2, `zone_speed` 0.9, `zone_horizon_s` 4, `zone_hold` |
 | `full_return` | When the hopper is full during a lit window outside the zone, it comes home early, empties the hopper, then rejoins the route. It skips this if the route is already heading home or the window will close first. | `full_fill` 0.82 |
+
+Two things the first live `full_return` match (398) taught, now built into every decision:
+
+* **The HUD's "hopper high" flag doesn't mean full.** It read true at 14–43% full, so the robot ran home with partial loads in AUTO and at the start of End Game. Only the fill reading decides now.
+* **A hopper reading of 0 can mean "hidden".** The reading drops to 0 for a moment when the hopper is out of view. Shooting can't empty the hopper faster than about 15% a second, so `field_play` ignores a faster drop.
+
+Field play counts only FUEL the intake can really reach. A FUEL pressed against a wall is picked up only by driving into that wall, not along it. Field play also doesn't go back to a spot it swept in the last 8 seconds. Without these, the simulator robot spent the End Game shuttling between two corners, chasing FUEL it couldn't collect.
 | `pile_seek` | Lets the live camera planner leave the route for a big pile during the dark-shift collection trips. | `pile_min_fuel` 28, `pile_margin` 17 |
 
 Simulator screening on 8 paired seeds (72601–72608) against the champion's settings (624 FUEL average):
@@ -63,11 +71,17 @@ Simulator screening on 8 paired seeds (72601–72608) against the champion's set
 |---|---|---|
 | `full_return` | 651 | **+27** |
 | `zone_sweep` | 643 | +19 |
+| `field_play` | 617 | −7 |
+| `field_play` with `play_margin` 3 and `play_trip_min_fuel` 7 | 614 | −10 |
 | `zone_sweep` + `full_return` | 621 | −3 |
 | `pile_seek` with an 18-FUEL pile and a margin of 8 | 621 | −3 |
 | `pile_seek` | 602 | −22 |
 
-The simulator feeds FUEL where the expert's FUEL was, so it understates `zone_sweep` and `pile_seek`. Only live matches decide.
+The simulator feeds FUEL where the expert's FUEL was, so the route already sweeps the simulator's FUEL well and the decisions rarely find something better. Live, FUEL isn't where the route expects: in the first `full_return` match the robot drove the zone walls with an empty hopper for much of shift 2 while the camera saw 90–100 FUEL. Only live matches decide.
+
+An earlier version of `field_play` ignored the route in lit windows entirely. It scored 423 in the simulator. The route's End Game trips to the middle of the field collect 50–75 FUEL each, and its shift 2 laps of the zone walls sweep the stockpile it built in shift 1. Field play now leaves both to the route.
+
+To see what a controller does step by step in the simulator, set `FRSIM_TRACE` to a file path. The benchmark then writes one JSON line per decision: time, phase, position, cargo, the decision and its target.
 
 ## Where the next 450 points are
 
@@ -107,7 +121,11 @@ python tools/nn/frsim-train.py play --screen '0,0,2560,1384' --record
 
 **Train unattended.** This plays champion and challenger matches back to back. Start the first match yourself after arming with F8. Leave the PC alone while it plays. Press **F8** to stop; progress is saved after every match and the next run continues from there.
 
-You don't need to press **Play again**. After each match the trainer presses **R**. If no match has started 5 seconds later, it reads the results screen with OCR and clicks **Play again**, retrying every 2.5 seconds. The button reads "Counting" while the score animation runs, and it isn't clicked then. If it can't find the button twice in a row, it presses Enter, which activates the focused button. After 30 seconds without a new match it stops and saves progress. Each attempt is logged as `play_again_click` or `play_again_not_found` in the match log.
+You don't need to press **Play again**. After each match the trainer presses **R**. If no match has started 5 seconds later, it reads the whole screen with OCR and clicks **Play again**, retrying every 2.5 seconds. The button reads "Counting" while the score animation runs, and it isn't clicked then.
+
+If OCR can't find the button, the trainer falls back on the menu's own controls. From the second miss it presses **A** on the virtual Xbox pad each attempt: FRSim's controller navigation selects the primary button (**Play again**) on the first press and activates it on the next. From the third miss it also presses Enter on every other attempt. After 30 seconds without a new match it stops and saves progress.
+
+Each attempt is logged as `play_again_click` or `play_again_not_found` in the match log. A miss records which keys were pressed, and the first and fourth misses also save a small screenshot (`frame_jpeg`), so a miss can be diagnosed.
 
 ```powershell
 python tools/nn/frsim-train.py live --screen '0,0,2560,1384' --matches 20
@@ -161,16 +179,21 @@ To start the search over, delete `state.json`. Keep `history.jsonl` for the reco
 ## How challengers are chosen
 
 1. **Curated ideas first.** The trainer tries the entries in [frsim-trainer-seeds.json](frsim-trainer-seeds.json) in order:
-   1. Full return.
-   2. Zone sweep.
-   3. Tighter route rejoin with full return.
-   4. Zone sweep with full return.
-   5. Tighter route rejoin.
-   6. Eager zone sweep: smaller piles, a smaller margin over the route.
-   7. Pile seek in the dark shifts.
-   8. Zone sweep that holds the zone even when the route wants to leave.
-   9. End Game recirculation with a tighter rejoin, then the other recirculation ideas.
-2. **Then random mutations.** It changes one to three settings of the current champion, within the ranges in [frsim-params.mjs](frsim-params.mjs). The step size grows after a promotion and shrinks after rejections. Rejected settings are not retried. Settings whose switch is off are left out, since they would do nothing; a setting names its switch with `requires` in `PARAMS`.
+   1. Field play, the decision-led driver.
+   2. Full return.
+   3. Zone sweep.
+   4. Eager field play: it leaves the route for smaller advantages.
+   5. Tighter route rejoin with full return.
+   6. Zone sweep with full return.
+   7. Tighter route rejoin.
+   8. Eager zone sweep: smaller piles, a smaller margin over the route.
+   9. Pile seek in the dark shifts.
+   10. End Game recirculation with a tighter rejoin, then the other recirculation ideas.
+
+   Changing the controller code gives every challenger a fresh id. So `full-return`, rejected after its first live match with the hopper-flag bug, is tried again.
+2. **Then mutations aimed at the weakest periods.** It changes one to three settings of the current champion, within the ranges in [frsim-params.mjs](frsim-params.mjs). It learns from the matches it has played: it compares the champion's points in each period with the 1,000-point plan. Settings that act on the periods losing the most points get picked up to three times as often. For example, if the End Game is short, the End Game settings come up most. `status` shows which periods the search is aiming at.
+
+   The step size grows after a promotion and shrinks after rejections. Rejected settings are not retried. Settings whose switch is off are left out, since they would do nothing; a setting names its switch with `requires` in `PARAMS`.
 
 Earlier simulator screening of the tracking and recirculation ideas, run on older code against the champion's settings on 4 paired seeds (604 FUEL average):
 

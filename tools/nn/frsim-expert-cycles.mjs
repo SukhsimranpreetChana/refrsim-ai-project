@@ -212,7 +212,7 @@ export class ExpertCycles {
         { t: this.matchTime(input), poseAt: this.poseAt });
       if (plan) {
         let ctl = keyboardCommand(robot, plan.command, input, { analog: true, keyboardTurnRate: gamepadTurnRate,
-          keepHome: plan.kind === 'zone_sweep' || plan.kind === 'full_volley' });
+          keepHome: ['zone_sweep', 'full_volley', 'play_sweep', 'play_volley'].includes(plan.kind) });
         ctl.reasons.unshift(plan.kind);
         ctl.solo_plan = plan;
         if (this.live) ctl = this.live.shape(robot, input, ctl);

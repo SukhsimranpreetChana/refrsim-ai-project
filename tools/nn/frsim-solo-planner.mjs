@@ -147,7 +147,8 @@ export function sweepCandidates(robot, input, nav, atHome, minX = -7.70, maxX = 
     for (const [bx, bz] of input.fuel) {
       const along = (bx - x) * dx + (bz - z) * dz;
       const cross = (bz - z) * dx - (bx - x) * dz;
-      if (along > .25 && along <= run && Math.abs(cross) <= (options ? .53 : .45)) fuel++;
+      if (along > .25 && along <= run && Math.abs(cross) <= (options ? .53 : .45)
+          && (!options?.reachable || options.reachable(bx, bz, dx, dz))) fuel++;
     }
     const depth = atHome ? Math.abs(end.x - replay.scoring_zone_x_m) : 0;
     // A nearby handful can be useful on a deadline, but it should not beat a full intake-width sweep.
@@ -156,6 +157,19 @@ export function sweepCandidates(robot, input, nav, atHome, minX = -7.70, maxX = 
     candidates.push({ ...end, face: Math.atan2(-dz, dx), fuel, pickup: target, merit });
   }
   return candidates.sort((a, b) => b.merit - a.merit).slice(0, 5);
+}
+
+/**
+ * Whether the intake can pick up a FUEL while driving in direction (dx, dz). The robot's centre
+ * cannot get closer than about half its length to a wall, so a FUEL pressed against a wall is
+ * only collected by driving into that wall head-on, not by driving along it.
+ */
+export function intakeReaches(bx, bz, dx, dz) {
+  if (bx < -HALF_L + .40 && dx > -.6) return false;
+  if (bx > HALF_L - .40 && dx < .6) return false;
+  if (bz < -HALF_W + .40 && dz > -.6) return false;
+  if (bz > HALF_W - .40 && dz < .6) return false;
+  return true;
 }
 
 export function railSweep(robot, input, nav) {

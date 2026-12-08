@@ -74,7 +74,7 @@ class GamepadLeaseTest(TestCase):
                 VirtualXbox()
 
     def test_reports_neutral_on_stale_frame_timeout_and_focus_loss(self):
-        api = SimpleNamespace(VX360Gamepad=Device, XUSB_BUTTON=SimpleNamespace(XUSB_GAMEPAD_LEFT_SHOULDER='LB'))
+        api = SimpleNamespace(VX360Gamepad=Device, XUSB_BUTTON=SimpleNamespace(XUSB_GAMEPAD_LEFT_SHOULDER='LB', XUSB_GAMEPAD_A='A'))
         with patch.dict(sys.modules, {'vgamepad': api}):
             pad = VirtualXbox()
 

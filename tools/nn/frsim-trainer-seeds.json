@@ -2,18 +2,34 @@
   "about": "Challengers the trainer tries before random mutations, in order. Each is a set of frsim-params.mjs overrides on the current code. Add your own ideas here.",
   "seeds": [
     {
+      "name": "field-play",
+      "params": {
+        "field_play": true
+      },
+      "why": "Decision-led lit windows: leave the route whenever what the camera sees beats what the route is about to do (zone sweeps, short trips to the HUB outflow, early returns with a full hopper, emptying before a trip). Simulator 617 vs 624 over 8 paired seeds, where FUEL sits where the expert's did; live is where it should pay."
+    },
+    {
       "name": "full-return",
       "params": {
         "full_return": true
       },
-      "why": "Cycle on the hopper, not the clock: outside the zone in a lit window with a full hopper, come home and empty it now. Simulator +27 over 8 paired seeds."
+      "why": "Cycle on the hopper, not the clock: outside the zone in a lit window with a full hopper, come home and empty it now. Simulator +27 over 8 paired seeds. Its first live match (398) came home early with a 14-43% load because it trusted the HUD high-hopper flag; it now uses the fill reading."
     },
     {
       "name": "zone-sweep",
       "params": {
         "zone_sweep": true
       },
-      "why": "In lit windows inside the zone, drive slowly through the FUEL actually seen there when the route's next few seconds pass over empty carpet. Simulator +14 over 8 paired seeds."
+      "why": "In lit windows inside the zone, drive slowly through the FUEL actually seen there when the route's next few seconds pass over empty carpet. Simulator +19 over 8 paired seeds."
+    },
+    {
+      "name": "field-play-eager",
+      "params": {
+        "field_play": true,
+        "play_margin": 3,
+        "play_trip_min_fuel": 7
+      },
+      "why": "Field play that leaves the route for smaller advantages."
     },
     {
       "name": "tighter-rejoin-full-return",
@@ -56,14 +72,6 @@
         "pile_margin": 8
       },
       "why": "In dark shifts, divert to bigger piles to feed even while on the route. Simulator -3."
-    },
-    {
-      "name": "zone-sweep-hold",
-      "params": {
-        "zone_sweep": true,
-        "zone_hold": true
-      },
-      "why": "Keep cleaning up zone FUEL in a lit window even when the route wants to leave the zone."
     },
     {
       "name": "recirc-endgame-tighter-rejoin",

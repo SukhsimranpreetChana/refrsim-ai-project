@@ -123,7 +123,8 @@ export class Recirculation {
   collect(robot, input, fill, left) {
     const trip = this.trip;
     const target = trip.sweep;
-    const full = (Number.isFinite(fill) && fill >= this.params.recirc_fill) || input.high_hopper_fuel === true;
+    // The HUD's high-hopper flag reads true at 14-43% full live, so the fill reading decides.
+    const full = Number.isFinite(fill) ? fill >= this.params.recirc_fill : input.high_hopper_fuel === true;
     const late = left <= distance(robot.pos, homeSpot(robot)) / (.75 * this.speed) + 1.0;
     const arrived = distance(robot.pos, target) < .35;
     if (full || late || arrived || input.capture_s - trip.started > trip.budget) {

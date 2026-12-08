@@ -184,18 +184,65 @@ def without_inert(params, schema=None):
     return {k: v for k, v in params.items() if not needs(k) or params.get(needs(k))}
 
 
-def mutate(params, schema, sigma, rng, changes=None):
+LIT_PERIODS = ('shift2', 'shift4', 'endgame')
+
+
+def param_periods(name):
+    """The match periods a setting mostly changes, so mutations can aim where points are lost."""
+    if name in ('field_play', 'zone_sweep', 'full_return') or name.startswith(('play_', 'zone_', 'full_')):
+        return LIT_PERIODS
+    if name.startswith('recirc') or name == 'settle_min_fill':
+        return ('endgame',)
+    if name.startswith('pile_'):
+        # Dark-shift collection pays off in the lit window that follows.
+        return ('shift1', 'shift2', 'shift3', 'shift4')
+    return tuple(PLAN_1000)
+
+
+def period_gaps(rows, cid, kind):
+    """Points per period the candidate falls short of the 1,000-point plan, averaged over its matches."""
+    seen = [r['fuel_by_period'] for r in rows if r['candidate']['id'] == cid and r['kind'] == kind
+            and r.get('valid') and r.get('fuel_by_period')]
+    if not seen:
+        return {}
+    return {period: max(0., plan - statistics.fmean(s.get(period, 0) or 0 for s in seen))
+            for period, plan in PLAN_1000.items()}
+
+
+def mutation_weights(schema, gaps):
+    """How often each setting is picked: settings acting on the champion's weakest periods come up most.
+
+    This is how the search learns from the matches it has played. A setting that only touches the
+    End Game is picked about three times as often as one that touches nothing that is losing points.
+    """
+    worst = max(gaps.values(), default=0)
+    if worst <= 0:
+        return None
+    return {name: 1 + 2 * statistics.fmean(gaps.get(p, 0) for p in param_periods(name)) / worst for name in schema}
+
+
+def mutate(params, schema, sigma, rng, changes=None, weights=None):
     """Perturb a few knobs of the champion in normalized units, retrying until the behaviour changes."""
     for _ in range(20):
-        out = without_inert(_mutate_once(params, schema, sigma, rng, changes), schema)
+        out = without_inert(_mutate_once(params, schema, sigma, rng, changes, weights), schema)
         if out != without_inert(params, schema):
             return out
     return out
 
 
-def _mutate_once(params, schema, sigma, rng, changes):
+def _weighted_sample(names, weights, k, rng):
+    names, picked = list(names), []
+    for _ in range(min(k, len(names))):
+        choice = rng.choices(names, weights=[weights.get(n, 1) for n in names])[0]
+        picked.append(choice)
+        names.remove(choice)
+    return picked
+
+
+def _mutate_once(params, schema, sigma, rng, changes, weights=None):
     tunable = [name for name, spec in schema.items() if spec['kind'] != 'bool' or name != 'adaptive_handoff']
-    picked = rng.sample(tunable, k=min(len(tunable), changes or rng.choice((1, 2, 2, 3))))
+    k = min(len(tunable), changes or rng.choice((1, 2, 2, 3)))
+    picked = _weighted_sample(tunable, weights, k, rng) if weights else rng.sample(tunable, k=k)
     out = dict(params)
     for name in picked:
         spec = schema[name]
@@ -298,8 +345,9 @@ class Scheduler:
                     return cand
                 break
         base = self.champion.get('params', {}) if self.champion.get('params_supported', True) else {}
+        weights = mutation_weights(self.schema, period_gaps(rows, champ['id'], self.kind))
         for _ in range(50):
-            params = mutate(base, self.schema, self.state['sigma'], self.rng)
+            params = mutate(base, self.schema, self.state['sigma'], self.rng, weights=weights)
             cand = normalize({'name': 'mutation', 'commit': 'WORKTREE', 'params': params})
             if usable(cand):
                 return cand
@@ -791,6 +839,11 @@ def print_status():
                 if not marker and cand.get('commit') == 'WORKTREE' and candidate_id(cand) != cid:
                     marker = ' (older code)'
                 print(f'    {mean:6.0f}  n={n}  {cid}  {cand["name"]} {cand["params"] or "{}"}{marker}')
+    gaps = period_gaps(rows, champ['id'], 'live')
+    if gaps:
+        worst = sorted(gaps.items(), key=lambda item: -item[1])[:3]
+        print('  mutations aim at the champion\'s weakest periods: '
+              + ', '.join(f'{period} (-{gap:.0f} vs the 1,000 plan)' for period, gap in worst))
     live_best = max((r['score'] for r in rows if r['kind'] == 'live' and r.get('valid')), default=None)
     reference = live_best or max((e['personal_fuel'] for e in champion.get('evidence', {}).get('live', [])), default=0)
     filled = int(30 * min(1, reference / TARGET_FUEL))

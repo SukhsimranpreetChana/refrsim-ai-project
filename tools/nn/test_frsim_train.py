@@ -95,6 +95,23 @@ class Mutation(TestCase):
                          {'zone_sweep': True, 'zone_min_fuel': 6})
         self.assertEqual(train.without_inert({'recirc_min_fuel': 6}), {})
 
+    def test_mutations_aim_at_the_weakest_period(self):
+        schema = {**SCHEMA, 'settle_min_fill': {'default': .14, 'min': .05, 'max': .4, 'kind': 'float'}}
+        rows = [{'candidate': {'id': 'c'}, 'kind': 'live', 'valid': True,
+                 'fuel_by_period': {'auto': 120, 'transition': 50, 'shift1': 25, 'shift2': 250, 'shift3': 25,
+                                    'shift4': 250, 'endgame': 40}}]
+        gaps = train.period_gaps(rows, 'c', 'live')
+        self.assertEqual(gaps['endgame'], 240)
+        self.assertEqual(gaps['shift2'], 0)
+        weights = train.mutation_weights(schema, gaps)
+        self.assertGreater(weights['recirc_min_fuel'], 2.5 * weights['speed_mps'] - 1)
+        self.assertGreater(weights['settle_min_fill'], weights['track_gain'])
+        rng = random.Random(4)
+        picks = [train._weighted_sample(list(schema), weights, 1, rng)[0] for _ in range(600)]
+        endgame = sum(name in ('recirc', 'recirc_min_fuel', 'settle_min_fill') for name in picks)
+        self.assertGreater(endgame / len(picks), .5, 'End Game settings come up most often')
+        self.assertIsNone(train.mutation_weights(schema, {}), 'no matches yet: pick uniformly')
+
     def test_ids_are_stable_and_depend_on_params(self):
         with patch.object(train, 'worktree_fingerprint', return_value='abc'):
             a = train.normalize({'name': 'x', 'params': {'recirc': True, 'track_gain': 4.0}})

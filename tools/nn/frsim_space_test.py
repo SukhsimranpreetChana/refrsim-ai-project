@@ -13,6 +13,8 @@ RETURN_KEYS = (ord('2'), ord('S'))
 COLLECT_KEYS = (ord('2'), ord('W'), ord('F'))
 CYCLE_KEYS = RETURN_KEYS + (ord('W'), ord('F'))
 KEY_LABELS = {ord(key.upper()): key for key in '123wasdfhjlovrb'} | {0x20: 'space', 0x08: 'backspace'}
+# Keys the trainer presses outside a match (Enter on the results screen) still need a name in the log.
+EVENT_LABELS = KEY_LABELS | {0x0D: 'enter'}
 INPUT_KEYBOARD = 1
 KEY_UP, SCAN_CODE = 0x0002, 0x0008
 PULSE_SECONDS = .35
@@ -90,7 +92,7 @@ class WindowsKeyboard:
         if self.user32.SendInput(len(events), events, ctypes.sizeof(Input)) != len(events):
             raise OSError(f'Windows rejected game input (Win32 error {ctypes.get_last_error()})')
         if self.on_event is not None:
-            self.on_event([KEY_LABELS[key] for key in keys], not bool(flags & KEY_UP))
+            self.on_event([EVENT_LABELS.get(key, f'vk_{key:#04x}') for key in keys], not bool(flags & KEY_UP))
 
     def score_event(self, flags):
         self.key_events((SCORE_KEYS[self.score_key],), flags)

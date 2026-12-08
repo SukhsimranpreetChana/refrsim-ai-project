@@ -1,4 +1,5 @@
 // Collect partial-observation demonstrations or play a transfer benchmark in the project simulator.
+import { appendFileSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import { parseArgs } from 'node:util';
 import { mulberry32, runGame } from '../headless.mjs';
@@ -231,6 +232,17 @@ async function main() {
         }
         phaseStart[state.phase] ??= { cargo: robot.stored.length, home: inZone, x: +robot.pos.x.toFixed(2) };
         const { controls, heading } = decide(state, policy, planner);
+        if (process.env.FRSIM_TRACE) {
+          // Opt-in per-step trace for debugging a controller: FRSIM_TRACE=path/to/trace.jsonl
+          const plan = controls.solo_plan;
+          appendFileSync(process.env.FRSIM_TRACE, JSON.stringify({ t: +state.capture_s.toFixed(2), phase: state.phase,
+            clock: state.clock_s, lit: state.hub_lights.blue, x: +robot.pos.x.toFixed(2), z: +robot.pos.z.toFixed(2),
+            cargo: robot.stored.length, fill: state.hopper_fill, fuel: personalFuel, reasons: controls.reasons.slice(0, 3),
+            plan: plan && { kind: plan.kind, x: plan.target?.x && +plan.target.x.toFixed(2),
+              z: plan.target?.z && +plan.target.z.toFixed(2), fuel: plan.expected_fuel ?? null, reason: plan.reason ?? null },
+            near: plan?.target ? state.fuel.filter(([fx, fz]) => Math.hypot(fx - plan.target.x, fz - plan.target.z) < 1.2)
+              .map(([fx, fz]) => [+fx.toFixed(2), +fz.toFixed(2)]).slice(0, 12) : undefined }) + '\n');
+        }
         if (coach) {
           const robot = game.robot, command = robot.cmd, passTarget = robot.passTarget;
           robot.cmd = {};

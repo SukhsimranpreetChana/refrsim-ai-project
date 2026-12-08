@@ -4,8 +4,13 @@ The live site's results screen ends a match with Main menu / Back to singleplaye
 Play again. "Play again" is disabled (and reads "Counting") while the score animation runs,
 so a button only shows up once it can be clicked. R does not always restart from this screen,
 which used to leave the trainer waiting for someone to click the button by hand.
+
+Where the menu sits depends on the window size: the results panel can push it to the bottom
+of the screen, so the whole frame is searched.
 """
+import base64
 import ctypes
+import io
 import re
 import subprocess
 
@@ -14,8 +19,6 @@ from PIL import ImageChops, ImageFilter, ImageOps
 from frsim_capture import CAPTURE_SIZE
 from frsim_hud import CONSOLE_FLAGS, tesseract_executable
 
-# The buttons sit above the "BLUE WINS" banner; the lower half of the screen is the breakdown.
-SEARCH_TOP_FRACTION = .55
 WORD = re.compile(r'[^a-z]')
 
 
@@ -51,9 +54,7 @@ def _words(image):
 
 def find_play_again(frame):
     """Center of the "Play again" label in frame pixels, or None."""
-    width, height = frame.size
-    region = frame.crop((0, 0, width, int(height * SEARCH_TOP_FRACTION)))
-    words = _words(region)
+    words = _words(frame)
     for word in words:
         if word['text'] == 'playagain':
             left, top, right, bottom = word['box']
@@ -70,6 +71,14 @@ def find_play_again(frame):
                 bottom = max(first['box'][3], second['box'][3])
                 return (left + right) / 2, (top + bottom) / 2
     return None
+
+
+def frame_jpeg(frame, width=1280):
+    """A small JPEG of the frame for the match log, so a missed button can be diagnosed later."""
+    small = frame.convert('RGB').resize((width, round(frame.height * width / frame.width)))
+    stream = io.BytesIO()
+    small.save(stream, 'JPEG', quality=70)
+    return base64.b64encode(stream.getvalue()).decode('ascii')
 
 
 def frame_to_screen(point, screen):

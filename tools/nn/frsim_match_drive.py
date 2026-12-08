@@ -36,6 +36,7 @@ class VirtualXbox:
                 detail = str(error) or type(error).__name__
             raise RuntimeError(f'Could not initialize a virtual Xbox 360 controller. {detail}') from error
         self.left_bumper = vgamepad.XUSB_BUTTON.XUSB_GAMEPAD_LEFT_SHOULDER
+        self.a_button = vgamepad.XUSB_BUTTON.XUSB_GAMEPAD_A
 
     def apply(self, state):
         try:
@@ -47,6 +48,19 @@ class VirtualXbox:
                 self.device.right_trigger_float(value_float=float(state['score']))
                 if state['outtake']:
                     self.device.press_button(button=self.left_bumper)
+            self.device.update()
+        except (AssertionError, OSError) as error:
+            raise OSError('Virtual Xbox input update failed') from error
+
+
+    def press_a(self, seconds=.12):
+        """Tap A with the sticks centred. FRSim's menus treat A as confirm."""
+        try:
+            self.device.reset()
+            self.device.press_button(button=self.a_button)
+            self.device.update()
+            time.sleep(seconds)
+            self.device.release_button(button=self.a_button)
             self.device.update()
         except (AssertionError, OSError) as error:
             raise OSError('Virtual Xbox input update failed') from error

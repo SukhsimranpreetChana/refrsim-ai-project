@@ -26,7 +26,7 @@ from frsim_hud import (CONSOLE_FLAGS, HEIGHT, HUB_BADGE_X, WIDTH, badge_light, p
 from frsim_live_vision import LiveVision
 from frsim_match_drive import MatchDrive, VirtualXbox, game_window_matches
 from frsim_match_report import MatchMetrics, blue_results_anchor, read_score_evidence, results_crop
-from frsim_play_again import click_screen, find_play_again, frame_to_screen
+from frsim_play_again import click_screen, find_play_again, frame_jpeg, frame_to_screen
 from frsim_space_test import KEY_UP, PLAYING_PHASES, VK_F8, WindowsKeyboard
 from frsim_video import crop_arg
 
@@ -467,7 +467,8 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
                     if (resetting and phase not in PLAYING_PHASES and timestamp - armed_at >= PLAY_AGAIN_AFTER
                             and timestamp >= next_play_again):
                         next_play_again = timestamp + PLAY_AGAIN_EVERY
-                        stopped, found = play_again(args, keyboard, window, frame, log, timestamp, play_again_misses)
+                        stopped, found = play_again(args, keyboard, window, frame, log, timestamp, play_again_misses,
+                                                    getattr(policy, 'gamepad', None))
                         play_again_misses = 0 if found else play_again_misses + 1
                         if stopped:
                             finish = stopped
@@ -658,15 +659,35 @@ def press_game_key(keyboard, window, title, code, seconds):
     return None
 
 
-def play_again(args, keyboard, window, frame, log, timestamp, misses):
-    """Click the results screen's Play again button. Returns (stop reason or None, whether it was found)."""
+def play_again(args, keyboard, window, frame, log, timestamp, misses, gamepad=None):
+    """Click the results screen's Play again button. Returns (stop reason or None, whether it was found).
+
+    Without OCR it falls back on the menu's own controls: FRSim's controller navigation moves focus
+    to the primary button (Play again) on the first A press and activates it on the next, and Enter
+    activates whichever button has focus.
+    """
     spot = find_play_again(frame)
     if spot is None:
-        log.emit('play_again_not_found', capture_s=round(timestamp, 3), misses=misses + 1)
-        if misses >= 2:
-            # Counting is long over by now, and the button keeps keyboard focus.
-            return press_game_key(keyboard, window, args.window_title, 0x0D, .08), False
-        return None, False
+        detail = {'capture_s': round(timestamp, 3), 'misses': misses + 1, 'pressed': []}
+        if misses in (0, 3):
+            detail['frame_jpeg'] = frame_jpeg(frame)
+        stopped = None
+        if misses >= 1:
+            if not game_window_matches(window, keyboard.foreground(), args.window_title):
+                stopped = 'focus_lost'
+            elif keyboard.key_down(VK_F8):
+                stopped = 'disarmed'
+            elif gamepad is not None:
+                try:
+                    gamepad.press_a()
+                    detail['pressed'].append('pad_a')
+                except OSError as error:
+                    detail['pad_error'] = str(error)
+            if stopped is None and misses >= 2 and misses % 2 == 0:
+                stopped = press_game_key(keyboard, window, args.window_title, 0x0D, .08)
+                detail['pressed'].append('enter')
+        log.emit('play_again_not_found', **detail)
+        return stopped, False
     if not game_window_matches(window, keyboard.foreground(), args.window_title):
         return 'focus_lost', True
     if keyboard.key_down(VK_F8):

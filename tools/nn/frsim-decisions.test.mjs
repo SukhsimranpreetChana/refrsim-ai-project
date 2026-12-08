@@ -4,6 +4,7 @@ import { BLUE } from '../../js/constants.js';
 import { ROBOTS } from '../../js/robotConfigs.js';
 import { FieldDecisions, routeOutlook } from './frsim-decisions.mjs';
 import { ExpertCycles } from './frsim-expert-cycles.mjs';
+import { intakeReaches } from './frsim-solo-planner.mjs';
 import { PARAMS, defaultParams, validateParams } from './frsim-params.mjs';
 
 const robotAt = (x, z, yaw = 0) => ({ pos: { x, z }, yaw, cfg: ROBOTS['4414'], alliance: BLUE });
@@ -29,6 +30,7 @@ test('decision settings default to off and declare the switch they need', () => 
   assert.equal(params.pile_seek, false);
   assert.equal(params.pile_min_fuel, 28);
   assert.equal(params.pile_margin, 17);
+  assert.equal(params.field_play, false);
   for (const [name, spec] of Object.entries(PARAMS)) {
     if (name.startsWith('zone_') && name !== 'zone_sweep') assert.equal(spec.requires, 'zone_sweep', name);
     if (spec.requires) assert.ok(PARAMS[spec.requires]?.kind === 'bool', name);
@@ -103,4 +105,81 @@ test('no full return while the route is already heading home, in a dark shift, o
   assert.equal(decisions.update(robotAt(-1.2, 1.5), frame(0, dark), [], routeControl({ x: -.5, z: 1.5 })), null);
   const room = { ...out, observed_hopper_fill: .5, hopper_fill: .5 };
   assert.equal(decisions.update(robotAt(-1.2, 1.5), frame(0, room), [], routeControl({ x: -.5, z: 1.5 })), null);
+});
+
+test('a HUD high-hopper flag alone no longer counts as a full hopper', () => {
+  // Live, the flag read true at 14-43% full and sent the robot home with a partial load.
+  const decisions = new FieldDecisions(validateParams({ full_return: true }), 4.3);
+  const out = { phase: 'endgame', clock_s: 25, inside_blue_zone: false, position_x_m: -1.2, position_z_m: 1.5,
+    observed_hopper_fill: null, hopper_fill: .3, high_hopper_fuel: true, hub_lights: { blue: true, red: true } };
+  assert.equal(decisions.update(robotAt(-1.2, 1.5), frame(0, out), [], routeControl({ x: -.5, z: 1.5 }, 2, 0)), null);
+});
+
+test('the intake only reaches FUEL against a wall by driving into the wall', () => {
+  assert.equal(intakeReaches(-8.1, 1.0, 0, 1), false, 'driving along the back wall');
+  assert.equal(intakeReaches(-8.1, 1.0, -1, 0), true, 'driving into the back wall');
+  assert.equal(intakeReaches(-6.0, 3.8, 1, 0), false, 'driving along a side wall');
+  assert.equal(intakeReaches(-6.0, 1.0, 0, 1), true, 'open carpet');
+});
+
+// Field play: the route lingers at home on empty carpet in shift 2, a pile sits within reach.
+const lingering = { t: 70, poseAt: t => ({ x: -6.6, z: 2.6 + .02 * (t - 70), yaw: 0 }) };
+const openPile = Array.from({ length: 16 }, (_, i) => [-6.6 + .14 * (i % 4), -1.2 + .14 * Math.floor(i / 4)]);
+const play = (extra = {}) => new FieldDecisions(validateParams({ field_play: true, ...extra }), 4.3);
+
+test('field play sweeps a pile when the route would linger on empty carpet', () => {
+  const decisions = play();
+  const plan = decisions.update(robotAt(-6.4, 1.8, -1.57), frame(0, { position_x_m: -6.4, position_z_m: 1.8, hopper_fill: .1,
+    observed_hopper_fill: .1 }), openPile, routeControl({ x: -6.6, z: 2.6 }, 0, .1), lingering);
+  assert.equal(plan?.kind, 'play_sweep');
+  assert.ok(plan.target.z < 0, 'heads for the pile');
+  assert.ok(plan.command.intake && plan.command.shoot);
+  assert.equal(decisions.play.counts.sweep, 1);
+});
+
+test('field play leaves a loaded robot on the route, which empties it on the move', () => {
+  const decisions = play();
+  const loaded = frame(0, { position_x_m: -6.4, position_z_m: 1.8, hopper_fill: .8, observed_hopper_fill: .8 });
+  assert.equal(decisions.update(robotAt(-6.4, 1.8), loaded, openPile, routeControl({ x: -6.6, z: 2.6 }, 0, .1), lingering), null);
+});
+
+test('field play lets the route set off on its trip once the hopper is empty', () => {
+  const leaving = { t: 82, poseAt: t => ({ x: -6.2 + 3.0 * (t - 82), z: 1.2, yaw: 0 }) };
+  assert.ok(routeOutlook(leaving, [], 4).leaveIn < 1.0);
+  const empty = frame(0, { position_x_m: -6.2, position_z_m: 1.2, hopper_fill: .02, observed_hopper_fill: .02 });
+  assert.equal(play().update(robotAt(-6.2, 1.2), empty, openPile, routeControl({ x: -6.0, z: 1.2 }, 2, 0), leaving), null);
+  const loaded = frame(0, { position_x_m: -6.2, position_z_m: 1.2, hopper_fill: .5, observed_hopper_fill: .5 });
+  const plan = play().update(robotAt(-6.2, 1.2), loaded, openPile, routeControl({ x: -6.0, z: 1.2 }, 2, 0), leaving);
+  assert.equal(plan?.kind, 'play_volley', 'empties the hopper before the trip');
+});
+
+test('field play keeps the route on its trip until the hopper is full, then comes home', () => {
+  const decisions = play();
+  const trip = { phase: 'endgame', clock_s: 25, inside_blue_zone: false, position_x_m: .4, position_z_m: -1.5,
+    hub_lights: { blue: true, red: true } };
+  const out = routeControl({ x: .8, z: -1.5 }, 2, 0);
+  assert.equal(decisions.update(robotAt(.4, -1.5), frame(0, { ...trip, hopper_fill: .4, observed_hopper_fill: .4 }), [], out), null);
+  const plan = decisions.update(robotAt(.4, -1.5), frame(.5, { ...trip, hopper_fill: .9, observed_hopper_fill: .9 }), [], out);
+  assert.equal(plan?.kind, 'play_return');
+  assert.ok(plan.command.vx < 0 && plan.target.x < -4.24);
+});
+
+test('a hidden hopper is not mistaken for an empty one', () => {
+  // The hopper reading falls to 0 for a moment while the hopper is out of view. Shooting cannot
+  // empty it that fast, so field play keeps the robot treated as loaded instead of sending it out.
+  const decisions = play();
+  const at = (t, fill) => frame(t, { position_x_m: -6.2, position_z_m: 1.2, hopper_fill: fill, observed_hopper_fill: fill });
+  const leaving = { t: 82, poseAt: t => ({ x: -6.2 + 2.2 * (t - 82), z: 1.2, yaw: 0 }) };
+  decisions.update(robotAt(-6.2, 1.2), at(0, .7), openPile, routeControl({ x: -6.0, z: 1.2 }, 2, 0), leaving);
+  assert.ok(Math.abs(decisions.play.readFill({ hopper_fill: 0 }, .5) - .625) < .01);
+  assert.equal(decisions.play.readFill({ hopper_fill: .66 }, 1.0), .66, 'a believable reading is taken as it is');
+});
+
+test('field play stays off in AUTO, the transition and dark shifts', () => {
+  for (const extra of [{ phase: 'auto', clock_s: 10 }, { phase: 'transition', clock_s: 135 },
+    { phase: 'shift3', clock_s: 70, hub_lights: { blue: false, red: true } }]) {
+    const plan = play().update(robotAt(-6.4, 1.8), frame(0, { position_x_m: -6.4, position_z_m: 1.8, hopper_fill: .1, ...extra }),
+      openPile, routeControl({ x: -6.6, z: 2.6 }, 0, .1), lingering);
+    assert.equal(plan, null, extra.phase);
+  }
 });
