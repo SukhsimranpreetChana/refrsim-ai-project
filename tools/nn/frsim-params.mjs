@@ -1,0 +1,86 @@
+// Tunable knobs for the 4414 expert-route controller.
+//
+// Every default reproduces the controller that scored 549 personal FUEL live
+// (commit da62140, `--expert-cycles` with frsim-4414-live-route.json). A trainer
+// challenger changes a few of these values; the champion keeps the rest.
+// `node tools/nn/frsim-params.mjs --schema` prints this table as JSON for the trainer.
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+export const PARAMS = {
+  adaptive_handoff: { default: false, kind: 'bool',
+    help: 'Hand an empty, stalled robot to the adaptive planner. Off in the champion; the adaptive mode scored 145-271 live.' },
+  track_gain: { default: 3.35, min: 2.0, max: 5.0, kind: 'float',
+    help: 'Position feedback gain toward the route reference (1/s).' },
+  route_lead_s: { default: 0, min: -0.3, max: 0.5, kind: 'float',
+    help: 'Extra time the controller looks ahead on the route, on top of the frame-delay compensation.' },
+  delay_comp_max_s: { default: 0.18, min: 0, max: 0.35, kind: 'float',
+    help: 'Largest capture delay the controller compensates for.' },
+  speed_mps: { default: null, min: 3.4, max: 4.9, kind: 'float',
+    help: 'Full-stick speed used to scale analog commands. null keeps the mode default (4.30 live, 3.54 in the project simulator).' },
+  rejoin_gap_m: { default: 1.95, min: 1.2, max: 3.2, kind: 'float',
+    help: 'Route error at which the controller plans a path back to the route instead of tracking it.' },
+  settle_min_fill: { default: 0.14, min: 0.05, max: 0.4, kind: 'float',
+    help: 'Smallest hopper reading worth a parked End Game volley.' },
+  recirc: { default: false, kind: 'bool',
+    help: 'When the HUB is lit, the hopper reads empty and the score has stalled, collect nearby FUEL (usually HUB outflow) and return to score instead of holding the route.' },
+  recirc_all_active: { default: false, kind: 'bool',
+    help: 'Allow recirculation in every lit scoring window. Off limits it to End Game.' },
+  recirc_wait_s: { default: 0.9, min: 0.3, max: 3.0, kind: 'float',
+    help: 'How long the hopper must read empty before leaving.' },
+  recirc_stall_s: { default: 1.6, min: 0.6, max: 4.0, kind: 'float',
+    help: 'How long the HUD score must stay unchanged before leaving.' },
+  recirc_fill: { default: 0.45, min: 0.2, max: 0.9, kind: 'float',
+    help: 'Hopper reading at which the robot stops collecting and returns.' },
+  recirc_route_speed: { default: 0.8, min: 0.2, max: 4.5, kind: 'float',
+    help: 'Only take over while the route commands less than this speed (m/s), i.e. while it holds a spot.' },
+  recirc_reach_m: { default: 4.2, min: 2.0, max: 6.0, kind: 'float',
+    help: 'How far from the robot to look for a FUEL cluster.' },
+  recirc_min_fuel: { default: 9, min: 4, max: 25, kind: 'int',
+    help: 'Smallest number of visible FUEL along a sweep worth the trip.' },
+};
+
+export function defaultParams() {
+  return Object.fromEntries(Object.entries(PARAMS).map(([name, spec]) => [name, spec.default]));
+}
+
+export function validateParams(overrides = {}) {
+  if (!overrides || typeof overrides !== 'object' || Array.isArray(overrides)) {
+    throw new Error('Expected a JSON object of controller parameters');
+  }
+  const params = defaultParams();
+  for (const [name, value] of Object.entries(overrides)) {
+    const spec = PARAMS[name];
+    if (!spec) throw new Error(`Unknown controller parameter "${name}"`);
+    if (value === null && spec.default === null) {
+      params[name] = null;
+      continue;
+    }
+    if (spec.kind === 'bool') {
+      if (typeof value !== 'boolean') throw new Error(`Parameter "${name}" must be true or false`);
+    } else if (!Number.isFinite(value) || value < spec.min || value > spec.max
+        || (spec.kind === 'int' && !Number.isInteger(value))) {
+      throw new Error(`Parameter "${name}" must be ${spec.kind === 'int' ? 'an integer' : 'a number'} from ${spec.min} to ${spec.max}`);
+    }
+    params[name] = value;
+  }
+  return params;
+}
+
+// Accepts a path to a JSON file or an inline JSON object string.
+export function loadParams(source) {
+  if (source == null || source === '') return defaultParams();
+  const text = source.trim().startsWith('{') ? source : readFileSync(source, 'utf8');
+  return validateParams(JSON.parse(text.replace(/^﻿/, '')));
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  if (process.argv.includes('--schema')) {
+    console.log(JSON.stringify(PARAMS, null, 2));
+  } else if (process.argv[2]) {
+    console.log(JSON.stringify(loadParams(process.argv[2]), null, 2));
+  } else {
+    console.log('Usage: node tools/nn/frsim-params.mjs --schema | <params.json>');
+  }
+}

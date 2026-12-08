@@ -1,0 +1,225 @@
+"""Tests for the champion/challenger trainer's decisions. Run: python tools/nn/test_frsim_train.py"""
+
+from importlib.util import module_from_spec, spec_from_file_location
+import json
+from pathlib import Path
+import random
+import tempfile
+from unittest import TestCase, main
+from unittest.mock import patch
+
+
+def load_trainer():
+    spec = spec_from_file_location('frsim_train', Path(__file__).with_name('frsim-train.py'))
+    module = module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+train = load_trainer()
+SCHEMA = {
+    'adaptive_handoff': {'default': False, 'kind': 'bool'},
+    'track_gain': {'default': 3.35, 'min': 2.0, 'max': 5.0, 'kind': 'float'},
+    'recirc': {'default': False, 'kind': 'bool'},
+    'recirc_min_fuel': {'default': 9, 'min': 4, 'max': 25, 'kind': 'int'},
+    'speed_mps': {'default': None, 'min': 3.4, 'max': 4.9, 'kind': 'float'},
+}
+
+
+class Verdict(TestCase):
+    def test_one_bad_match_rejects_a_clear_loser(self):
+        self.assertEqual(train.verdict([300], [540, 560, 549]), 'reject')
+
+    def test_a_close_first_match_keeps_racing(self):
+        self.assertEqual(train.verdict([530], [540, 560, 549]), 'evaluate')
+
+    def test_two_lucky_matches_cannot_promote(self):
+        self.assertEqual(train.verdict([700, 690], [540, 560, 549]), 'evaluate')
+
+    def test_a_confirmed_improvement_promotes(self):
+        self.assertEqual(train.verdict([640, 655, 630], [540, 560, 549, 552]), 'promote')
+
+    def test_a_tie_is_eventually_rejected(self):
+        self.assertEqual(train.verdict([550, 548, 556, 551, 549], [540, 560, 549, 552]), 'reject')
+
+    def test_the_regression_that_started_this_is_caught(self):
+        # 549 -> 145 should never have become the default.
+        self.assertEqual(train.verdict([145], [549, 507]), 'reject')
+
+    def test_promotion_refuses_code_that_changed_after_the_matches(self):
+        champion = {'name': 'old', 'commit': 'abc', 'params': {}}
+        info = {'commit': 'def', 'dirty': False, 'fingerprint': 'code-new'}
+        with patch.object(train, 'worktree_fingerprint', return_value='code-old'):
+            winner = train.normalize({'name': 'w', 'params': {'recirc': True}})
+        with patch.object(train, 'worktree_info', return_value=info), \
+                patch.object(train, 'worktree_fingerprint', return_value='code-new'), \
+                patch.object(train, 'save_json') as save:
+            result, done = train.promote(champion, winner, [], 'live')
+        self.assertFalse(done)
+        self.assertIs(result, champion)
+        save.assert_not_called()
+
+
+class Mutation(TestCase):
+    def test_mutations_stay_in_range_and_drop_defaults(self):
+        rng = random.Random(4)
+        for _ in range(300):
+            params = train.mutate({}, SCHEMA, .4, rng)
+            self.assertNotIn('adaptive_handoff', params)
+            for name, value in params.items():
+                spec = SCHEMA[name]
+                self.assertNotEqual(value, spec['default'])
+                if spec['kind'] == 'int':
+                    self.assertIsInstance(value, int)
+                if spec['kind'] in ('int', 'float'):
+                    self.assertTrue(spec['min'] <= value <= spec['max'])
+
+    def test_mutations_change_behaviour_and_skip_inert_recirc_knobs(self):
+        rng = random.Random(7)
+        for parent in ({}, {'recirc': True}, {'track_gain': 4.0}):
+            for _ in range(200):
+                child = train.mutate(parent, SCHEMA, .3, rng)
+                self.assertNotEqual(child, train.without_inert(parent))
+                if not child.get('recirc'):
+                    self.assertFalse([k for k in child if k.startswith('recirc_')], child)
+
+    def test_ids_are_stable_and_depend_on_params(self):
+        with patch.object(train, 'worktree_fingerprint', return_value='abc'):
+            a = train.normalize({'name': 'x', 'params': {'recirc': True, 'track_gain': 4.0}})
+            b = train.normalize({'name': 'y', 'params': {'track_gain': 4.0, 'recirc': True}})
+            c = train.normalize({'name': 'x', 'params': {'recirc': True}})
+        self.assertEqual(a['id'], b['id'])
+        self.assertNotEqual(a['id'], c['id'])
+
+    def test_changed_code_gives_fresh_challenger_ids(self):
+        with patch.object(train, 'worktree_fingerprint', return_value='abc'):
+            before = train.normalize({'params': {'recirc': True}})
+        with patch.object(train, 'worktree_fingerprint', return_value='abc+1234'):
+            after = train.normalize({'params': {'recirc': True}})
+        self.assertNotEqual(before['id'], after['id'])
+
+    def test_fingerprint_follows_controller_code_only(self):
+        import subprocess
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'js').mkdir()
+            (root / 'tools' / 'nn').mkdir(parents=True)
+            files = {'js/a.js': 'a', 'tools/nn/drive.mjs': 'drive', 'tools/nn/FRSIM-TRAINER.md': 'doc',
+                     'tools/nn/frsim-train.py': 'trainer', 'tools/nn/x.test.mjs': 'test'}
+            for name, text in files.items():
+                (root / name).write_text(text)
+
+            def run(*args):
+                subprocess.run(['git', *args], cwd=root, check=True, capture_output=True)
+
+            def fingerprint():
+                with patch.object(train, 'ROOT', root), patch.object(train, '_fingerprint', None):
+                    return train.worktree_fingerprint()
+
+            run('init', '-q')
+            untracked = fingerprint()
+            run('add', '-A')
+            run('-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'x')
+            self.assertEqual(fingerprint(), untracked, 'committing unchanged code keeps challenger ids')
+            for name in ('tools/nn/FRSIM-TRAINER.md', 'tools/nn/frsim-train.py', 'tools/nn/x.test.mjs'):
+                (root / name).write_text('edited')
+            self.assertEqual(fingerprint(), untracked, 'docs, tests and the trainer do not change the controller')
+            (root / 'tools/nn/drive.mjs').write_text('faster')
+            self.assertNotEqual(fingerprint(), untracked)
+
+
+class Scheduling(TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        base = Path(self.tmp.name)
+        self.patches = [patch.object(train, 'STATE_FILE', base / 'state.json'),
+                        patch.object(train, 'SEEDS_FILE', base / 'seeds.json'),
+                        patch.object(train, 'worktree_fingerprint', return_value='abc')]
+        for p in self.patches:
+            p.start()
+        (base / 'seeds.json').write_text(json.dumps({'seeds': [
+            {'name': 'recirc', 'params': {'recirc': True}},
+            {'name': 'gain', 'params': {'track_gain': 4.0}},
+        ]}))
+        self.champion = {'name': 'champ', 'commit': 'deadbeef', 'params': {}, 'params_supported': False}
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        self.tmp.cleanup()
+
+    def scheduler(self):
+        return train.Scheduler('live', self.champion, SCHEMA, random.Random(1), confirm=3, margin=25,
+                               champion_every=3)
+
+    @staticmethod
+    def row(candidate, score, kind='live'):
+        return {'kind': kind, 'candidate': candidate, 'valid': True, 'score': score}
+
+    def test_the_champion_plays_first_then_curated_seeds(self):
+        sched = self.scheduler()
+        champ = sched.champ()
+        self.assertEqual(sched.next([])['id'], champ['id'])
+        rows = [self.row(champ, 549), self.row(champ, 540)]
+        first = sched.next(rows)
+        self.assertEqual(first['name'], 'recirc')
+        # It keeps racing the same seed until it is promoted or rejected.
+        rows.append(self.row(first, 560))
+        self.assertEqual(sched.next(rows)['name'], 'recirc')
+
+    def test_a_rejected_seed_moves_on_and_the_champion_is_rechecked(self):
+        sched = self.scheduler()
+        champ = sched.champ()
+        rows = [self.row(champ, 549), self.row(champ, 540)]
+        seed = sched.next(rows)
+        rows.append(self.row(seed, 200))
+        self.assertEqual(sched.judge(rows, seed), 'reject')
+        self.assertEqual(sched.next(rows)['name'], 'gain')
+        sched.next(rows)
+        self.assertEqual(sched.next(rows)['id'], champ['id'], 'champion re-runs after champion_every matches')
+
+    def test_after_the_seeds_it_mutates_the_champion(self):
+        sched = self.scheduler()
+        champ = sched.champ()
+        rows = [self.row(champ, 549), self.row(champ, 540)]
+        for name in ('recirc', 'gain'):
+            cand = sched.queue(rows)
+            self.assertEqual(cand['name'], name)
+            rows.append(self.row(cand, 100))
+            sched.judge(rows, cand)
+        mutation = sched.queue(rows)
+        self.assertEqual(mutation['name'], 'mutation')
+        self.assertEqual(mutation['commit'], 'WORKTREE')
+
+    def test_a_simulator_failure_is_skipped_live(self):
+        sched = self.scheduler()
+        recirc = train.normalize({'name': 'recirc', 'params': {'recirc': True}})
+        sched.sim_filter = lambda cand: cand['id'] != recirc['id']
+        champ = sched.champ()
+        rows = [self.row(champ, 549), self.row(champ, 540)]
+        self.assertEqual(sched.next(rows)['name'], 'gain')
+
+
+class Analysis(TestCase):
+    def test_hud_score_changes_are_binned_by_period(self):
+        frames = [{'observation': {'phase': phase, 'scores': {'blue': score}}} for phase, score in
+                  [('auto', 0), ('auto', 40), ('auto_scoring', 64), ('shift1', 64), ('shift2', 200),
+                   ('endgame', 210), ('endgame', 249)]]
+        points, source = train.period_points(frames, {})
+        self.assertEqual(source, 'HUD score changes')
+        self.assertEqual(points, {'auto': 64, 'shift2': 136, 'endgame': 49})
+
+    def test_parked_empty_time_under_a_lit_hub_is_a_leak(self):
+        frames = []
+        for i in range(30):
+            frames.append({'capture_s': i * .5, 'execution': {'guards': ['expert_cycle']}, 'observation': {
+                'phase': 'endgame', 'blue_hub_lit': True, 'inside_blue_zone': True, 'velocity_mps': [0, 0],
+                'hopper_fill': 0.0, 'scores': {'blue': 549}, 'position_x_m': -5.2, 'yaw_rad': -.5}})
+        leak = train.leaks(frames)
+        self.assertGreater(leak['parked_empty_while_lit_s'], 10)
+        self.assertGreater(leak['lit_without_points_s'], 10)
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,859 @@
+"""Champion/challenger trainer for the live FRSim 4414 driver.
+
+Why this exists: every past improvement was judged on one match and then became the default.
+One match varies by about +/-60 personal FUEL, and project-simulator gains often do not carry over
+to FRSim. So a 549-point controller was replaced by one that scored 145. This trainer:
+
+* pins the best controller as the champion (a git commit plus parameter overrides),
+* tries challengers (curated ideas first, then random parameter mutations) in live FRSim matches,
+  or in the project simulator as a cheap screen,
+* promotes a challenger only after several matches beat the champion's recent average.
+
+    python tools/nn/frsim-train.py status
+    python tools/nn/frsim-train.py play --screen 0,0,2560,1384
+    python tools/nn/frsim-train.py live --screen 0,0,2560,1384 --matches 20
+    python tools/nn/frsim-train.py sim --rounds 3 --workers 8
+    python tools/nn/frsim-train.py analyze runs/frsim-4414-stockpile-live.jsonl
+"""
+
+import argparse
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+import hashlib
+from importlib.util import module_from_spec, spec_from_file_location
+import json
+import math
+from pathlib import Path
+import random
+import shutil
+import statistics
+import subprocess
+import sys
+import time
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+CHAMPION_FILE = HERE / 'frsim-champion.json'
+SEEDS_FILE = HERE / 'frsim-trainer-seeds.json'
+TRAINER_DIR = ROOT / 'runs' / 'trainer'
+HISTORY_FILE = TRAINER_DIR / 'history.jsonl'
+STATE_FILE = TRAINER_DIR / 'state.json'
+CHECKPOINT = Path('js/nn/shared/all-robot-model.json')
+TARGET_FUEL = 1000
+CODE_PATHS = ['js', 'tools/nn', 'tools/node-env.mjs', 'tools/resolve-hook.mjs', 'tools/headless.mjs', 'package.json']
+# Live left-trench start used by the 549-point match; the simulator benchmark starts there too.
+SIM_POSE = '-3.7415,-3.414,-.2803'
+SIM_SEEDS = (72601, 72602, 72603, 72604, 72605, 72606, 72607, 72608)
+
+# Approximate personal FUEL by period in the 1,242-point official 4414 solo replay, and a 1,000 plan.
+EXPERT_BY_PERIOD = {'auto': 155, 'transition': 53, 'shift1': 60, 'shift2': 309, 'shift3': 56, 'shift4': 306,
+                    'endgame': 303}
+PLAN_1000 = {'auto': 120, 'transition': 50, 'shift1': 25, 'shift2': 250, 'shift3': 25, 'shift4': 250,
+             'endgame': 280}
+PERIOD_SECONDS = {'auto': 20, 'transition': 10, 'shift1': 25, 'shift2': 25, 'shift3': 25, 'shift4': 25,
+                  'endgame': 30}
+
+
+# ---------------------------------------------------------------- storage
+
+def load_json(path, default):
+    try:
+        return json.loads(Path(path).read_text(encoding='utf-8-sig'))
+    except FileNotFoundError:
+        return default
+
+
+def save_json(path, data):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + '.tmp')
+    tmp.write_text(json.dumps(data, indent=2) + '\n', encoding='utf-8')
+    tmp.replace(path)
+
+
+def append_history(row):
+    HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with HISTORY_FILE.open('a', encoding='utf-8') as file:
+        file.write(json.dumps(row, separators=(',', ':')) + '\n')
+
+
+def read_history():
+    if not HISTORY_FILE.exists():
+        return []
+    rows = []
+    for line in HISTORY_FILE.read_text(encoding='utf-8').splitlines():
+        if line.strip():
+            rows.append(json.loads(line))
+    return rows
+
+
+def git(*args):
+    return subprocess.check_output(['git', *args], cwd=ROOT, text=True).strip()
+
+
+# Trainer bookkeeping, docs and tests do not change what the controller does.
+CODE_SPEC = ['js', 'tools/nn', ':!tools/nn/frsim-champion.json', ':!tools/nn/frsim-trainer-seeds.json',
+             ':!tools/nn/frsim-train.py', ':!tools/nn/*.md', ':!tools/nn/*.test.mjs', ':!tools/nn/test_*.py']
+_fingerprint = None
+
+
+def worktree_info():
+    head = git('rev-parse', 'HEAD')
+    dirty = subprocess.run(['git', 'diff', '--quiet', 'HEAD', '--', *CODE_SPEC], cwd=ROOT).returncode != 0
+    untracked = git('ls-files', '--others', '--exclude-standard', '--', *CODE_SPEC)
+    return {'commit': head, 'dirty': dirty or bool(untracked), 'fingerprint': worktree_fingerprint()}
+
+
+def worktree_fingerprint():
+    """A hash of the controller code as it is on disk. Changed code gets fresh challenger ids, and
+    committing unchanged code keeps them, so simulator screens and live matches still count."""
+    global _fingerprint
+    if _fingerprint is None:
+        names = sorted(set(git('ls-files', '--cached', '--others', '--exclude-standard', '--',
+                               *CODE_SPEC).splitlines()))
+        digest = hashlib.sha1()
+        for name in names:
+            path = ROOT / name
+            if path.is_file():  # skip files deleted from disk but still in the index
+                digest.update(name.encode() + b'\0')
+                digest.update(path.read_bytes().replace(b'\r\n', b'\n') + b'\0')
+        _fingerprint = 'code-' + digest.hexdigest()[:12]
+    return _fingerprint
+
+
+def code_root(commit):
+    """Extract a pinned commit next to the repo so Node still finds node_modules."""
+    if commit in (None, 'WORKTREE'):
+        return ROOT
+    sha = git('rev-parse', commit)
+    dest = TRAINER_DIR / 'code' / sha[:12]
+    if (dest / 'tools/nn/frsim-live-policy.mjs').exists():
+        return dest
+    tmp = dest.with_name(dest.name + '.tmp')
+    shutil.rmtree(tmp, ignore_errors=True)
+    tmp.mkdir(parents=True)
+    present = [p for p in CODE_PATHS if subprocess.run(['git', 'cat-file', '-e', f'{sha}:{p}'], cwd=ROOT,
+                                                       stderr=subprocess.DEVNULL).returncode == 0]
+    archive = subprocess.run(['git', 'archive', '--format=tar', sha, *present], cwd=ROOT, capture_output=True,
+                             check=True).stdout
+    subprocess.run(['tar', '-x', '-C', str(tmp)], input=archive, check=True)
+    tmp.rename(dest)
+    return dest
+
+
+# ---------------------------------------------------------------- parameters and candidates
+
+def param_schema(root=ROOT):
+    out = subprocess.run(['node', '--import', (root / 'tools/node-env.mjs').as_uri(),
+                          str(root / 'tools/nn/frsim-params.mjs'), '--schema'],
+                         cwd=root, capture_output=True, text=True, check=True).stdout
+    return json.loads(out)
+
+
+def candidate_id(candidate):
+    commit = candidate.get('commit')
+    code = worktree_fingerprint() if commit == 'WORKTREE' else commit
+    key = json.dumps({'commit': code, 'params': candidate.get('params', {})}, sort_keys=True)
+    return hashlib.sha1(key.encode()).hexdigest()[:10]
+
+
+def normalize(candidate):
+    candidate = {'name': candidate.get('name', 'unnamed'), 'commit': candidate.get('commit', 'WORKTREE'),
+                 'params': dict(sorted((candidate.get('params') or {}).items()))}
+    candidate['id'] = candidate_id(candidate)
+    return candidate
+
+
+def champion_candidate(champion):
+    return normalize({'name': champion['name'], 'commit': champion['commit'], 'params': champion.get('params', {})})
+
+
+def without_inert(params):
+    """recirc_* settings do nothing while recirculation is off; leaving them out keeps one id per behaviour."""
+    if params.get('recirc'):
+        return params
+    return {k: v for k, v in params.items() if not k.startswith('recirc_')}
+
+
+def mutate(params, schema, sigma, rng, changes=None):
+    """Perturb a few knobs of the champion in normalized units, retrying until the behaviour changes."""
+    for _ in range(20):
+        out = without_inert(_mutate_once(params, schema, sigma, rng, changes))
+        if out != without_inert(params):
+            return out
+    return out
+
+
+def _mutate_once(params, schema, sigma, rng, changes):
+    tunable = [name for name, spec in schema.items() if spec['kind'] != 'bool' or name != 'adaptive_handoff']
+    picked = rng.sample(tunable, k=min(len(tunable), changes or rng.choice((1, 2, 2, 3))))
+    out = dict(params)
+    for name in picked:
+        spec = schema[name]
+        if spec['kind'] == 'bool':
+            out[name] = not out.get(name, spec['default'])
+            continue
+        low, high = spec['min'], spec['max']
+        current = out.get(name, spec['default'])
+        if current is None:
+            current = (low + high) / 2
+        unit = (current - low) / (high - low) + rng.gauss(0, sigma)
+        value = low + min(1, max(0, unit)) * (high - low)
+        out[name] = int(round(value)) if spec['kind'] == 'int' else round(value, 3)
+    # Drop values equal to the defaults so ids stay stable.
+    return {k: v for k, v in out.items() if v != schema[k]['default']}
+
+
+# ---------------------------------------------------------------- statistics and promotion
+
+def scores_for(rows, cid, kind, limit=None):
+    values = [r['score'] for r in rows if r['candidate']['id'] == cid and r['kind'] == kind and r.get('valid')]
+    return values[-limit:] if limit else values
+
+
+def summary(values):
+    if not values:
+        return {'n': 0, 'mean': None, 'sd': None}
+    sd = statistics.stdev(values) if len(values) > 1 else None
+    return {'n': len(values), 'mean': round(statistics.fmean(values), 1), 'sd': round(sd, 1) if sd else None}
+
+
+def verdict(challenger, champion, *, confirm=3, margin=25., noise=60.):
+    """Racing rule: drop clear losers after one match, promote only a confirmed improvement."""
+    if not challenger:
+        return 'evaluate'
+    if not champion:
+        return 'need_champion'
+    mean_c, mean_k = statistics.fmean(challenger), statistics.fmean(champion)
+    spread = statistics.stdev(champion) if len(champion) > 2 else noise
+    spread = max(spread, 25.)
+    if mean_c < mean_k - max(noise, 1.0 * spread) / math.sqrt(len(challenger)):
+        return 'reject'
+    if len(challenger) < confirm:
+        return 'evaluate'
+    # Welch-style standard error with a floor so two lucky matches cannot promote.
+    var_c = statistics.variance(challenger) if len(challenger) > 1 else spread ** 2
+    var_k = statistics.variance(champion) if len(champion) > 1 else spread ** 2
+    se = math.sqrt(max(var_c, 25. ** 2) / len(challenger) + max(var_k, 25. ** 2) / len(champion))
+    if mean_c - mean_k >= margin and (mean_c - mean_k) / se >= 1.0:
+        return 'promote'
+    return 'reject' if len(challenger) >= confirm + 2 else 'evaluate'
+
+
+# ---------------------------------------------------------------- scheduler
+
+class Scheduler:
+    def __init__(self, kind, champion, schema, rng, *, confirm, margin, champion_every, sim_filter=None):
+        self.kind = kind
+        self.champion = champion
+        self.schema = schema
+        self.rng = rng
+        self.confirm = confirm
+        self.margin = margin
+        self.champion_every = champion_every
+        self.state = load_json(STATE_FILE, {'sigma': .18, 'rejected': [], 'promoted': []})
+        self.sim_filter = sim_filter
+        self.since_champion = 0
+
+    def champ(self):
+        return champion_candidate(self.champion)
+
+    def champion_scores(self, rows):
+        return scores_for(rows, self.champ()['id'], self.kind, limit=12)
+
+    def queue(self, rows, skip=None, race=True):
+        """Curated seeds first, then mutations of the champion."""
+        rejected = set(self.state['rejected'])
+        champ = self.champ()
+
+        def usable(cand):
+            return (cand['id'] not in rejected and cand['id'] != champ['id'] and not (skip and skip(cand))
+                    and (not self.sim_filter or self.sim_filter(cand)))
+
+        def open_race(cand):
+            return not race or verdict(scores_for(rows, cand['id'], self.kind), self.champion_scores(rows),
+                                       confirm=self.confirm, margin=self.margin) == 'evaluate'
+
+        seeds = [normalize({**seed, 'commit': seed.get('commit', 'WORKTREE')})
+                 for seed in load_json(SEEDS_FILE, {'seeds': []})['seeds']]
+        for seed in seeds:
+            if usable(seed) and open_race(seed):
+                return seed
+        # Keep racing the latest open mutation before drawing a new one.
+        for row in reversed(rows):
+            cand = row['candidate']
+            if row['kind'] == self.kind and cand['id'] != champ['id']:
+                if usable(cand) and open_race(cand):
+                    return cand
+                break
+        base = self.champion.get('params', {}) if self.champion.get('params_supported', True) else {}
+        for _ in range(50):
+            params = mutate(base, self.schema, self.state['sigma'], self.rng)
+            cand = normalize({'name': 'mutation', 'commit': 'WORKTREE', 'params': params})
+            if usable(cand):
+                return cand
+        return normalize({'name': 'mutation', 'commit': 'WORKTREE', 'params': base})
+
+    def next(self, rows):
+        champion_scores = self.champion_scores(rows)
+        if len(champion_scores) < 2 or self.since_champion >= self.champion_every:
+            self.since_champion = 0
+            return self.champ()
+        self.since_champion += 1
+        return self.queue(rows)
+
+    def judge(self, rows, candidate):
+        if candidate['id'] == self.champ()['id']:
+            return 'champion'
+        result = verdict(scores_for(rows, candidate['id'], self.kind), self.champion_scores(rows),
+                         confirm=self.confirm, margin=self.margin)
+        if result == 'reject':
+            self.state['rejected'].append(candidate['id'])
+            self.state['sigma'] = max(.06, self.state['sigma'] * .9)
+        elif result == 'promote':
+            self.state['sigma'] = min(.40, self.state['sigma'] * 1.3)
+        save_json(STATE_FILE, self.state)
+        return result
+
+
+def promote(champion, candidate, rows, kind):
+    info = worktree_info()
+    if candidate['commit'] == 'WORKTREE' and info['dirty']:
+        print('This challenger ran on uncommitted code. Commit js/ and tools/nn, then run '
+              f'`python tools/nn/frsim-train.py promote {candidate["id"]}` to pin it.', file=sys.stderr)
+        return champion, False
+    if candidate['commit'] == 'WORKTREE' and candidate_id(candidate) != candidate['id']:
+        print(f'The controller code changed since {candidate["name"]} ({candidate["id"]}) was measured, so HEAD is '
+              'not the code that won. Restore that code or test the new code as a fresh challenger.',
+              file=sys.stderr)
+        return champion, False
+    commit = info['commit'] if candidate['commit'] == 'WORKTREE' else candidate['commit']
+    stats = summary(scores_for(rows, candidate['id'], kind))
+    updated = {**champion, 'name': candidate['name'], 'commit': commit, 'params': candidate['params'],
+               'params_supported': True,
+               'promoted': {'at': datetime.now().isoformat(timespec='seconds'), 'by': kind, 'stats': stats,
+                            'from': {'name': champion['name'], 'commit': champion['commit'],
+                                     'params': champion.get('params', {})}},
+               'history': [*champion.get('history', []), {'name': champion['name'], 'commit': champion['commit'],
+                                                          'params': champion.get('params', {})}]}
+    save_json(CHAMPION_FILE, updated)
+    print(f'Promoted {candidate["name"]} ({candidate["id"]}) to champion: {stats}', file=sys.stderr)
+    return updated, True
+
+
+# ---------------------------------------------------------------- project simulator evaluation
+
+def sim_command(root, candidate, champion, seed, args):
+    cmd = ['node', '--import', (root / 'tools/node-env.mjs').as_uri(), str(root / 'tools/nn/frsim-transfer.mjs'),
+           '--benchmark', '--solo-feed', '--drive', 'analog', '--expert-cycles',
+           '--expert-route', str(root / champion['route']), f'--pose={args.pose}',
+           '--policy', str(root / CHECKPOINT), '--adapter', str(root / champion['adapter']), '--seed', str(seed)]
+    if args.delay_frame:
+        cmd.append('--delay-frame')
+    if args.hopper_occlusion:
+        cmd.append('--hopper-occlusion')
+    if candidate['params']:
+        cmd.extend(['--params', json.dumps(candidate['params'], separators=(',', ':'))])
+    return cmd
+
+
+def run_sim(root, candidate, champion, seed, args):
+    started = time.monotonic()
+    proc = subprocess.run(sim_command(root, candidate, champion, seed, args), cwd=root, capture_output=True,
+                          text=True)
+    line = next((l for l in reversed(proc.stdout.splitlines()) if l.startswith('{')), None)
+    if proc.returncode or not line:
+        return {'valid': False, 'reason': 'sim_error', 'detail': proc.stderr[-400:], 'seed': seed}
+    result = json.loads(line)
+    reward = result['reward']
+    return {'valid': True, 'reason': 'match_end', 'seed': seed, 'score': reward['robot_fuel'],
+            'score_source': 'sim_robot_fuel', 'fuel_by_period': reward['fuel_by_phase'],
+            'recirc_trips': result.get('recirc_trips', 0), 'seconds': round(time.monotonic() - started, 1)}
+
+
+def cmd_sim(args):
+    champion = load_json(CHAMPION_FILE, None)
+    schema = param_schema()
+    rng = random.Random(args.random_seed)
+    seeds = SIM_SEEDS[:args.seeds]
+    rows = read_history()
+    sched = Scheduler('sim', champion, schema, rng, confirm=1, margin=args.margin, champion_every=10 ** 9)
+    info = worktree_info()
+
+    def evaluate(candidate):
+        root = code_root(candidate['commit'])
+        print(f'  sim {candidate["name"]} {candidate["params"] or "{}"} x {len(seeds)} seeds', file=sys.stderr,
+              flush=True)
+        with ThreadPoolExecutor(max_workers=args.workers) as pool:
+            results = list(pool.map(lambda seed: run_sim(root, candidate, champion, seed, args), seeds))
+        for result in results:
+            row = {'time': datetime.now().isoformat(timespec='seconds'), 'kind': 'sim', 'candidate': candidate,
+                   'code': info if candidate['commit'] == 'WORKTREE' else {'commit': candidate['commit']},
+                   **result}
+            append_history(row)
+        valid = [r['score'] for r in results if r['valid']]
+        if len(valid) < len(results):
+            print('   sim errors:', [r.get('detail') for r in results if not r['valid']][:1], file=sys.stderr)
+        return valid
+
+    def by_seed(cid):
+        rows = read_history()
+        return {r['seed']: r['score'] for r in rows if r['kind'] == 'sim' and r['candidate']['id'] == cid
+                and r.get('valid') and r.get('seed') in seeds}
+
+    # The screen holds the code fixed: the champion's settings on today's code, on the same seeds.
+    # Code changes are judged in live matches, where the simulator's FUEL model cannot mislead.
+    base_params = champion.get('params', {}) if champion.get('params_supported', True) else {}
+    reference = normalize({'name': 'champion-settings', 'commit': 'WORKTREE', 'params': base_params})
+    if len(by_seed(reference['id'])) < len(seeds):
+        evaluate(reference)
+    base = by_seed(reference['id'])
+    if not base:
+        sys.exit('The simulator reference run failed; see the error above.')
+    screened = sched.state.setdefault('sim', {})
+    for round_number in range(args.rounds):
+        rows = read_history()
+        candidate = sched.queue(rows, race=False,
+                                skip=lambda cand: cand['id'] in screened or cand['id'] == reference['id'])
+        evaluate(candidate)
+        mine = by_seed(candidate['id'])
+        paired = [mine[s] - base[s] for s in mine if s in base]
+        if not paired:
+            print(f'round {round_number + 1}: {candidate["name"]} failed to run in the simulator', flush=True)
+            screened[candidate['id']] = {'status': 'sim_error', 'candidate': candidate}
+            sched.state['rejected'].append(candidate['id'])
+            save_json(STATE_FILE, sched.state)
+            continue
+        mean_k = statistics.fmean(base[s] for s in mine if s in base)
+        delta = statistics.fmean(paired)
+        sim_ok = delta >= -args.sim_tolerance * mean_k
+        status = 'sim_pass' if sim_ok else 'sim_fail'
+        if not sim_ok:
+            sched.state['rejected'].append(candidate['id'])
+        screened[candidate['id']] = {'mean': round(statistics.fmean(mine.values()), 1),
+                                     'reference_mean': round(mean_k, 1), 'paired_delta': round(delta, 1),
+                                     'status': status, 'candidate': candidate}
+        save_json(STATE_FILE, sched.state)
+        print(f'round {round_number + 1}: {candidate["name"]} {candidate["params"] or "{}"} '
+              f'sim {statistics.fmean(mine.values()):.0f} vs champion settings {mean_k:.0f} '
+              f'(paired {delta:+.0f} over {len(paired)} seeds) -> {status}', flush=True)
+    return 0
+
+
+def sim_filter_from_state(tolerance):
+    state = load_json(STATE_FILE, {})
+    sim = state.get('sim', {})
+
+    def allowed(candidate):
+        record = sim.get(candidate['id'])
+        return record is None or record['status'] == 'sim_pass'
+    return allowed
+
+
+# ---------------------------------------------------------------- live FRSim evaluation
+
+def load_match_module():
+    sys.path.insert(0, str(HERE))
+    spec = spec_from_file_location('frsim_match', HERE / 'frsim-match.py')
+    module = module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def live_namespace(fm, args):
+    screen = fm.crop_arg(args.screen) if isinstance(args.screen, str) else args.screen
+    return argparse.Namespace(screen=screen, fps=args.fps, seconds=args.seconds, window_title=args.window_title,
+                              drive_frame='camera', solo_feed=True, breakdown_key='none', restart_key='r',
+                              game_build=args.game_build)
+
+
+def live_score(outcome):
+    if outcome.get('fuel_points') is not None:
+        return outcome['fuel_points'], 'personal_fuel'
+    blue = (outcome.get('final_score') or {}).get('blue')
+    if blue is not None:
+        return blue, 'alliance_total'
+    return None, None
+
+
+def run_live_match(fm, args, keyboard, gamepad, champion, candidate, window, label):
+    root = code_root(candidate['commit'])
+    stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
+    log_path = TRAINER_DIR / 'matches' / f'{stamp}-{label}-{candidate["id"]}.jsonl'
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    ns = live_namespace(fm, args)
+    with log_path.open('w', encoding='utf-8', newline='\n') as file:
+        log = fm.MatchLog(file)
+        keyboard.on_event = log.input
+        with fm.LivePolicy(root / CHECKPOINT, root / champion['adapter'], solo_feed=True, code_root=root,
+                           gamepad=gamepad, expert_route=root / champion['route'],
+                           params=candidate['params'] or None) as policy:
+            fm.log_policy(ns, policy, log, group=label, candidate=candidate, trainer=True)
+            if window:
+                print(f'Restarting FRSim for {label} {candidate["name"]}.', file=sys.stderr, flush=True)
+                error = fm.wait_for_batch_focus(ns, keyboard, window, log) or fm.restart_game(ns, keyboard, window)
+                if error:
+                    return {'reason': error}, window, log_path
+            outcome, window = fm.run_match(ns, keyboard, policy, log, window=window, fresh=True)
+    return outcome, window, log_path
+
+
+def record_live(candidate, outcome, log_path, reference):
+    fm_valid = outcome.get('reason') == 'match_end'
+    score, source = live_score(outcome)
+    personal = outcome.get('personal_score') or {}
+    row = {'time': datetime.now().isoformat(timespec='seconds'), 'kind': 'live', 'candidate': candidate,
+           'code': worktree_info() if candidate['commit'] == 'WORKTREE' else {'commit': candidate['commit']},
+           'valid': bool(fm_valid and score is not None), 'reason': outcome.get('reason'), 'score': score,
+           'score_source': source, 'alliance_total': (outcome.get('final_score') or {}).get('blue'),
+           'fuel_by_period': personal.get('fuel_by_period'), 'log': str(log_path.relative_to(ROOT)),
+           'start_pose': outcome.get('start_pose'), 'observed_match_s': outcome.get('observed_match_s')}
+    append_history(row)
+    return row
+
+
+def cmd_live(args):
+    if sys.platform != 'win32':
+        sys.exit('Live FRSim training needs Windows and the FRSim window.')
+    fm = load_match_module()
+    if fm.tesseract_executable() is None:
+        sys.exit('Tesseract is required for live scoreboard observations.')
+    info = worktree_info()
+    if info['dirty'] and not args.allow_dirty:
+        sys.exit('Controller code in js/ or tools/nn has uncommitted changes. Commit them so a winning challenger can be pinned, '
+                 'or pass --allow-dirty.')
+    champion = load_json(CHAMPION_FILE, None)
+    schema = param_schema()
+    rng = random.Random(args.random_seed)
+    sim_filter = sim_filter_from_state(args.sim_tolerance) if not args.ignore_sim else None
+    sched = Scheduler('live', champion, schema, rng, confirm=args.confirm, margin=args.margin,
+                      champion_every=args.champion_every, sim_filter=sim_filter)
+    try:
+        gamepad = None if args.keyboard_controls else fm.VirtualXbox()
+    except RuntimeError as error:
+        sys.exit(f'{error} Install ViGEmBus and vgamepad, or pass --keyboard-controls.')
+    keyboard = fm.WindowsKeyboard()
+    print('Open FRSim: Singleplayer, Blue, 4414, Normal match, start in either trench facing downfield.\n'
+          'Focus FRSim and hold F8 once to arm, then start the match. Later matches restart with R.\n'
+          'Leave the PC alone while it plays; press F8 to stop.', file=sys.stderr, flush=True)
+    window, reference, focus_retry = None, None, False
+    played = 0
+    while played < args.matches:
+        rows = read_history()
+        candidate = sched.next(rows)
+        label = 'champion' if candidate['id'] == sched.champ()['id'] else 'challenger'
+        print(f'\nMatch {played + 1}/{args.matches}: {label} {candidate["name"]} {candidate["params"] or "{}"}',
+              file=sys.stderr, flush=True)
+        try:
+            outcome, window, log_path = run_live_match(fm, args, keyboard, gamepad, champion, candidate, window, label)
+        except KeyboardInterrupt:
+            print('Interrupted. Progress is saved.', file=sys.stderr)
+            break
+        if outcome.get('reason') in ('disarmed', 'interrupted', 'focus_lost_between_matches',
+                                     'focus_lost_before_start', 'never_armed'):
+            print(f'Stopped: {outcome["reason"]}. Progress is saved.', file=sys.stderr)
+            break
+        if outcome.get('reason') == 'focus_lost' and not outcome.get('match_end_observed'):
+            if focus_retry:
+                print('FRSim lost focus twice. Stopping; progress is saved.', file=sys.stderr)
+                break
+            focus_retry = True
+            continue
+        focus_retry = False
+        same = fm.same_start(reference, outcome) if outcome.get('start_pose') else False
+        if same and reference is None:
+            reference = outcome['start_pose']
+        row = record_live(candidate, outcome, log_path, reference)
+        if not same and row['valid']:
+            print('Warning: the start pose or match length differed from the first match.', file=sys.stderr)
+        played += 1
+        rows = read_history()
+        result = sched.judge(rows, candidate)
+        champ_stats = summary(sched.champion_scores(rows))
+        print(f'  -> {row["score"]} ({row["score_source"]}, {row["reason"]}); champion {champ_stats}; '
+              f'verdict: {result}', file=sys.stderr, flush=True)
+        if result == 'promote':
+            champion, done = promote(champion, candidate, rows, 'live')
+            if done:
+                sched.champion = champion
+    print_status()
+    return 0
+
+
+def cmd_play(args):
+    """Run the champion once: the new default way to drive FRSim."""
+    if sys.platform != 'win32':
+        sys.exit('Live FRSim needs Windows and the FRSim window.')
+    fm = load_match_module()
+    champion = load_json(CHAMPION_FILE, None)
+    try:
+        gamepad = None if args.keyboard_controls else fm.VirtualXbox()
+    except RuntimeError as error:
+        sys.exit(f'{error} Install ViGEmBus and vgamepad, or pass --keyboard-controls.')
+    keyboard = fm.WindowsKeyboard()
+    candidate = champion_candidate(champion)
+    print(f'Champion: {champion["name"]} at {champion["commit"][:10]} {candidate["params"] or ""}', file=sys.stderr)
+    print('Focus FRSim and hold F8 once to arm, then start the match.', file=sys.stderr, flush=True)
+    outcome, _, log_path = run_live_match(fm, args, keyboard, gamepad, champion, candidate, None, 'champion')
+    if args.record:
+        record_live(candidate, outcome, log_path, None)
+    score, source = live_score(outcome)
+    print(f'{outcome.get("reason")}: {score} ({source}). Log: {log_path}', file=sys.stderr)
+    analyze(log_path)
+    return 0
+
+
+# ---------------------------------------------------------------- analysis
+
+def frames_and_result(path):
+    frames, result = [], None
+    with open(path, encoding='utf-8') as file:
+        for line in file:
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if row.get('type') == 'frame':
+                frames.append(row)
+            elif row.get('type') == 'match_result':
+                result = row
+    return frames, result
+
+
+def period_points(frames, result):
+    personal = (result or {}).get('personal_score') or {}
+    if personal.get('fuel_by_period'):
+        return dict(personal['fuel_by_period']), 'personal breakdown'
+    points, last = Counter(), None
+    for row in frames:
+        obs = row['observation']
+        score = (obs.get('scores') or {}).get('blue')
+        phase = obs.get('phase')
+        if phase == 'auto_scoring':
+            phase = 'auto'
+        if score is None:
+            continue
+        if last is not None and score > last and phase in PERIOD_SECONDS:
+            points[phase] += score - last
+        last = score
+    return dict(points), 'HUD score changes'
+
+
+def leaks(frames):
+    """Seconds lost to the failure modes seen in the live logs."""
+    out = Counter()
+    last_score, last_change, previous = None, None, None
+    for row in frames:
+        obs, t = row['observation'], row['capture_s']
+        dt = min(1.5, t - previous) if previous is not None else 0.
+        previous = t
+        score = (obs.get('scores') or {}).get('blue')
+        if score is not None and score != last_score:
+            last_score, last_change = score, t
+        phase = obs.get('phase')
+        lit = obs.get('blue_hub_lit') is True and phase in PERIOD_SECONDS
+        velocity = obs.get('velocity_mps') or [0, 0]
+        speed = math.hypot(*velocity)
+        fill = obs.get('hopper_fill')
+        stalled = last_change is not None and t - last_change > 1.5
+        if lit and obs.get('inside_blue_zone') and speed < .25 and fill is not None and fill < .15 and stalled:
+            out['parked_empty_while_lit_s'] += dt
+        if lit and stalled:
+            out['lit_without_points_s'] += dt
+        if obs.get('position_x_m') is None and phase in PERIOD_SECONDS:
+            out['pose_missing_s'] += dt
+        if obs.get('yaw_rad') is None and phase in PERIOD_SECONDS:
+            out['heading_missing_s'] += dt
+        reasons = (row.get('execution') or {}).get('guards') or []
+        if 'expert_rejoin' in reasons:
+            out['off_route_rejoin_s'] += dt
+        if any(r.startswith('recirc_') for r in reasons):
+            out['recirculating_s'] += dt
+    return {k: round(v, 1) for k, v in out.items()}
+
+
+def analyze(path):
+    frames, result = frames_and_result(path)
+    if not frames:
+        print(f'{path}: no frames.')
+        return 1
+    points, source = period_points(frames, result)
+    total = (result or {}).get('fuel_points')
+    alliance = ((result or {}).get('final_score') or {}).get('blue')
+    print(f'\n{path}')
+    print(f'  personal FUEL: {total}   alliance points: {alliance}   reason: {(result or {}).get("reason")}')
+    print(f'  points by period ({source}) vs the 1,000 plan and the 1,242-point expert replay:')
+    gap_total = 0
+    for period in PERIOD_SECONDS:
+        got = points.get(period, 0)
+        gap = PLAN_1000[period] - got
+        gap_total += max(0, gap)
+        bar = '#' * int(got / 10)
+        print(f'    {period:10s} {got:4d}  plan {PLAN_1000[period]:4d}  expert {EXPERT_BY_PERIOD[period]:4d}  '
+              f'{"short " + str(gap) if gap > 0 else "ok":>9s}  {bar}')
+    print(f'  biggest gaps to 1,000: ' + ', '.join(
+        f'{p} ({PLAN_1000[p] - points.get(p, 0)})' for p in sorted(PERIOD_SECONDS,
+                                                                    key=lambda p: points.get(p, 0) - PLAN_1000[p])[:3]))
+    leak = leaks(frames)
+    print('  time leaks (s): ' + ', '.join(f'{k}={v}' for k, v in sorted(leak.items(), key=lambda kv: -kv[1])))
+    rate = 8.0  # FUEL per second the champion scores while it has cargo in a lit window
+    parked = leak.get('parked_empty_while_lit_s', 0)
+    if parked > 2:
+        print(f'  -> about {parked:.0f} s parked empty under a lit HUB: try challenger "recirc" '
+              f'(worth up to ~{parked * rate:.0f} FUEL if that time becomes scoring).')
+    return 0
+
+
+def print_status():
+    champion = load_json(CHAMPION_FILE, None)
+    rows = read_history()
+    champ = champion_candidate(champion)
+    print(f'Champion: {champion["name"]}  commit {champion["commit"][:10]}  params {champ["params"] or "{}"}')
+    for kind in ('live', 'sim'):
+        stats = summary(scores_for(rows, champ['id'], kind))
+        evidence = champion.get('evidence', {}).get(kind) if kind == 'live' else None
+        line = f'  {kind:4s} trainer matches: {stats}'
+        if evidence:
+            line += f'   earlier logs: {[e["personal_fuel"] for e in evidence]}'
+        print(line)
+    best = defaultdict(list)
+    for row in rows:
+        if row.get('valid'):
+            best[(row['kind'], row['candidate']['id'])].append(row['score'])
+    names = {row['candidate']['id']: row['candidate'] for row in rows}
+    for kind in ('live', 'sim'):
+        ranked = sorted(((statistics.fmean(v), len(v), cid) for (k, cid), v in best.items() if k == kind),
+                        reverse=True)[:6]
+        if ranked:
+            print(f'  top {kind} candidates (mean, matches):')
+            for mean, n, cid in ranked:
+                cand = names[cid]
+                marker = ' <- champion' if cid == champ['id'] else ''
+                if not marker and cand.get('commit') == 'WORKTREE' and candidate_id(cand) != cid:
+                    marker = ' (older code)'
+                print(f'    {mean:6.0f}  n={n}  {cid}  {cand["name"]} {cand["params"] or "{}"}{marker}')
+    live_best = max((r['score'] for r in rows if r['kind'] == 'live' and r.get('valid')), default=None)
+    reference = live_best or max((e['personal_fuel'] for e in champion.get('evidence', {}).get('live', [])), default=0)
+    filled = int(30 * min(1, reference / TARGET_FUEL))
+    print(f'  progress to {TARGET_FUEL}: [{"#" * filled}{"." * (30 - filled)}] best live {reference}')
+
+
+def cmd_parity(args):
+    """Feed one recorded live match to the champion and to the current code with the given settings."""
+    fm = load_match_module()
+    champion = load_json(CHAMPION_FILE, None)
+    params = json.loads(args.params) if args.params else {}
+    pair = [champion_candidate(champion), normalize({'name': 'current code', 'commit': 'WORKTREE', 'params': params})]
+    frames = [row['observation'] for row in frames_and_result(args.log)[0] if row.get('proposal')]
+    if args.limit:
+        frames = frames[:args.limit]
+    sentinel = object()  # LivePolicy selects --expert-cycles when a gamepad is present.
+    policies = []
+    for cand in pair:
+        root = code_root(cand['commit'])
+        policies.append(fm.LivePolicy(root / CHECKPOINT, root / champion['adapter'], solo_feed=True, code_root=root,
+                                      gamepad=sentinel, expert_route=root / champion['route'],
+                                      params=cand['params'] or None))
+    def ask(policy, obs):
+        # Same request as LivePolicy.decide, with a timeout suited to an offline replay.
+        policy.process.stdin.write(json.dumps(obs) + '\n')
+        policy.process.stdin.flush()
+        return policy.response(5.)
+
+    same, differ, kinds = 0, [], Counter()
+    with policies[0] as a, policies[1] as b:
+        for obs in frames:
+            da, db = ask(a, obs), ask(b, obs)
+            pa, pb = da['controls'].get('gamepad') or {}, db['controls'].get('gamepad') or {}
+            close = pa.keys() == pb.keys() and all(
+                abs(pa[k] - pb[k]) < 1e-6 if isinstance(pa[k], float) else pa[k] == pb[k] for k in pa)
+            if close:
+                same += 1
+            else:
+                plan = (db['controls'].get('solo_plan') or {}).get('kind')
+                kinds[plan] += 1
+                differ.append((obs.get('phase'), obs.get('clock_s'), plan))
+    total = same + len(differ)
+    print(f'{args.log}: {total} recorded decisions. Champion and current code agree on {same} '
+          f'({100 * same / max(1, total):.1f}%).')
+    if differ:
+        print(f'  differing plans in the current code: {dict(kinds)}')
+        print(f'  first differences (phase, clock, plan): {differ[:6]}')
+    return 0
+
+
+def cmd_promote(args):
+    rows = read_history()
+    matches = [r['candidate'] for r in rows if r['candidate']['id'] == args.id]
+    if not matches:
+        sys.exit(f'No candidate {args.id} in {HISTORY_FILE}.')
+    champion = load_json(CHAMPION_FILE, None)
+    kind = 'live' if any(r['kind'] == 'live' for r in rows if r['candidate']['id'] == args.id) else 'sim'
+    promote(champion, matches[-1], rows, kind)
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest='command', required=True)
+    sub.add_parser('status', help='show the champion, the best challengers and progress to 1,000')
+
+    def live_options(p):
+        p.add_argument('--screen', required=True, help='FRSim capture rectangle LEFT,TOP,WIDTH,HEIGHT')
+        p.add_argument('--fps', type=float, default=6.)
+        p.add_argument('--seconds', type=float, default=240.)
+        p.add_argument('--window-title', default='Rebuilt Sim')
+        p.add_argument('--game-build', default=None)
+        p.add_argument('--keyboard-controls', action='store_true', help='drive with keys instead of a virtual Xbox pad')
+
+    play = sub.add_parser('play', help='run the champion for one live match')
+    live_options(play)
+    play.add_argument('--record', action='store_true', help='count this match toward the champion statistics')
+
+    live = sub.add_parser('live', help='unattended champion/challenger matches in FRSim')
+    live_options(live)
+    live.add_argument('--matches', type=int, default=12)
+    live.add_argument('--confirm', type=int, default=3, help='matches a challenger needs before promotion')
+    live.add_argument('--margin', type=float, default=25., help='FUEL a challenger must gain on average')
+    live.add_argument('--champion-every', type=int, default=3, help='re-run the champion after this many challenger matches')
+    live.add_argument('--sim-tolerance', type=float, default=.08)
+    live.add_argument('--ignore-sim', action='store_true', help='try challengers even if they failed the simulator screen')
+    live.add_argument('--allow-dirty', action='store_true')
+    live.add_argument('--random-seed', type=int, default=None)
+
+    sim = sub.add_parser('sim', help='screen challengers in the project simulator')
+    sim.add_argument('--rounds', type=int, default=4, help='challengers to screen')
+    sim.add_argument('--seeds', type=int, default=4, choices=range(1, len(SIM_SEEDS) + 1))
+    sim.add_argument('--workers', type=int, default=8)
+    sim.add_argument('--margin', type=float, default=25.)
+    sim.add_argument('--sim-tolerance', type=float, default=.08,
+                     help='reject challengers more than this fraction below the champion in the simulator')
+    sim.add_argument('--pose', default=SIM_POSE)
+    sim.add_argument('--delay-frame', action=argparse.BooleanOptionalAction, default=True)
+    sim.add_argument('--hopper-occlusion', action=argparse.BooleanOptionalAction, default=True)
+    sim.add_argument('--random-seed', type=int, default=None)
+
+    an = sub.add_parser('analyze', help='break a live log down by period and time leaks')
+    an.add_argument('logs', nargs='+', type=Path)
+
+    pr = sub.add_parser('promote', help='pin a challenger from history as the champion')
+    pr.add_argument('id')
+
+    pa = sub.add_parser('parity', help='replay a recorded live match through the champion and the current code')
+    pa.add_argument('log', type=Path)
+    pa.add_argument('--params', help='JSON settings for the current code, for example {"recirc": true}')
+    pa.add_argument('--limit', type=int, default=0)
+
+    args = parser.parse_args()
+    if args.command == 'status':
+        print_status()
+        return 0
+    if args.command == 'analyze':
+        return max(analyze(path) for path in args.logs)
+    return {'play': cmd_play, 'live': cmd_live, 'sim': cmd_sim, 'promote': cmd_promote,
+            'parity': cmd_parity}[args.command](args)
+
+
+if __name__ == '__main__':
+    sys.exit(main())

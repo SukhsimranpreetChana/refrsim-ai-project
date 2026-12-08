@@ -14,6 +14,7 @@ import { DrivePlanner } from './frsim-drive-planner.mjs';
 import { AdaptiveCycles } from './frsim-adaptive-cycles.mjs';
 import { ExpertCycles, expertPose, expertRouteSource, loadExpertRoute } from './frsim-expert-cycles.mjs';
 import { seen } from './frsim-fuel-map.mjs';
+import { loadParams } from './frsim-params.mjs';
 
 export { seen };
 
@@ -150,6 +151,7 @@ async function main() {
     'expert-cycles': { type: 'boolean' },
     'adaptive-cycles': { type: 'boolean' },
     'expert-route': { type: 'string' },
+    params: { type: 'string' },
   } });
   if (files.length < 1 || files.length > 2) throw new Error('Pass a policy and optional transfer heads');
   const expert = Boolean(values['expert-cycles']);
@@ -159,15 +161,17 @@ async function main() {
   const routePath = values['expert-route'];
   if (adaptive && (expert || !feed)) throw new Error('--adaptive-cycles requires --solo-feed and its own controller mode');
   if (routePath !== undefined && !expert) throw new Error('--expert-route requires --expert-cycles');
+  if (values.params !== undefined && !expert) throw new Error('--params tunes the --expert-cycles controller');
+  const params = loadParams(values.params);
   const route = routePath === undefined ? undefined : loadExpertRoute(routePath);
   const { policy, metadata } = await loadLivePolicy(files[0], files[1]);
   const planner = adaptive ? new AdaptiveCycles(robotCfg.drive.maxSpeed, { teacher: metadata.transfer?.replay_teacher })
-    : expert ? new ExpertCycles({ route }) : new DrivePlanner({ solo, feed });
+    : expert ? new ExpertCycles({ route, params }) : new DrivePlanner({ solo, feed });
   const routeMetadata = route ? { path: resolve(routePath) } : expertRouteSource;
   console.log(JSON.stringify({ ...metadata, solo_plan: solo, solo_feed: feed, adaptive_cycles: adaptive,
     expert_route: expert ? routeMetadata : null,
     expert_route_either_trench: expert && !!route?.opposite_trench_opening,
-    expert_route_start: expert ? expertPose(0, route) : null }));
+    expert_route_start: expert ? expertPose(0, route) : null, params: expert ? params : null }));
   const lines = createInterface({ input: process.stdin });
   for await (const line of lines) {
     if (line.trim()) console.log(JSON.stringify(decide(JSON.parse(line), policy, planner)));

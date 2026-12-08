@@ -1,0 +1,58 @@
+{
+  "about": "Challengers the trainer tries before random mutations, in order. Each is a set of frsim-params.mjs overrides on the current code. Add your own ideas here.",
+  "seeds": [
+    {
+      "name": "current-code-defaults",
+      "params": {},
+      "why": "Champion settings on today's code. Commits since da62140 changed expert and live cycles (HUD dropout and stalled-volley recovery) in ways the 549 log never exercised, so this measures that drift live."
+    },
+    {
+      "name": "recirc-endgame",
+      "params": {
+        "recirc": true
+      },
+      "why": "The 549 match parked empty for ~9 s of End Game with 30-40 FUEL in view. Collect HUB outflow instead."
+    },
+    {
+      "name": "tighter-rejoin",
+      "params": {
+        "rejoin_gap_m": 1.477
+      },
+      "why": "Rejoin the expert route sooner after drifting off it. Best simulator screen so far: +38 over 4 paired seeds."
+    },
+    {
+      "name": "recirc-endgame-tighter-rejoin",
+      "params": {
+        "recirc": true,
+        "rejoin_gap_m": 1.477
+      },
+      "why": "The two leads together: End Game recirculation plus the tighter rejoin."
+    },
+    {
+      "name": "recirc-skip-dry-settle",
+      "params": {
+        "recirc": true,
+        "settle_min_fill": 0.25
+      },
+      "why": "Only park for the End Game volley with a real load; otherwise recirculate."
+    },
+    {
+      "name": "recirc-all-windows",
+      "params": {
+        "recirc": true,
+        "recirc_all_active": true
+      },
+      "why": "Also recover empty stretches in the Shift 2 and Shift 4 scoring windows."
+    },
+    {
+      "name": "recirc-endgame-eager",
+      "params": {
+        "recirc": true,
+        "recirc_wait_s": 0.5,
+        "recirc_stall_s": 1.0,
+        "recirc_min_fuel": 6
+      },
+      "why": "Same as recirc-endgame, leaving sooner and for smaller piles. Lost 14 FUEL in the simulator screen, so tried last."
+    }
+  ]
+}

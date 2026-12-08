@@ -1,0 +1,22 @@
+{
+  "format": "frsim-champion-v1",
+  "name": "expert-live-route-549",
+  "commit": "da621407f6b2866cc6cea590b3cf5bca222fc503",
+  "controller": "expert-cycles",
+  "route": "tools/nn/frsim-4414-live-route.json",
+  "adapter": "tools/nn/frsim-4414-transfer-heads.json",
+  "params": {},
+  "params_supported": false,
+  "evidence": {
+    "live": [
+      {
+        "log": "runs/frsim-4414-stockpile-live.jsonl",
+        "date": "2026-12-07",
+        "personal_fuel": 549,
+        "alliance_points": 566,
+        "fuel_by_period_note": "auto 64, shift2 ~140-190, shift4 ~170, endgame 43 (parked empty ~9 s)"
+      }
+    ]
+  },
+  "notes": "Pinned so the default cannot regress. This is the commit whose --expert-cycles controller with frsim-4414-live-route.json scored 549 personal FUEL live. The next commit made the adaptive planner the default and scored 145. Only `frsim-train.py live` (or `promote`) should change this file."
+}

@@ -12,6 +12,7 @@ import { decide, liveObservation, loadLivePolicy, seen } from './frsim-live-poli
 import { DEFAULT_HEADING_BUDGET, DrivePlanner, FRSIM_HEADING_TURN_RATE } from './frsim-drive-planner.mjs';
 import { ExpertCycles, expertPose, loadExpertRoute } from './frsim-expert-cycles.mjs';
 import { AdaptiveCycles } from './frsim-adaptive-cycles.mjs';
+import { loadParams } from './frsim-params.mjs';
 
 const shiftNames = ['transition', 'shift1', 'shift2', 'shift3', 'shift4', 'endgame'];
 const defaultPolicy = 'js/nn/shared/all-robot-model.json';
@@ -87,6 +88,7 @@ async function main() {
     'adaptive-cycles': { type: 'boolean' },
     'expert-cycles': { type: 'boolean' },
     'expert-route': { type: 'string' },
+    params: { type: 'string' },
     fps: { type: 'string', default: '6' },
   } });
   const seed = Number(args.seed), pose = args.pose?.split(',').map(Number);
@@ -121,6 +123,8 @@ async function main() {
   }
   if (args['expert-route'] && !expert) throw new Error('--expert-route needs --expert-cycles');
   const route = args['expert-route'] ? loadExpertRoute(args['expert-route']) : undefined;
+  if (args.params !== undefined && !expert) throw new Error('--params tunes the --expert-cycles controller');
+  const params = loadParams(args.params);
   if (solo && (!args.benchmark || args.drive === 'legacy')) {
     throw new Error('Solo planning needs --benchmark with the pace or analog controller');
   }
@@ -136,7 +140,7 @@ async function main() {
   const turnKeys = { j: 0, l: 0 };
   const counts = { lateral: 0, turns: 0, shoot: 0, feed: 0, frames: 0 };
   const planner = adaptive ? new AdaptiveCycles(ROBOTS['4414'].drive.maxSpeed, { teacher: metadata.transfer?.replay_teacher })
-    : expert ? new ExpertCycles({ speed: ROBOTS['4414'].drive.maxSpeed, route }) : args.drive === 'legacy' ? null : new DrivePlanner({
+    : expert ? new ExpertCycles({ speed: ROBOTS['4414'].drive.maxSpeed, route, params }) : args.drive === 'legacy' ? null : new DrivePlanner({
     analog: args.drive === 'analog', solo, feed, headingBudget,
   });
   const fuelByPhase = Object.fromEntries(['auto', ...shiftNames].map(shift => [shift, 0]));
@@ -286,6 +290,7 @@ async function main() {
   if (args.benchmark) {
     console.log(JSON.stringify({ seed, start: args.start, pose, drive: args.drive, hopper_occlusion: Boolean(args['hopper-occlusion']),
       solo_plan: solo, solo_feed: feed, adaptive_cycles: adaptive, expert_cycles: expert, expert_route: args['expert-route'],
+      params: expert ? params : null, recirc_trips: planner?.recirc?.trips ?? 0,
       hopper_false_full: Boolean(args['hopper-false-full']), keyboard_controls: keyboard, delay_frame: delayedFrame,
       endgame_heading_dropout: headingDropout, heading_budget_s: headingBudget,
       reward: { robot_fuel: personalFuel, fuel_by_phase: robotFuel, active_drought_s: +activeDrought.toFixed(2),

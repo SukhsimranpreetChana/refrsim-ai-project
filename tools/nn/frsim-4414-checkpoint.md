@@ -17,6 +17,14 @@ python -c "import vgamepad as vg; pad = vg.VX360Gamepad(); pad.update(); print('
 Run the controller from PowerShell in the GitHub checkout. Use the game window's capture rectangle for `--screen`. Focus FRSim, hold **F8** once to arm, and select **Start Match**.
 
 ```powershell
+python tools/nn/frsim-train.py play --screen '0,0,2560,1384' --record
+```
+
+This plays the **champion**: the best controller measured live so far, pinned in `frsim-champion.json`. Today that's the expert route at commit `da62140`, which scored 549 personal FUEL. The adaptive cycles described below scored 145–271 live. To improve the champion without losing ground, use the champion/challenger trainer in [FRSIM-TRAINER.md](FRSIM-TRAINER.md).
+
+To run the adaptive driver directly instead:
+
+```powershell
 python tools/nn/frsim-match.py --screen '0,0,2560,1384' --solo-feed --adaptive-cycles --log runs/frsim-4414-recovery-live.jsonl
 ```
 

@@ -9,6 +9,8 @@ import { DrivePlanner } from './frsim-drive-planner.mjs';
 import { AdaptiveRefill } from './frsim-adaptive-refill.mjs';
 import { LiveCycles } from './frsim-live-cycles.mjs';
 import { AdaptiveCycles } from './frsim-adaptive-cycles.mjs';
+import { defaultParams, validateParams } from './frsim-params.mjs';
+import { Recirculation } from './frsim-recirc.mjs';
 
 const episode = JSON.parse(readFileSync(new URL('./frsim-4414-expert-route.json', import.meta.url)));
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
@@ -99,8 +101,9 @@ export function expertPose(time, route = episode) {
 }
 
 export class ExpertCycles {
-  constructor({ speed = 14.1 * .3048, route = episode } = {}) {
-    this.speed = speed;
+  constructor({ speed = 14.1 * .3048, route = episode, params = defaultParams() } = {}) {
+    this.params = validateParams(params);
+    this.speed = this.params.speed_mps ?? speed;
     this.route = route;
     this.poseAt = time => expertPose(time, this.route);
     this.guard = new DrivePlanner({ feed: true, analog: true,
@@ -114,7 +117,8 @@ export class ExpertCycles {
     this.heading = null;
     this.refillOffsets = new Map();
     this.adaptiveRefill = route.adaptive_refill ? new AdaptiveRefill(route.adaptive_refill) : null;
-    this.live = route.live_cycles ? new LiveCycles(speed) : null;
+    this.live = route.live_cycles ? new LiveCycles(this.speed) : null;
+    this.recirc = this.params.recirc ? new Recirculation(this.params, this.speed) : null;
     this.adaptivePilot = null;
     this.adaptivePhase = null;
     this.emptyFinishAt = null;
@@ -200,8 +204,18 @@ export class ExpertCycles {
   command(robot, model, input) {
     if (this.adaptivePilot) return this.adaptivePilot.command(robot, model, input);
     let control = this.routeCommand(robot, model, input);
+    if (this.recirc && this.startedOnRoute) {
+      const routeSpeed = Math.hypot(control.executed.vx, control.executed.vz);
+      const trip = this.recirc.update(robot, input, this.live?.fuel.points ?? input.fuel, routeSpeed);
+      if (trip) {
+        const ctl = keyboardCommand(robot, trip.command, input, { analog: true, keyboardTurnRate: gamepadTurnRate });
+        ctl.reasons.unshift(trip.kind);
+        this.guard.previous = ctl.executed;
+        return gamepadControl({ ...ctl, solo_plan: trip }, input, robot, this.speed);
+      }
+    }
     if (!this.live || !this.startedOnRoute) return control;
-    const pickup = this.pickupOverride(robot, model, input, control);
+    const pickup = this.params.adaptive_handoff ? this.pickupOverride(robot, model, input, control) : null;
     if (pickup) return pickup;
     const plan = this.live.choose(robot, input, control, this.trenchStartSide);
     if (plan) {
@@ -323,8 +337,9 @@ export class ExpertCycles {
       }
     }
 
-    const delay = this.live ? clamp((input.frame_age_ms ?? 0) / 1000, 0, .18) : 0;
-    const followAt = delay > 0 ? Math.min(phaseEnds[input.phase], t + delay) : t;
+    const delay = this.live ? clamp((input.frame_age_ms ?? 0) / 1000, 0, this.params.delay_comp_max_s) : 0;
+    const shift = delay + this.params.route_lead_s;
+    const followAt = shift !== 0 ? clamp(t + shift, 0, phaseEnds[input.phase]) : t;
     const behind = expertPose(followAt - .13), ahead = expertPose(followAt + .20);
     const active = input.hub_lights.blue === true, inside = input.inside_blue_zone === true;
     const shootTiming = this.guard.solo.scoreTiming(robot, input);
@@ -336,7 +351,8 @@ export class ExpertCycles {
     const fill = input.observed_hopper_fill ?? input.hopper_fill ?? .28;
     const settle = this.route.settled_volley_s?.some(([from, to]) => t >= from && t <= to);
     const readyToSettle = this.adaptiveRefill?.settled(t, settle) ?? settle;
-    if (readyToSettle && !pauseScoring && input.phase === 'endgame' && active && inside && x <= -5.08 && fill > .14) {
+    if (readyToSettle && !pauseScoring && input.phase === 'endgame' && active && inside && x <= -5.08
+        && fill > this.params.settle_min_fill) {
       const command = { vx: 0, vz: 0, omega: 0, shoot: true, intake: false, pass: false, outtake: false };
       const control = keyboardCommand(robot, command, input, { analog: true, keepHome: true,
         scoreTiming: shootTiming, keyboardTurnRate: gamepadTurnRate });
@@ -351,16 +367,17 @@ export class ExpertCycles {
     // Track the demonstrated speed, with feedback from the current pose and a
     // small contribution from the checkpoint when it agrees on direction. A live frame is
     // already old by the time it drives the gamepad. Compare both poses at the same time.
-    const aim = delay > 0 ? expertPose(followAt) : target;
+    const aim = shift !== 0 ? expertPose(followAt) : target;
     const [observedVx, observedVz] = input.velocity_mps ?? [0, 0];
-    let vx = (ahead.x - behind.x) / .33 + 3.35 * (aim.x - x - delay * clamp(observedVx, -this.speed, this.speed));
-    let vz = (ahead.z - behind.z) / .33 + 3.35 * (aim.z - z - delay * clamp(observedVz, -this.speed, this.speed));
+    const gain = this.params.track_gain;
+    let vx = (ahead.x - behind.x) / .33 + gain * (aim.x - x - delay * clamp(observedVx, -this.speed, this.speed));
+    let vz = (ahead.z - behind.z) / .33 + gain * (aim.z - z - delay * clamp(observedVz, -this.speed, this.speed));
     if (vx * model.vx + vz * model.vz > 0 && gap < .65) {
       vx = .94 * vx + .06 * model.vx;
       vz = .94 * vz + .06 * model.vz;
     }
     const blockedAhead = !input.trench_open && underTrench(ahead.x, ahead.z, .07);
-    const rejoin = gap > 1.95 || blockedAhead;
+    const rejoin = gap > this.params.rejoin_gap_m || blockedAhead;
     if (rejoin) {
       const nav = fieldNavigation(input.trench_open);
       const remain = phaseEnds[input.phase] - t;
