@@ -762,3 +762,40 @@ test('measured turn holds preserve an anchored heading during End Game collectio
   planner.observe({ ...hidden, capture_s: 7, inside_blue_zone: false });
   assert.equal(planner.observe({ ...hidden, capture_s: 8 }).pickup_heading, undefined);
 });
+
+test('a plan stuck against a BUMP backs off, squares up and tries again, the other way round second time', () => {
+  const planner = new DrivePlanner({ feed: true, analog: true });
+  const speed = cfg.drive.maxSpeed;
+  const push = () => ({ vx: .9 * speed, vz: 0, omega: 0, intake: true, shoot: false });
+  const x = Field.hubCenter(BLUE).x - .75, z = 1.52;
+  assert.equal(planner.recoverStall(x, z, 0, 0, push(), false, speed), null, 'moving: nothing to recover');
+  assert.equal(planner.recoverStall(-6.0, z, 0, 0, push(), true, speed), null, 'stalled in the open: not a crossing');
+  const back = planner.recoverStall(x, z, .3, 1, push(), true, speed);
+  assert.equal(back.reason, 'stall_backoff_1');
+  assert.ok(back.goal.vx < 0 && back.goal.intake === false, 'backs away from the BUMP');
+  assert.ok(back.goal.omega < 0, 'squares up to the BUMP');
+  const again = planner.recoverStall(x - .3, z, 0, 1.6, push(), false, speed);
+  assert.equal(again.reason, 'stall_reapproach');
+  assert.ok(again.goal.vx >= .85 * speed);
+  assert.equal(planner.recoverStall(x, z, 0, 3.0, push(), false, speed), null, 'hands back after the run-up');
+  const second = planner.recoverStall(x, z, 0, 3.2, push(), true, speed);
+  assert.equal(second.reason, 'stall_backoff_2');
+  assert.ok(Math.abs(second.goal.omega) > 2, 'turns round to cross the other way');
+});
+
+test('a TRENCH entry lines up on the lane and squares up before the opening', () => {
+  const planner = new DrivePlanner({ feed: true, analog: true });
+  const speed = cfg.drive.maxSpeed;
+  const goal = { vx: .8 * speed, vz: 0, omega: 0 };
+  const early = planner.funnelIntoTrench(-5.0, 3.1, .2, goal, speed);
+  assert.equal(early.reason, 'trench_funnel');
+  assert.ok(early.goal.vz > .5, 'slides over to the lane centre');
+  assert.ok(early.goal.omega < 0, 'turns square to the TRENCH');
+  assert.ok(early.goal.vx < .5 * goal.vx, 'slows while off the lane');
+  const lined = planner.funnelIntoTrench(-5.0, 3.38, 0, goal, speed);
+  assert.equal(lined.goal.vx, undefined, 'lined up: full speed');
+  const entering = planner.funnelIntoTrench(-4.3, 3.2, 0, goal, speed);
+  assert.equal(entering.goal.vx, undefined, 'already entering: no braking in the mouth');
+  assert.equal(planner.funnelIntoTrench(-5.0, 3.1, 0, { ...goal, vx: -goal.vx }, speed), null, 'driving away');
+  assert.equal(planner.funnelIntoTrench(-6.5, 1.0, 0, goal, speed), null, 'nowhere near a TRENCH');
+});

@@ -601,6 +601,26 @@ def score_problem(score, source, start_pose, log_path):
     return None
 
 
+def logged_periods(outcome, log_path):
+    """Points per period: the results screen's breakdown, or the HUD score's rises in the match log.
+
+    The results panel was missed in 14 of the first 17 unattended matches, which left the trainer
+    aiming its mutations from 3 matches. The HUD score is in every frame, so it fills the gap.
+    """
+    personal = (outcome or {}).get('personal_score') or {}
+    if personal.get('fuel_by_period'):
+        return dict(personal['fuel_by_period']), 'personal breakdown'
+    path = Path(log_path)
+    path = path if path.is_absolute() else ROOT / path
+    if not path.exists():
+        return None, None
+    frames, result = frames_and_result(path)
+    points, source = period_points(frames, result)
+    if not points:
+        return None, None
+    return {period: points.get(period, 0) for period in PERIOD_SECONDS}, source
+
+
 def record_live(candidate, outcome, log_path, reference):
     fm_valid = outcome.get('reason') == 'match_end'
     score, source = live_score(outcome)
@@ -608,12 +628,13 @@ def record_live(candidate, outcome, log_path, reference):
     problem = score_problem(score, source, outcome.get('start_pose'), log_path.relative_to(ROOT)) if fm_valid else None
     if problem:
         print(f'  Not counting {score} ({source}): {problem}.', file=sys.stderr)
+    periods, period_source = logged_periods(outcome, log_path) if fm_valid else (None, None)
     row = {'time': datetime.now().isoformat(timespec='seconds'), 'kind': 'live', 'candidate': candidate,
            'code': worktree_info() if candidate['commit'] == 'WORKTREE' else {'commit': candidate['commit']},
            'valid': bool(fm_valid and score is not None and not problem), 'reason': problem or outcome.get('reason'),
            'score': score,
            'score_source': source, 'alliance_total': (outcome.get('final_score') or {}).get('blue'),
-           'fuel_by_period': personal.get('fuel_by_period'), 'log': str(log_path.relative_to(ROOT)),
+           'fuel_by_period': periods, 'period_source': period_source, 'log': str(log_path.relative_to(ROOT)),
            'start_pose': outcome.get('start_pose'), 'observed_match_s': outcome.get('observed_match_s')}
     append_history(row)
     return row
@@ -897,7 +918,7 @@ def cmd_parity(args):
 def cmd_revalidate(args):
     """Re-check every recorded live score with the current rules and rewrite the history."""
     rows = read_history()
-    changed = 0
+    changed = filled = 0
     for row in rows:
         if row.get('kind') != 'live' or not row.get('valid'):
             continue
@@ -906,10 +927,16 @@ def cmd_revalidate(args):
             print(f'  {row["time"]}  {row["candidate"]["name"]}: {row["score"]} ({row["score_source"]}) -> {problem}')
             row['valid'], row['reason'] = False, problem
             changed += 1
-    if changed:
+        elif not row.get('fuel_by_period') and row.get('log'):
+            periods, source = logged_periods(None, row['log'])
+            if periods:
+                row['fuel_by_period'], row['period_source'] = periods, source
+                filled += 1
+    if changed or filled:
         shutil.copyfile(HISTORY_FILE, HISTORY_FILE.with_suffix('.jsonl.bak'))
         HISTORY_FILE.write_text(''.join(json.dumps(row) + '\n' for row in rows), encoding='utf-8')
-        print(f'Marked {changed} scores invalid. The old history is in {HISTORY_FILE.with_suffix(".jsonl.bak").name}.')
+        print(f'Marked {changed} scores invalid and added points per period to {filled} matches from their logs. '
+              f'The old history is in {HISTORY_FILE.with_suffix(".jsonl.bak").name}.')
     else:
         print('Every recorded live score passes the current checks.')
     champion = load_json(CHAMPION_FILE, None)

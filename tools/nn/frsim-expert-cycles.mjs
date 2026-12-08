@@ -107,7 +107,7 @@ export class ExpertCycles {
     this.speed = this.params.speed_mps ?? speed;
     this.route = route;
     this.poseAt = time => expertPose(time, this.route);
-    this.guard = new DrivePlanner({ feed: true, analog: true,
+    this.guard = new DrivePlanner({ feed: true, analog: true, crossings: this.params.smooth_crossings,
       ...(route.live_cycles ? { headingBudget: .52, headingTurnRate: gamepadTurnRate } : {}) });
     this.clock = null;
     this.startedOnRoute = null;
@@ -205,6 +205,37 @@ export class ExpertCycles {
   }
 
   command(robot, model, input) {
+    const control = this.chooseControl(robot, model, input);
+    return this.params.smooth_crossings ? this.steady(robot, input, control) : control;
+  }
+
+  /**
+   * Every command, whichever part of the controller made it, passes the drive planner's crossing
+   * checks last: back off and try again when pushing into a BUMP or TRENCH without moving, and line
+   * up on a TRENCH lane before the opening. Live, the AUTO return pushed at a BUMP edge for 5 s and
+   * route rejoins entered TRENCHES off centre, because nothing after the plan looked at progress.
+   */
+  steady(robot, input, control) {
+    const executed = control?.executed;
+    const { x, z } = robot.pos;
+    if (!executed || !Number.isFinite(x) || !Number.isFinite(z)
+        || control.reasons?.some(reason => reason === 'trench_funnel' || reason.startsWith('stall_')
+          || reason === 'expert_trench_exit')) return control;
+    const guard = this.guard, time = input.capture_s, speed = robot.cfg.drive.maxSpeed;
+    const yaw = Number.isFinite(input.yaw_rad) ? robot.yaw : NaN;
+    const stalled = guard.stalled(x, z, time, Math.hypot(executed.vx, executed.vz) > .36);
+    const goal = { ...executed };
+    const guided = guard.recoverStall(x, z, yaw, time, goal, stalled, speed) ?? guard.funnelIntoTrench(x, z, yaw, goal, speed);
+    if (!guided) return control;
+    Object.assign(goal, guided.goal);
+    const ctl = keyboardCommand(robot, goal, input, { analog: true, keyboardTurnRate: gamepadTurnRate });
+    ctl.reasons.unshift(guided.reason, ...control.reasons);
+    ctl.solo_plan = control.solo_plan ?? null;
+    guard.previous = ctl.executed;
+    return gamepadControl(ctl, input, robot, this.speed);
+  }
+
+  chooseControl(robot, model, input) {
     if (this.adaptivePilot) return this.adaptivePilot.command(robot, model, input);
     let control = this.routeCommand(robot, model, input);
     if (this.decisions && this.startedOnRoute) {

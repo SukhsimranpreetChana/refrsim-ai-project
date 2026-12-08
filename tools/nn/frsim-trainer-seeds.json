@@ -2,6 +2,16 @@
   "about": "Challengers the trainer tries before random mutations, in order. Each is a set of frsim-params.mjs overrides on the current code. Add your own ideas here.",
   "seeds": [
     {
+      "name": "field-play-eager-smooth",
+      "params": {
+        "field_play": true,
+        "play_margin": 3,
+        "play_trip_min_fuel": 7,
+        "smooth_crossings": true
+      },
+      "why": "The champion's settings with smoother crossings. In the 20-match batch the robot pushed at a BUMP edge for up to 5 s and backed out of off-centre TRENCH entries 87 times; this backs off and retries square, and lines up on the TRENCH lane before the opening. Simulator 615 vs 608 over 8 paired seeds."
+    },
+    {
       "name": "field-play",
       "params": {
         "field_play": true

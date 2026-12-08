@@ -9,6 +9,9 @@ from frsim_space_test import KEY_LABELS, KEY_UP, PLAYING_PHASES
 
 KEY_CODES = {label: code for code, label in KEY_LABELS.items()}
 CONTROL_AGE = .42
+# After the camera flips, a robot still without a pose turns in place to bring field tags into view.
+TAG_SEARCH_AFTER = 2.6
+TAG_SEARCH_TURN = .5
 TURN_BURST_MIN = .064
 PAD_REFRESH = .14
 
@@ -243,12 +246,24 @@ class MatchDrive:
             if self.lost_at is None:
                 self.lost_at = now
             flip_delay = .52 if self.solo_feed else .85
-            if (row['position_x_m'] is None and now - self.lost_at >= flip_delay
-                    and now - self.last_flip >= 1.35 and self.flips < 2):
+            lost = row['position_x_m'] is None
+            if lost and now - self.lost_at >= flip_delay and now - self.last_flip >= 1.35 and self.flips < 2:
                 if self.lease.set(['v'], captured, duration=.08):
                     self.flips += 1
                     self.last_flip = now
                     events.append('camera_flip_for_tags')
+            elif lost and now - self.lost_at >= TAG_SEARCH_AFTER and now - captured <= CONTROL_AGE:
+                # Waiting in place never brings a tag back: one match lost its pose at midfield in
+                # shift 3 and stood still for 55 s. Turning sweeps the chase camera across the field.
+                if self.use_gamepad:
+                    pad = {'right': 0., 'forward': 0., 'turn': TAG_SEARCH_TURN,
+                           'intake': False, 'score': False, 'outtake': False}
+                    turning = self.lease.set([], captured, gamepad=pad)
+                else:
+                    turning = self.lease.set(['j'], captured, pulse=CONTROL_AGE)
+                if turning:
+                    events.append('turn_to_find_tags')
+                return {'source': 'guard', 'reason': 'searching_for_tags', 'events': events}
             return {'source': 'guard', 'reason': 'waiting_for_fresh_pose', 'events': events}
 
         if self.lost_at is not None:

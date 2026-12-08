@@ -67,6 +67,8 @@ export const PARAMS = {
     help: 'How many more FUEL a dark-shift pile must hold than the route is about to drive through.' },
 
   // Decision-led lit windows (FieldPlay in frsim-decisions.mjs).
+  smooth_crossings: { default: false, kind: 'bool',
+    help: 'Back off and retry when pushing into a BUMP or TRENCH without moving, and line up on a TRENCH lane before the opening.' },
   field_play: { default: false, kind: 'bool',
     help: 'In lit windows, leave the route whenever what the camera sees beats what the route is about to do: zone sweeps, short trips to the HUB outflow, early returns with a full hopper.' },
   play_min_fuel: { default: 6, min: 3, max: 20, kind: 'int', requires: 'field_play',
@@ -87,6 +89,10 @@ export const PARAMS = {
     help: 'Hopper reading at which a trip turns around and comes home.' },
   play_handback_s: { default: 2.0, min: 0, max: 6.0, kind: 'float', requires: 'field_play',
     help: 'Seconds before a lit window that precedes a dark one when the route takes back over.' },
+  play_trip_far_x: { default: 2.0, min: -1.0, max: 4.0, kind: 'float', requires: 'field_play',
+    help: 'Farthest field x a trip goes for a pile (the centre line is 0). Farther piles cost more travel.' },
+  play_trip_sweep_m: { default: 1.8, min: 1.0, max: 3.0, kind: 'float', requires: 'field_play',
+    help: 'Length of the pass through a pile on a trip, in meters.' },
 };
 
 export function defaultParams() {

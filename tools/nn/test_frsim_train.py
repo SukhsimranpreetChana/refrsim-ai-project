@@ -249,6 +249,21 @@ class Analysis(TestCase):
         self.assertGreater(leak['parked_empty_while_lit_s'], 10)
         self.assertGreater(leak['lit_without_points_s'], 10)
 
+    def test_periods_come_from_the_breakdown_or_else_the_logged_hud(self):
+        breakdown = {'personal_score': {'fuel_by_period': {'auto': 70, 'endgame': 150}}}
+        self.assertEqual(train.logged_periods(breakdown, 'missing.jsonl'), ({'auto': 70, 'endgame': 150}, 'personal breakdown'))
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        log = Path(folder.name) / 'match.jsonl'
+        log.write_text(''.join(json.dumps({'type': 'frame', 'observation': {'phase': phase, 'scores': {'blue': score}}}) + chr(10)
+                               for phase, score in [('auto', 0), ('auto', 60), ('shift2', 200), ('endgame', 330)]),
+                       encoding='utf-8')
+        periods, source = train.logged_periods({}, log)
+        self.assertEqual(source, 'HUD score changes')
+        self.assertEqual((periods['auto'], periods['shift2'], periods['endgame'], periods['shift4']), (60, 140, 130, 0))
+        self.assertEqual(set(periods), set(train.PERIOD_SECONDS))
+        self.assertEqual(train.logged_periods({}, Path(folder.name) / 'gone.jsonl'), (None, None))
+
 
 
 class ScoreValidation(TestCase):

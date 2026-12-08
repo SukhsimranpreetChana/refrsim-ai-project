@@ -13,8 +13,9 @@
 //   field play   Decision-led lit windows. Every 0.3 s the robot compares what the camera sees
 //                with what the route is about to do, and takes over only when it clearly does
 //                better: sweep a reachable pile holding more FUEL than the route will pass,
-//                make a short trip over the line to the HUB outflow when the hopper is empty and
-//                the route has nothing ahead, bring a full hopper home from a trip, and empty
+//                travel to the best pile past the line (out to play_trip_far_x) when the hopper
+//                is empty, the route has nothing ahead and there is time to bring it home and
+//                shoot it, bring a full hopper home from a trip, and empty
 //                the hopper before the route sets off. The route's long trips to the middle of
 //                the field (50-75 FUEL each) and its wall sweeps through its own stockpile are
 //                hard to beat, so it keeps those. AUTO, the transition and dark shifts stay on it.
@@ -27,7 +28,6 @@ import { homeSpot } from './frsim-recirc.mjs';
 import { intakeReaches, scoringWindow, sweepCandidates } from './frsim-solo-planner.mjs';
 
 const line = Field.allianceLineX(BLUE);
-const hubX = Field.hubCenter(BLUE).x;
 const clamp = (value, low, high) => Math.max(low, Math.min(high, value));
 const angleError = (a, b) => Math.atan2(Math.sin(a - b), Math.cos(a - b));
 const distance = (a, b) => Math.hypot(a.x - b.x, a.z - b.z);
@@ -37,6 +37,13 @@ const zonePhases = new Set(['transition', 'shift2', 'shift4', 'endgame']);
 // The transition stays on the route: its timing sets up the route's whole first dark shift.
 const playPhases = new Set(['shift1', 'shift2', 'shift3', 'shift4', 'endgame']);
 const EMPTY_RATE = .15;
+// How far back the field-play hopper reading looks to reject one-frame spikes (about 3 frames at 6 fps).
+const FILL_WINDOW_S = .55;
+// A trip passes through its pile at intake speed; 4414's shooter empties about 12 FUEL a second.
+const TRIP_SWEEP_SPEED = 1.9;
+// Speeding up, slowing down and crossing a BUMP each way: in the simulator a 4 m trip leg took 2.2 s, not 1.3 s.
+const TRIP_CROSSING_S = .45;
+const SHOT_RATE = 12;
 
 function steer(robot, target, speed, input, nav) {
   const { x, z } = robot.pos;
@@ -93,10 +100,19 @@ export class FieldPlay {
     // that is a hidden hopper, not an empty one: trust the last reading, drained at that rate.
     const drained = this.fill == null ? null : Math.max(0, this.fill - EMPTY_RATE * age);
     if (Number.isFinite(raw)) {
-      if (drained == null || age > 3 || raw >= drained - .05) {
-        this.fill = raw;
+      const hidden = drained != null && age <= 3 && raw < drained - .05;
+      if (hidden) return drained;
+      // Live, about one frame in eleven jumps by 0.3 or more and back. A single high frame on an
+      // empty hopper used to read as full for seconds and send the robot home with nothing.
+      // The lower median of the last FILL_WINDOW_S only rises once two frames agree.
+      this.reads = (this.reads ?? []).filter(([at]) => now - at <= FILL_WINDOW_S);
+      this.reads.push([now, raw]);
+      const sorted = this.reads.map(([, value]) => value).sort((a, b) => a - b);
+      const steady = sorted[Math.floor((sorted.length - 1) / 2)];
+      if (drained == null || age > 3 || steady >= drained - .05) {
+        this.fill = steady;
         this.fillAt = now;
-        return raw;
+        return steady;
       }
       return drained;
     }
@@ -212,20 +228,24 @@ export class FieldPlay {
     return best;
   }
 
-  bestTrip(robot, input, fuel, { left, leaveIn }) {
+  bestTrip(robot, input, fuel, { left, leaveIn, fill }) {
     const p = this.params;
+    const capacity = robot.cfg?.storage?.capacity ?? 88;
+    const room = Number.isFinite(fill) ? Math.max(8, (1 - fill) * capacity) : capacity;
     let best = null;
-    // Past the line, but short of the far side of our HUB, where the outflow lands.
-    for (const candidate of sweepCandidates(robot, { ...input, fuel }, fieldNavigation(true), false, line + .25,
-      hubX + p.play_reach_m, false, { maxRun: p.play_reach_m, reachable: intakeReaches })) {
-      if (candidate.fuel < p.play_trip_min_fuel || !this.fresh(candidate)) continue;
-      const outbound = distance(robot.pos, candidate) / (.80 * this.speed);
-      const back = distance(candidate, homeSpot({ pos: candidate })) / (.75 * this.speed);
-      // Out, back over the BUMP, and still time to shoot most of the load, all before the route leaves.
-      if (outbound + back + 1.8 > Math.min(left, leaveIn)) continue;
-      const value = candidate.fuel / (outbound + back + 1.1);
+    // Any pile from just past the line out to play_trip_far_x. Live, the robot ignored 30-50 FUEL
+    // piles 5-7 m away (trips only looked within 4 m) and sat empty for 21 s of each End Game.
+    for (const pile of pileTrips(robot, fuel, line + .25, p.play_trip_far_x, p.play_trip_sweep_m)) {
+      if (pile.fuel < p.play_trip_min_fuel || !this.fresh(pile)) continue;
+      const collected = Math.min(pile.fuel, room);
+      const outbound = pile.path / (.80 * this.speed) + TRIP_CROSSING_S;
+      const sweep = p.play_trip_sweep_m / TRIP_SWEEP_SPEED;
+      const back = pile.home / (.75 * this.speed) + TRIP_CROSSING_S;
+      // Out, through the pile, back over the BUMP, and still time to shoot, all before the window closes.
+      if (outbound + sweep + back + 1.2 > Math.min(left, leaveIn)) continue;
+      const value = collected / (outbound + sweep + back + Math.min(collected / SHOT_RATE, 3));
       if (!best || value > best.value) {
-        best = { kind: 'trip', target: candidate, value, until: input.capture_s + outbound + 1.2 };
+        best = { kind: 'trip', target: pile, value, until: input.capture_s + outbound + sweep + 1.0 };
       }
     }
     return best;
@@ -241,13 +261,69 @@ export class FieldPlay {
       return { ...plan, command: { ...idle, ...steer(robot, task.target, .92 * this.speed, input, fieldNavigation(false)),
         omega: face(robot, input, Math.PI), intake: true, shoot: inside } };
     }
-    const near = distance(robot.pos, task.target.pickup ?? task.target) < (task.kind === 'trip' ? 1.1 : .9);
-    const speed = task.kind === 'trip' ? (near ? 1.9 : .86 * this.speed)
-      : near ? Math.min(p.play_sweep_speed, 1.6) : p.play_sweep_speed;
-    const nav = fieldNavigation(task.kind === 'trip' || input.trench_open === true);
+    if (task.kind === 'trip') {
+      // Reach the near edge of the pile first, then pass straight through it at intake speed.
+      const pickup = task.target.pickup;
+      if (pickup && !task.sweeping && distance(robot.pos, pickup) < .45) task.sweeping = true;
+      const goal = pickup && !task.sweeping ? pickup : task.target;
+      const speed = task.sweeping ? TRIP_SWEEP_SPEED : .86 * this.speed;
+      return { ...plan, kind: task.sweeping ? 'play_trip_sweep' : 'play_trip',
+        command: { ...idle, ...steer(robot, goal, speed, input, fieldNavigation(true)),
+          omega: face(robot, input, task.target.face), intake: true, shoot: inside } };
+    }
+    const near = distance(robot.pos, task.target.pickup ?? task.target) < .9;
+    const speed = near ? Math.min(p.play_sweep_speed, 1.6) : p.play_sweep_speed;
+    const nav = fieldNavigation(input.trench_open === true);
     return { ...plan, command: { ...idle, ...steer(robot, task.target, speed, input, nav),
       omega: face(robot, input, task.target.face), intake: true, shoot: inside } };
   }
+}
+
+/**
+ * Piles worth a trip between minX and maxX. Each is a pass of sweepLength meters through the
+ * pile's centre, lined up with the way the robot arrives, with the FUEL the intake would reach on
+ * that pass and the path lengths out (from the robot) and home (from the end of the pass).
+ */
+export function pileTrips(robot, fuel, minX, maxX, sweepLength) {
+  const nav = fieldNavigation(true), home = fieldNavigation(false);
+  const cells = new Map();
+  for (const [bx, bz] of fuel) {
+    if (bx < minX || bx > maxX) continue;
+    const key = `${Math.floor(bx / .72)},${Math.floor(bz / .72)}`;
+    const cell = cells.get(key) ?? { x: 0, z: 0, count: 0 };
+    cell.x += bx;
+    cell.z += bz;
+    cell.count++;
+    cells.set(key, cell);
+  }
+  const centres = [...cells.values()].filter(cell => cell.count >= 3)
+    .map(cell => ({ x: cell.x / cell.count, z: cell.z / cell.count }))
+    .map(c => ({ ...c, near: fuel.filter(([bx, bz]) => Math.hypot(bx - c.x, bz - c.z) <= 1.0).length }))
+    .sort((a, b) => b.near - a.near);
+  const piles = [];
+  for (const centre of centres) {
+    // Neighbouring cells of one pile give one trip, not several.
+    if (piles.length >= 6 || piles.some(pile => distance(pile.centre, centre) < 1.2)) continue;
+    const d = distance(robot.pos, centre);
+    if (d < .8) continue;
+    const ux = (centre.x - robot.pos.x) / d, uz = (centre.z - robot.pos.z) / d;
+    const half = sweepLength / 2;
+    const pickup = { x: centre.x - half * ux, z: clamp(centre.z - half * uz, -3.49, 3.49) };
+    const end = { x: clamp(centre.x + half * ux, minX, maxX + .5), z: clamp(centre.z + half * uz, -3.49, 3.49) };
+    if (!nav.free(pickup.x, pickup.z) || !nav.free(end.x, end.z)) continue;
+    let count = 0;
+    for (const [bx, bz] of fuel) {
+      const along = (bx - pickup.x) * ux + (bz - pickup.z) * uz;
+      const cross = (bz - pickup.z) * ux - (bx - pickup.x) * uz;
+      if (along >= -.2 && along <= sweepLength + .2 && Math.abs(cross) <= .53 && intakeReaches(bx, bz, ux, uz)) count++;
+    }
+    const path = nav.distance(robot.pos.x, robot.pos.z, pickup.x, pickup.z);
+    const spot = homeSpot({ pos: end });
+    const back = home.distance(end.x, end.z, spot.x, spot.z);
+    if (!Number.isFinite(path) || !Number.isFinite(back)) continue;
+    piles.push({ ...end, centre, pickup, face: Math.atan2(-uz, ux), fuel: count, path, home: back });
+  }
+  return piles;
 }
 
 /**

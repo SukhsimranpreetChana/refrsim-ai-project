@@ -9,7 +9,14 @@ const wallX = [BLUE, RED].map(side => Field.hubCenter(side).x);
 const bumpZ = HUB.size / 2 + BUMP.width / 2;
 const span = TRENCH.depth / 2 + .43 + .23;
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const wrap = angle => Math.atan2(Math.sin(angle), Math.cos(angle));
 const keyboardTurnRate = 4.8;
+// Live, the robot pushed at full stick against a BUMP edge for 5 s, and entered TRENCHES 0.1-0.2 m
+// off centre, ground on the skirt and backed out (87 times in 20 matches). 4414 is 0.98 m wide over
+// its bumpers and the opening 1.28 m, so it has ~0.15 m a side and must be within ~6 degrees of square.
+const STALL_BACKOFF_S = .5;
+const STALL_HOLD_S = 1.3;
+const FUNNEL_REACH = 1.1;
 export const FRSIM_HEADING_TURN_RATE = 1.8;
 export const DEFAULT_HEADING_BUDGET = .92;
 
@@ -179,8 +186,9 @@ function clearOfBlockage(x, z, proposal, input, nav) {
 export class DrivePlanner {
   constructor({ analog = false, solo = false, feed = false, soloPlanner = null,
     headingBudget = DEFAULT_HEADING_BUDGET, headingTurnRate = FRSIM_HEADING_TURN_RATE,
-    analogTurnRate } = {}) {
+    analogTurnRate, crossings = false } = {}) {
     this.analog = analog;
+    this.crossings = crossings;
     this.solo = soloPlanner ?? (solo || feed ? new SoloPlanner({ feed }) : null);
     this.load = new HopperMemory();
     this.previous = null;
@@ -189,6 +197,8 @@ export class DrivePlanner {
     this.progress = null;
     this.blocked = new Map();
     this.bumpRetry = null;
+    this.recovery = null;
+    this.stallTries = [];
     this.trenchApproach = new Map();
     this.lastTime = null;
     this.volley = null;
@@ -233,7 +243,7 @@ export class DrivePlanner {
     const dt = clamp(gap, 0, .28);
     this.lastTime = time;
     if (this.solo?.feed && gap > .70) {
-      this.crossing = this.progress = this.unstick = this.previous = null;
+      this.crossing = this.progress = this.unstick = this.previous = this.recovery = null;
       if (gap > 1.5) this.bumpRetry = null;
     }
     input = this.estimateHeading(input, time);
@@ -251,6 +261,55 @@ export class DrivePlanner {
     }
     this.progress.seen = time;
     return wantsMove && time - this.progress.since >= .72;
+  }
+
+  /**
+   * Any plan pushing into a BUMP or TRENCH without moving backs off, squares up and tries again
+   * with a run-up. Every second attempt crosses the other way round, in case the chassis is what
+   * catches. The drive planner's own bump crossings and trench exits keep their recovery.
+   */
+  recoverStall(x, z, yaw, time, goal, stalled, speed) {
+    const r = this.recovery;
+    if (r && (time >= r.until || (x - r.gate) * r.away < -span)) this.recovery = null;
+    if (!this.recovery) {
+      if (!stalled || this.crossing || !Number.isFinite(yaw)) return null;
+      const gate = wallX.find(g => Math.abs(x - g) <= span + .25);
+      if (gate == null || Math.abs(z) < HUB.size / 2 + .08) return null;
+      if (!((gate - x) * goal.vx > 0) || Math.abs(goal.vx) < .45 * speed) return null;
+      const tries = this.stallTries.filter(t => t.gate === gate && time - t.at < 8);
+      this.stallTries = [...tries, { gate, at: time }];
+      const square = Math.abs(wrap(yaw)) < Math.PI / 2 ? 0 : Math.PI;
+      const trench = nearTrench(x, z, FUNNEL_REACH);
+      this.recovery = { gate, away: Math.sign(x - gate) || -Math.sign(goal.vx), toward: Math.sign(goal.vx),
+        lane: trench ? trench.z : z, heading: tries.length % 2 ? square + Math.PI : square,
+        backUntil: time + STALL_BACKOFF_S, until: time + STALL_BACKOFF_S + STALL_HOLD_S, attempt: tries.length + 1 };
+      this.progress = null;
+    }
+    const rec = this.recovery;
+    const omega = clamp(3.2 * wrap(rec.heading - yaw), -2.8, 2.8);
+    const vz = clamp(2.4 * (rec.lane - z), -.9, .9);
+    if (time < rec.backUntil) {
+      return { reason: `stall_backoff_${rec.attempt}`, goal: { vx: rec.away * .62 * speed, vz, omega,
+        intake: false, shoot: false, pass: false, outtake: false } };
+    }
+    // Re-approach square to the obstacle at speed: the plan keeps its intake and shooting.
+    return { reason: 'stall_reapproach', goal: { vx: rec.toward * Math.max(Math.abs(goal.vx), .85 * speed), vz, omega } };
+  }
+
+  /** Line up on a TRENCH lane, square to it, before the chassis reaches the opening. */
+  funnelIntoTrench(x, z, yaw, goal, speed) {
+    const opening = nearTrench(x, z, FUNNEL_REACH);
+    if (!opening || !((opening.x - x) * goal.vx > 0) || Math.abs(goal.vx) < .3 * speed) return null;
+    const offset = opening.z - z;
+    const outside = Math.abs(x - opening.x) - opening.hx;
+    const square = Number.isFinite(yaw) ? (Math.abs(wrap(yaw)) < Math.PI / 2 ? 0 : Math.PI) : null;
+    const skew = square == null ? 0 : wrap(square - yaw);
+    const out = { vz: clamp(2.6 * offset, -1.2, 1.2) };
+    if (square != null && Math.abs(skew) > .04) out.omega = clamp(3.2 * skew, -2.8, 2.8);
+    // The front bumper (about 0.40 m ahead of the centre) is still short of the opening and the
+    // chassis is off the lane or skewed: slow down until lined up. Once it is entering, hold the lane.
+    if (outside > .40 && outside < .95 && (Math.abs(offset) > .10 || Math.abs(skew) > .12)) out.vx = goal.vx * .35;
+    return { reason: 'trench_funnel', goal: out };
   }
 
   finishVolley(robot, proposal, input, nav) {
@@ -393,6 +452,14 @@ export class DrivePlanner {
         }
       }
       input = { ...input, trench_open: clear };
+    }
+    if (this.crossings && !this.escape) {
+      const recovery = this.recoverStall(x, z, robot.yaw, time, goal, stalled, speed);
+      const guided = recovery ?? this.funnelIntoTrench(x, z, robot.yaw, goal, speed);
+      if (guided) {
+        Object.assign(goal, guided.goal);
+        reasons.push(guided.reason);
+      }
     }
     const options = { escape: this.escape?.side, analog: this.analog,
       feed: soloPlan?.kind === 'feed_stockpile', keepHome, scoreTiming,

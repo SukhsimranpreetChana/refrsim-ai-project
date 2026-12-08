@@ -29,7 +29,7 @@ The trainer changes this:
 3. A challenger is promoted only after at least `--confirm` matches (3 by default) with an average at least `--margin` (25) FUEL above the champion, and a gain clearly larger than the match-to-match noise. A challenger that falls clearly behind is dropped early.
 4. The champion is re-run every few matches, so a lucky early score can't set an unreachable bar.
 
-The current champion is `current-code-defaults` at `28ef57d`: the expert route with default settings. It averages **518** over 3 live trainer matches. `parity` confirms that today's code with default settings makes the same 942 of 942 decisions as the champion on the 549 log.
+The current champion is `field-play-eager` at `eaa18e0`: the expert route with field play on (`field_play`, `play_margin` 3, `play_trip_min_fuel` 7). It was promoted on 2026-12-08 at **558** over 5 live matches. With the champion's own settings, `parity` shows today's code makes the same decision on 932 of the 549 log's 942 frames. The 10 that differ are in the last two seconds of End Game, where field play now waits for two agreeing hopper readings.
 
 ## The 2921-point scores were misreads
 
@@ -55,8 +55,9 @@ The live driver replays a 1,251-FUEL expert route by match time. At 70 s it driv
 
 | Setting | What it does | Main knobs |
 |---|---|---|
-| `field_play` | The decision-led driver for lit windows. Every 0.3 s it compares what the camera sees with what the route is about to do, and takes over only when it clearly does better. It sweeps a pile holding more FUEL than the route will pass in the next 4 s, makes a short trip to the HUB outflow when the hopper is empty and the route has nothing ahead, brings a full hopper home from a trip, and empties the hopper before the route sets off. AUTO, the transition and the dark shifts stay on the route. | `play_margin` 6, `play_horizon_s` 4, `play_min_fuel` 6, `play_trip_min_fuel` 10, `play_reach_m` 4, `play_sweep_speed` 1.0, `play_trip_fill` 0.2, `play_full_fill` 0.75, `play_handback_s` 2 |
+| `field_play` | The decision-led driver for lit windows. Every 0.3 s it compares what the camera sees with what the route is about to do, and takes over only when it clearly does better. It sweeps a pile holding more FUEL than the route will pass in the next 4 s, travels to the best pile between the alliance line and 2 m past the centre line when the hopper is empty and the route has nothing ahead (if it can get back and shoot before the window closes), brings a full hopper home from a trip, and empties the hopper before the route sets off. AUTO, the transition and the dark shifts stay on the route. | `play_margin` 6, `play_horizon_s` 4, `play_min_fuel` 6, `play_trip_min_fuel` 10, `play_reach_m` 4, `play_sweep_speed` 1.0, `play_trip_fill` 0.2, `play_full_fill` 0.75, `play_handback_s` 2, `play_trip_far_x` 2.0, `play_trip_sweep_m` 1.8 |
 | `zone_sweep` | During a lit window inside the alliance zone, it sweeps the biggest pile within reach if the route won't pass it in the next few seconds. It chains sweeps to clear one side of the zone and keeps shooting while it drives. It only leaves the route if it can be back before the route heads out. | `zone_min_fuel` 8, `zone_margin` 6, `zone_reach_m` 3.2, `zone_speed` 0.9, `zone_horizon_s` 4, `zone_hold` |
+| `smooth_crossings` | Whatever made the command, if it pushes into a BUMP or TRENCH without moving for 0.7 s, the robot backs off for 0.5 s, squares up and drives at it again; every second try it turns round first. Within 1.1 m of a TRENCH it slides onto the lane centre and squares up, slowing only while its front bumper is still short of the opening. | none |
 | `full_return` | When the hopper is full during a lit window outside the zone, it comes home early, empties the hopper, then rejoins the route. It skips this if the route is already heading home or the window will close first. | `full_fill` 0.82 |
 
 Two things the first live `full_return` match (398) taught, now built into every decision:
@@ -98,6 +99,28 @@ To see what a controller does step by step in the simulator, set `FRSIM_TRACE` t
 | End Game (30 s) | **43** | 280 | 303 |
 
 End Game is the largest gap. In the 549 match the robot spent 16 s parked with an empty hopper while the HUB was lit, and 37 s lit without scoring. Scored FUEL leaves the HUB on the neutral-zone side, so a pile builds up just past the alliance line. The new **recirculation** behaviour (`frsim-recirc.mjs`) collects that outflow and brings it back over a BUMP whenever the route stalls during a lit window. It is off in the champion and is the first set of challengers to try.
+
+## What the 20-match batch showed (2026-12-08)
+
+19 of 20 matches were valid. `field-play-eager` averaged 552 over 6 and `field-play` 546 over 8, and `field-play-eager` was promoted. Per period, from the HUD score changes in each log:
+
+| Period | Batch average | Plan for 1,000 | Expert replay |
+|---|---|---|---|
+| AUTO | 54 | 120 | 155 |
+| Transition | 34 | 50 | 53 |
+| Shifts 1 and 3 | 1, 0 | 25, 25 | 60, 56 |
+| Shifts 2 and 4 | 213, 151 | 250, 250 | 309, 306 |
+| End Game | **71** | 280 | 303 |
+
+The logs showed where the points went, and each cause now has a fix:
+
+- **Empty in End Game.** The robot was empty for 11.6 of End Game's 30 lit seconds, while piles of 30 to 50 FUEL lay 5 to 7 m away. Field play only looked for piles within 4 m. Its trips now cover everything from the alliance line to `play_trip_far_x` (2 m past the centre line). Each trip drives to the near edge of a pile, passes through it at intake speed, and is only taken if the robot can get home and shoot before the window closes.
+- **Flip-flopping on one bad hopper reading.** A single frame reading 0.8 sent an empty robot home. Field play now uses the median of the last half second of readings.
+- **Stuck at a BUMP or TRENCH.** Plans pushed at a BUMP edge for up to 5 s, and TRENCH entries 0.1 to 0.2 m off centre ended in 87 turn-backs. With `smooth_crossings` on, any command that pushes into a crossing without moving backs off, squares up and tries again (turned round on every second try). TRENCH approaches also line up on the lane before the opening. This is off in the champion, and the `field-play-eager-smooth` seed tries it first.
+- **Standing still with no pose.** One match lost its pose at midfield and stood for 55 s. After the two camera flips, the driver now turns in place until a tag comes back into view.
+- **Missing period breakdowns.** Most matches never showed the results screen's breakdown. The trainer now falls back to the HUD score changes in the match log, and `revalidate` fills in older rows.
+
+On the simulator's 8 paired seeds, the champion's settings score 599 on today's code and 619 with `smooth_crossings` (614 for the champion's own commit). The seeds vary by about ±50, so live matches decide.
 
 ## Before the first run
 
@@ -154,10 +177,14 @@ python tools/nn/frsim-train.py sim --rounds 5 --workers 8
 python tools/nn/frsim-train.py analyze runs/frsim-4414-stockpile-live.jsonl
 ```
 
-**Check that a code change didn't alter the champion.** This replays a recorded match through the champion commit and the current code, and reports how many decisions differ. With default settings, the result should be 100%.
+**Check that a code change didn't alter the champion.** This replays a recorded match through the champion commit and the current code, and reports how many decisions differ. Without `--params` the current code runs with default settings, so pass the champion's settings to compare like with like. A change that should leave the champion alone gives 100%.
 
 ```powershell
 python tools/nn/frsim-train.py parity runs/frsim-4414-stockpile-live.jsonl
+```
+
+```powershell
+python tools/nn/frsim-train.py parity runs/frsim-4414-stockpile-live.jsonl --params '{\"field_play\": true, \"play_margin\": 3, \"play_trip_min_fuel\": 7}'
 ```
 
 To see where a challenger's settings act differently, pass them with `--params`:

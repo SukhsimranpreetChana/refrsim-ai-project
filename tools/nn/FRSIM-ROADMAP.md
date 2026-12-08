@@ -1,12 +1,13 @@
 # FRSim 4414: roadmap to 1,000 points and multiplayer
 
-The goal is a 4414 driver that averages 1,000 points and decides on its own, so it can play with other robots on the field. Today it replays a recorded route and only departs from it in a few situations. This page starts from where things stand on 2026-12-08, then lays out the plan in order of points gained per unit of work. [FRSIM-TRAINER.md](FRSIM-TRAINER.md) covers how to run the trainer.
+The goal is a 4414 driver that averages 1,000 points and decides on its own, so it can play with other robots on the field. 1,000 is the first milestone, not the ceiling: the human match the route came from scored 1,266. Today it replays a recorded route and only departs from it in a few situations. This page starts from where things stand on 2026-12-08, then lays out the plan in order of points gained per unit of work. [FRSIM-TRAINER.md](FRSIM-TRAINER.md) covers how to run the trainer.
 
 ## Where we are
 
 | | Score |
 |---|---|
 | Live, 17 valid matches | median 524, best 650 |
+| Live, 20-match batch on 2026-12-08 (19 valid) | `field-play-eager` 552 over 6, now the champion |
 | Same code, different matches | 459 to 578 (about ±60 of noise) |
 | Route replay in the simulator | 624 |
 | Simulator's own route-free 4414 AI, 1v1 against a 2910 scorer, 5 seeds | 563 average (529 to 601) |
@@ -18,19 +19,19 @@ Three facts set the plan:
 2. **Route-free play doesn't cost points.** The simulator's tactical 4414 AI (`tactical4414` in `js/opponent.js`) uses no route. With an opponent competing for FUEL, it scores about what the route replay scores alone.
 3. **Neither one gets near 1,000.** Both top out around 550 to 650, so a better replay isn't enough. The bot needs better decisions about where FUEL is and when to collect it.
 
-Points per period come from the 5 live matches with a period breakdown, compared with the trainer's 1,000-point plan (`PLAN_1000` in `frsim-train.py`):
+Points per period in the 19 valid matches of the 2026-12-08 batch, from the HUD score changes in each log, compared with the trainer's 1,000-point plan (`PLAN_1000` in `frsim-train.py`). A volley that lands across a period boundary counts in the later period, which moves some transition points into shift 2:
 
-| Period | Seconds | Blue HUB | Live average | 1,000 plan | Gap |
+| Period | Seconds | Blue HUB | Batch average | 1,000 plan | Gap |
 |---|---|---|---|---|---|
-| AUTO | 20 | lit | 55 | 120 | −65 |
-| Transition | 10 | lit | 76 | 50 | +26 |
-| Shift 1 | 25 | dark | 4 | 25 | −21 |
-| Shift 2 | 25 | lit | 131 | 250 | −119 |
-| Shift 3 | 25 | dark | 2 | 25 | −23 |
-| Shift 4 | 25 | lit | 138 | 250 | −112 |
-| End Game | 30 | lit | **50** | 280 | **−230** |
+| AUTO | 20 | lit | 54 | 120 | −66 |
+| Transition | 10 | lit | 34 | 50 | −16 |
+| Shift 1 | 25 | dark | 1 | 25 | −24 |
+| Shift 2 | 25 | lit | 213 | 250 | −37 |
+| Shift 3 | 25 | dark | 0 | 25 | −25 |
+| Shift 4 | 25 | lit | 151 | 250 | −99 |
+| End Game | 30 | lit | **71** | 280 | **−209** |
 
-End Game is the biggest gap. The HUB is lit for all 30 seconds, yet the robot scores less than a third of what it manages in a 25-second shift.
+End Game is still the biggest gap. The HUB is lit for all 30 seconds, yet the robot was empty for 11.6 of them on average. AUTO is next: the human's AUTO scored 155 and the replay scores 54.
 
 ## What 1,000 points takes
 
@@ -70,18 +71,28 @@ Each option's value is the FUEL it's expected to score before the current or nex
 ### Phase 0: reliable data
 
 - [x] The restart no longer stalls the second match (2026-12-08).
-- [ ] Record the period breakdown in every match. Only 5 of 17 have one, and the trainer's focus on weak periods depends on it.
-- [ ] Run 20-match batches, with about 5 matches per candidate, so a 60-point difference shows up through the noise.
+- [x] Record the period breakdown in every match. When the results screen is missed, the trainer bins the HUD score changes in the log instead: 19 of 19 valid matches in the 2026-12-08 batch.
+- [x] Run 20-match batches, with about 5 matches per candidate, so a 60-point difference shows up through the noise (first batch 2026-12-08, 19 of 20 unattended).
+- [x] Turn in place to find a tag when the pose is lost, instead of standing still (one match stood for 55 s).
 
 **Gate:** 20 matches in a row with no manual input, and a period breakdown in at least 90% of them.
 
 ### Phase 1: End Game (50 → 150+)
 
-- [ ] Use the logs to find where the robot is and how full it is each second of End Game. In the 549 match it sat empty for 16 lit seconds.
+- [x] Use the logs to find where the robot is and how full it is each second of End Game. In the 549 match it sat empty for 16 lit seconds, and 11.6 on average in the 2026-12-08 batch.
+- [x] Go for big piles: field-play trips now reach any pile from the alliance line to 2 m past the centre line, value it by FUEL per second of the whole round trip, and only go when there is time to get back and shoot.
+- [x] Steady the hopper reading that decisions use (median of half a second), so one bad frame doesn't send an empty robot home.
 - [ ] Start End Game full: the end of shift 4 should go to a refill, not a last volley.
 - [ ] Run the HUB-outflow loop in End Game. The `recirc-endgame` challengers are already queued.
 
 **Target:** about 650 total.
+
+### Phase 1b: smoother driving, then AUTO and transition
+
+- [x] Back off, square up and retry when a command pushes into a BUMP or TRENCH without moving. Line up on the TRENCH lane before the opening (`smooth_crossings`, seeded as `field-play-eager-smooth`). In the batch, pushes at a BUMP edge lasted up to 5 s and off-centre TRENCH entries caused 87 turn-backs.
+- [ ] Redesign AUTO and the transition in the simulator: search start lanes, first pile and return path for the most FUEL scored by the end of the transition, then confirm the best two or three openings live. AUTO is 54 against the human's 155. The second trip comes home late, and the robot sits frozen on a BUMP during the post-AUTO scoring pause.
+
+**Gate:** no stall longer than 2 s in a 20-match batch, and AUTO plus transition at 120 or more.
 
 ### Phase 2: dark-shift staging (shifts 2 and 4 → 200+ each)
 
@@ -104,7 +115,7 @@ Each option's value is the FUEL it's expected to score before the current or nex
 ### Phase 4: throughput (toward 9 FUEL per lit second)
 
 - [ ] Shoot on the move while collecting near the HUB, and shorten cycles.
-- [ ] Choose among two or three AUTO openings by start lane (AUTO 55 → 100+).
+- [ ] Choose among the AUTO openings from Phase 1b by start lane, and against where the partner robots start.
 
 **Target:** 900 to 1,000.
 

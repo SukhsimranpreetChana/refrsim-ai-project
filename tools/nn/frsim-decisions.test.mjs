@@ -159,7 +159,9 @@ test('field play keeps the route on its trip until the hopper is full, then come
     hub_lights: { blue: true, red: true } };
   const out = routeControl({ x: .8, z: -1.5 }, 2, 0);
   assert.equal(decisions.update(robotAt(.4, -1.5), frame(0, { ...trip, hopper_fill: .4, observed_hopper_fill: .4 }), [], out), null);
-  const plan = decisions.update(robotAt(.4, -1.5), frame(.5, { ...trip, hopper_fill: .9, observed_hopper_fill: .9 }), [], out);
+  assert.equal(decisions.update(robotAt(.4, -1.5), frame(.5, { ...trip, hopper_fill: .9, observed_hopper_fill: .9 }), [], out),
+    null, 'one full reading is not enough');
+  const plan = decisions.update(robotAt(.4, -1.5), frame(.83, { ...trip, hopper_fill: .9, observed_hopper_fill: .9 }), [], out);
   assert.equal(plan?.kind, 'play_return');
   assert.ok(plan.command.vx < 0 && plan.target.x < -4.24);
 });
@@ -173,6 +175,46 @@ test('a hidden hopper is not mistaken for an empty one', () => {
   decisions.update(robotAt(-6.2, 1.2), at(0, .7), openPile, routeControl({ x: -6.0, z: 1.2 }, 2, 0), leaving);
   assert.ok(Math.abs(decisions.play.readFill({ hopper_fill: 0 }, .5) - .625) < .01);
   assert.equal(decisions.play.readFill({ hopper_fill: .66 }, 1.0), .66, 'a believable reading is taken as it is');
+});
+
+test('a one-frame spike does not make an empty hopper full', () => {
+  // Live, the robot drove home with an empty hopper after one frame read 0.8.
+  const decisions = play();
+  const reads = [[0, 0], [.17, 0], [.33, .8], [.5, 0], [.67, 0]];
+  const seen = reads.map(([t, fill]) => decisions.play.readFill({ hopper_fill: fill }, t));
+  assert.deepEqual(seen, [0, 0, 0, 0, 0]);
+  assert.equal(decisions.play.readFill({ hopper_fill: .8 }, .83), 0);
+  assert.equal(decisions.play.readFill({ hopper_fill: .8 }, 1.0), 0);
+  assert.equal(decisions.play.readFill({ hopper_fill: .8 }, 1.17), .8, 'a reading that holds is believed within half a second');
+});
+
+// End Game: the route parks at home with an empty hopper; a big pile lies past our HUB.
+const bigPile = Array.from({ length: 30 }, (_, i) => [.6 + .14 * (i % 6), .3 + .14 * Math.floor(i / 6)]);
+const smallPile = Array.from({ length: 12 }, (_, i) => [-2.7 + .14 * (i % 4), 1.9 + .14 * Math.floor(i / 4)]);
+const parked = { t: 145, poseAt: () => ({ x: -5.3, z: 1.5, yaw: Math.PI }) };
+const endgame = (time, clock, fill = .02) => frame(time, { phase: 'endgame', clock_s: clock, hub_lights: { blue: true, red: true },
+  position_x_m: -5.3, position_z_m: 1.5, hopper_fill: fill, observed_hopper_fill: fill });
+
+test('in End Game an empty robot goes for the biggest pile it can bring home in time', () => {
+  // Live, the robot sat empty at home for 11.6 s of each End Game while 30-50 FUEL piles lay 5-7 m away.
+  const decisions = play({ play_trip_min_fuel: 7 });
+  const home = routeControl({ x: -5.3, z: 1.5 }, 0, 0);
+  const plan = decisions.update(robotAt(-5.3, 1.5), endgame(0, 18), [...bigPile, ...smallPile], home, parked);
+  assert.equal(plan?.kind, 'play_trip');
+  assert.ok(plan.target.centre.x > 0, 'the big pile past the HUB, not the handful nearby');
+  assert.ok(plan.expected_fuel >= 25);
+  assert.ok(plan.command.vx > 0 && plan.command.intake);
+  const { pickup } = plan.target;
+  const sweep = decisions.update(robotAt(pickup.x, pickup.z), endgame(.17, 16, .02), [...bigPile, ...smallPile], home, parked);
+  assert.equal(sweep?.kind, 'play_trip_sweep', 'passes through the pile at intake speed');
+  assert.ok(sweep.command.vx > 0 && Math.hypot(sweep.command.vx, sweep.command.vz) <= 2.0);
+});
+
+test('no End Game trip that cannot get back before the buzzer, or with a loaded hopper', () => {
+  const home = routeControl({ x: -5.3, z: 1.5 }, 0, 0);
+  const fuel = [...bigPile, ...smallPile];
+  assert.equal(play({ play_trip_min_fuel: 7 }).update(robotAt(-5.3, 1.5), endgame(0, 4), fuel, home, parked), null);
+  assert.equal(play({ play_trip_min_fuel: 7 }).update(robotAt(-5.3, 1.5), endgame(0, 18, .6), fuel, home, parked), null);
 });
 
 test('field play stays off in AUTO, the transition and dark shifts', () => {

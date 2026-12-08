@@ -141,6 +141,40 @@ class GamepadLeaseTest(TestCase):
 
 
 class LiveRouteTest(TestCase):
+    def test_lost_pose_flips_the_camera_then_turns_to_find_tags(self):
+        # Live, one match lost its pose at midfield in shift 3 and stood still for 55 s.
+        for gamepad in (True, False):
+            with self.subTest(gamepad=gamepad):
+                keyboard = Keyboard()
+                pad = Mock() if gamepad else None
+                clock = [10.]
+                with patch('frsim_match_drive.time.monotonic', side_effect=lambda: clock[0]):
+                    drive = MatchDrive(keyboard, keyboard.window, 6., gamepad=pad)
+                    try:
+                        reasons, events = [], []
+                        for frame in range(20):
+                            clock[0] = 10. + frame / 6
+                            out = drive.observe({'phase': 'shift3', 'position_x_m': None}, None, clock[0])
+                            reasons.append(out['reason'])
+                            events += out['events']
+                        self.assertEqual(events.count('camera_flip_for_tags'), 2)
+                        self.assertEqual(reasons[:15].count('searching_for_tags'), 0, 'waits for the camera flips first')
+                        self.assertEqual(reasons[-1], 'searching_for_tags')
+                        self.assertIn('turn_to_find_tags', events)
+                        if gamepad:
+                            turn = pad.apply.call_args.args[0]
+                            self.assertEqual((turn['turn'], turn['forward'], turn['right']), (.5, 0., 0.))
+                        else:
+                            self.assertEqual(drive.keys(), ['j'])
+                        back = drive.observe({'phase': 'shift3', 'position_x_m': -1.},
+                                             {'controls': {'keys': [], 'turn': 0., 'reasons': [],
+                                                           'gamepad': {'right': 0., 'forward': 0., 'turn': 0., 'intake': False,
+                                                                       'score': False, 'outtake': False},
+                                                           'keyboard': {'keys': [], 'turn': 0.}}}, clock[0])
+                        self.assertIn('pose_reacquired', back['events'])
+                    finally:
+                        drive.close('end')
+
     def test_hud_gap_keeps_driving_inside_shift_and_stops_at_boundary(self):
         match = load_match()
         hud = match.LiveHud(Mock())
