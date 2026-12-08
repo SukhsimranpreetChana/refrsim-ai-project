@@ -105,8 +105,64 @@ class GamepadLeaseTest(TestCase):
         finally:
             drive.close('end')
 
+    def test_adaptive_start_releases_a_stalled_pad_and_uses_keyboard(self):
+        keyboard = Keyboard()
+        pad = Mock()
+        state = {'phase': 'auto', 'position_x_m': -3.863, 'position_z_m': -3.3955,
+                 'position_source': 'field_tags'}
+        commands = {'right': 0., 'forward': .84, 'turn': 0., 'intake': False, 'score': False, 'outtake': False}
+        network = {'controls': {'keys': ['analog'], 'turn': 0., 'gamepad': commands,
+                                'keyboard': {'keys': ['w'], 'turn': 0.}, 'reasons': ['clear_starting_trench'],
+                                'solo_plan': {'kind': 'clear_starting_trench'}}}
+        for moves in (False, True):
+            with self.subTest(moves=moves):
+                clock = [10.]
+                with patch('frsim_match_drive.time.monotonic', side_effect=lambda: clock[0]):
+                    drive = MatchDrive(keyboard, keyboard.window, 6., gamepad=pad)
+                    try:
+                        for frame in range(7):
+                            clock[0] = 10. + frame / 6
+                            current = {**state, 'position_x_m': state['position_x_m'] + (.09 * frame if moves else 0)}
+                            output = drive.observe(current, network, clock[0])
+                        if moves:
+                            self.assertEqual(output['gamepad'], commands)
+                            self.assertEqual(output['events'], [])
+                        else:
+                            self.assertEqual(output['events'], ['gamepad_no_motion_keyboard_fallback'])
+                            self.assertEqual(output['keyboard'], ['w'])
+                            pad.apply.assert_called_with(None)
+                            self.assertEqual(drive.keys(), ['w'])
+                    finally:
+                        drive.close('end')
+                self.assertEqual(drive.keys(), [])
+
 
 class LiveRouteTest(TestCase):
+    def test_setup_wait_leaves_the_full_match_and_score_readback_time(self):
+        match = load_match()
+        args = SimpleNamespace(screen=(0, 0, 2560, 1384), fps=6., seconds=165., solo_feed=True,
+                               window_title='Rebuilt Sim', drive_frame='camera')
+        policy = SimpleNamespace(expert_route=None, adaptive_cycles=False, metadata={'checkpoint': 'test'})
+        timestamps = [0., 22., 164., 178., 184., 188.3]
+        states = [('starting', 3), ('auto', 20), ('endgame', 19), ('endgame', 5), ('final_scoring', 0), ('final_scoring', 0)]
+        hud = Mock(confirmed={}, score_time={}, phase='final_scoring')
+        hud.observe.side_effect = [{'phase': phase, 'clock_s': clock, 'end_confirmed': phase == 'final_scoring',
+                                    'scores': {'blue': None}, 'hub_lights': {'blue': None}}
+                                   for phase, clock in states]
+        vision = Mock()
+        vision.observe.return_value = {'position_x_m': None, 'position_z_m': None, 'hopper_fill': None,
+                                       'inside_blue_zone': None, 'velocity_mps': None}
+        driver = Mock(abort_reason=None, keys=Mock(return_value=[]))
+        driver.observe.return_value = {'source': 'guard', 'events': []}
+        log = Mock()
+        with patch.object(match, 'LiveHud', return_value=hud), patch.object(match, 'LiveVision', return_value=vision), \
+                patch.object(match, 'MatchDrive', return_value=driver), \
+                patch.object(match, 'screen_images', return_value=iter((time, Mock()) for time in timestamps)):
+            result, _ = match.run_match(args, Mock(foreground=Mock(return_value=Keyboard.window),
+                                                   key_down=Mock(return_value=False)), policy, log, window=Keyboard.window)
+        self.assertEqual(result['reason'], 'match_end')
+        self.assertEqual([call.args[0]['clock_s'] for call in driver.observe.call_args_list], [20, 19, 5])
+
     def test_repeated_bad_final_hud_read_does_not_replace_recent_score(self):
         match = load_match()
         hud = match.LiveHud(Mock())
@@ -207,6 +263,26 @@ class LiveRouteTest(TestCase):
         self.assertTrue(controls['gamepad']['intake'])
         self.assertTrue(controls['gamepad']['score'])
         self.assertGreater(abs(controls['gamepad']['right']), .18)
+
+    def test_replay_trained_policy_starts_from_a_partial_hud_with_keyboard(self):
+        match = load_match()
+        observation = {'phase': 'auto', 'clock_s': None, 'capture_s': 3.2, 'hopper_fill': None,
+                       'position_x_m': -3.863, 'position_z_m': -3.3955, 'yaw_rad': 0.,
+                       'velocity_mps': [0, 0], 'position_source': 'field_tags',
+                       'inside_blue_zone': False, 'hub_lights': {'blue': None, 'red': None},
+                       'scores': {'blue': None, 'red': None}, 'fuel': [], 'drive_frame': 'robot'}
+        with match.LivePolicy(match.CHECKPOINT, match.TEACHER, solo_feed=True, adaptive_cycles=True) as policy:
+            self.assertTrue(policy.metadata['transfer']['replay_teacher'])
+            decision = policy.decide(observation)
+        keyboard = Keyboard()
+        drive = MatchDrive(keyboard, keyboard.window, 6.)
+        try:
+            output = drive.observe(observation, decision, time.monotonic())
+            self.assertIn('w', output['keyboard'])
+            self.assertEqual(decision['controls']['solo_plan']['kind'], 'clear_starting_trench')
+        finally:
+            drive.close('end')
+        self.assertEqual(drive.keys(), [])
 
 
 if __name__ == '__main__':

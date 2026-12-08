@@ -134,7 +134,7 @@ export async function loadLivePolicy(path, adapter) {
     tail.copy(weights, weights.length - tail.length);
     json.weights = weights.toString('base64');
     transfer = { path: resolve(adapter), sha256: createHash('sha256').update(tail).digest('hex'),
-      samples: heads.training.samples };
+      samples: heads.training.samples, replay_teacher: heads.training.replay_teacher === true };
   }
   const policy = new Policy(json);
   if (policy.recurrent) throw new Error('The live vision adapter currently supports exported MLP policies');
@@ -161,7 +161,7 @@ async function main() {
   if (routePath !== undefined && !expert) throw new Error('--expert-route requires --expert-cycles');
   const route = routePath === undefined ? undefined : loadExpertRoute(routePath);
   const { policy, metadata } = await loadLivePolicy(files[0], files[1]);
-  const planner = adaptive ? new AdaptiveCycles(robotCfg.drive.maxSpeed)
+  const planner = adaptive ? new AdaptiveCycles(robotCfg.drive.maxSpeed, { teacher: metadata.transfer?.replay_teacher })
     : expert ? new ExpertCycles({ route }) : new DrivePlanner({ solo, feed });
   const routeMetadata = route ? { path: resolve(routePath) } : expertRouteSource;
   console.log(JSON.stringify({ ...metadata, solo_plan: solo, solo_feed: feed, adaptive_cycles: adaptive,

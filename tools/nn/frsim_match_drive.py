@@ -1,5 +1,6 @@
 """Actuate the policy's continuously updated keyboard commands."""
 
+import math
 import threading
 import time
 
@@ -86,6 +87,9 @@ class InputLease:
         if up:
             self.keyboard.key_events([KEY_CODES[key] for key in sorted(up)], KEY_UP)
             self.pressed -= up
+        if self.gamepad_state is not None and gamepad is None:
+            self.gamepad.apply(None)
+            self.gamepad_state = None
         if down:
             # Record attempted presses too, so a partial SendInput failure still gets a key up.
             self.pressed |= down
@@ -171,6 +175,8 @@ class MatchDrive:
         self.flips = 0
         self.last_turn = 0.
         self.turn_residual = 0.
+        self.use_gamepad = gamepad is not None
+        self.starting_motion = None
 
     @property
     def abort_reason(self):
@@ -185,12 +191,33 @@ class MatchDrive:
     def turn_seconds(self):
         return self.lease.turn_seconds()
 
+    def stalled_at_trench_start(self, row, controls, captured):
+        pad = controls.get('gamepad')
+        plan = controls.get('solo_plan') or {}
+        keyboard = controls.get('keyboard') or {}
+        x, z = row.get('position_x_m'), row.get('position_z_m')
+        if (plan.get('kind') != 'clear_starting_trench' or row.get('position_source') != 'field_tags'
+                or x is None or z is None or not pad or math.hypot(pad['forward'], pad['right']) < .55
+                or not set(keyboard.get('keys', ())).intersection('wasd')):
+            self.starting_motion = None
+            return False
+        probe = self.starting_motion
+        if (probe is None or captured - probe[3] > CONTROL_AGE
+                or math.hypot(x - probe[0], z - probe[1]) >= .19):
+            self.starting_motion = (x, z, captured, captured)
+            return False
+        self.starting_motion = (*probe[:3], captured)
+        return captured - probe[2] >= 1.
+
     def observe(self, row, network, captured):
         now = time.monotonic()
         events = ['watchdog_release'] if self.lease.consume_expired() else []
+        if events:
+            self.starting_motion = None
         if self.abort_reason:
             return {'source': 'guard', 'reason': self.abort_reason, 'events': events}
         if network is None or now - captured > CONTROL_AGE:
+            self.starting_motion = None
             self.lease.set([], captured)
             self.last_turn = 0.
             self.turn_residual = 0.
@@ -212,23 +239,27 @@ class MatchDrive:
             events.append('pose_reacquired')
         self.lost_at, self.flips = None, 0
         controls = network['controls']
-        keys = controls['keys'].copy()
+        if self.use_gamepad and self.stalled_at_trench_start(row, controls, captured):
+            self.use_gamepad = False
+            events.append('gamepad_no_motion_keyboard_fallback')
+        buttons = controls if self.use_gamepad else controls.get('keyboard', controls)
+        keys = buttons['keys'].copy()
         if (controls.get('solo_plan') or {}).get('flip_camera') and now - self.last_flip >= 1.35:
             self.last_turn = self.turn_residual = 0.
-            flip_keys = ['v'] if self.lease.gamepad else [*keys, 'v']
+            flip_keys = ['v'] if self.use_gamepad else [*keys, 'v']
             if self.lease.set(flip_keys, captured, duration=.08):
                 self.last_flip = now
                 events.append('camera_flip_for_midfield')
             return {'source': 'solo_plan', 'reason': 'look_at_midfield',
                     'guards': controls['reasons'], 'events': events}
-        if self.lease.gamepad is not None:
+        if self.use_gamepad:
             pad = controls.get('gamepad')
             accepted = self.lease.set([], captured, gamepad=pad)
             self.last_turn = pad['turn'] if accepted else 0.
             return {'source': 'solo_plan' if controls.get('solo_plan') else 'checkpoint',
                     'reason': 'gamepad', 'guards': controls['reasons'], 'events': events,
                     'gamepad': pad if accepted else None}
-        turn = controls['turn']
+        turn = buttons['turn']
         if turn * self.turn_residual < 0 or not turn:
             self.turn_residual = 0.
         self.turn_residual += turn * self.period
@@ -241,8 +272,9 @@ class MatchDrive:
             self.turn_residual = 0.
         else:
             self.last_turn = 0.
-        if not self.lease.set(keys, captured, pulse=pulse):
+        accepted = self.lease.set(keys, captured, pulse=pulse)
+        if not accepted:
             self.last_turn = 0.
         source = 'solo_plan' if controls.get('solo_plan') else 'checkpoint'
         return {'source': source, 'reason': 'velocity_and_mechanisms',
-                'guards': controls['reasons'], 'events': events}
+                'guards': controls['reasons'], 'events': events, 'keyboard': keys if accepted else []}

@@ -22,7 +22,9 @@ export function gamepadControl(control, input, robot, maxSpeed) {
     : input.camera?.basis?.[2] && [input.camera.basis[2][0], input.camera.basis[2][2]];
   const length = forward ? Math.hypot(...forward) : 0;
   const [fx, fz] = length > .2 ? forward.map(value => value / length) : [0, 0];
-  return { ...control, gamepad: { right: clamp((vz * fx - vx * fz) / maxSpeed, -1, 1),
+  const reasons = !(length > .2) && Math.hypot(vx, vz) > .15
+    ? [...control.reasons, 'drive_axes_unavailable'] : control.reasons;
+  return { ...control, reasons, gamepad: { right: clamp((vz * fx - vx * fz) / maxSpeed, -1, 1),
     forward: clamp((vx * fx + vz * fz) / maxSpeed, -1, 1),
     turn: clamp(omega / GAMEPAD_TURN_RATE, -1, 1), intake, score: shoot || pass, outtake } };
 }
@@ -54,7 +56,7 @@ export function keyboardCommand(robot, command, input,
   const nav = fieldNavigation(escape || (input.trench_open ?? (input.hopper_fill != null && input.hopper_fill < .27)));
   const axes = input.drive_frame === 'robot'
     ? (Number.isFinite(input.yaw_rad) ? [Math.cos(robot.yaw), -Math.sin(robot.yaw)] : null)
-    : input.camera?.basis[2] && [input.camera.basis[2][0], input.camera.basis[2][2]];
+    : input.camera?.basis?.[2] && [input.camera.basis[2][0], input.camera.basis[2][2]];
   const reasons = [];
   let vx = command.vx, vz = command.vz;
   const wantsMove = Math.hypot(vx, vz) > .15;

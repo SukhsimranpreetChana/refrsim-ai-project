@@ -77,6 +77,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--policy', type=Path, default=Path('js/nn/shared/all-robot-model.json'))
     parser.add_argument('--prior-adapter', type=Path, help='start from existing heads for this checkpoint')
+    parser.add_argument('--replay-teacher', action='store_true', help='enable replay-trained guidance in adaptive cycles')
     parser.add_argument('--train', nargs='+', type=Path, required=True)
     parser.add_argument('--validation', nargs='+', type=Path, required=True)
     parser.add_argument('--penalty', type=float, default=8.)
@@ -117,7 +118,8 @@ def main():
               'training': {'samples': len(data), 'validation_samples': len(validation),
                            'train_matches': [p.stem for p in args.train],
                            'validation_matches': [p.stem for p in args.validation],
-                           'penalty': args.penalty, 'blend': args.blend, 'metrics': comparison},
+                           'penalty': args.penalty, 'blend': args.blend, 'metrics': comparison,
+                           **({'replay_teacher': True} if args.replay_teacher else {})},
               'weights': base64.b64encode(tail).decode('ascii')}
     args.out.write_text(json.dumps(output, indent=2) + '\n', encoding='utf-8')
     print(json.dumps(output['training'], indent=2))

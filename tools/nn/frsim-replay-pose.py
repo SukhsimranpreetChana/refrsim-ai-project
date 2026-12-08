@@ -25,25 +25,16 @@ def read_uint(stream):
     return struct.unpack('<I', data)[0]
 
 
-def read_varint(frame, offset):
-    value = 0
-    for shift in range(0, 32, 7):
-        byte = frame[offset]
-        offset += 1
-        value |= (byte & 127) << shift
-        if byte < 128:
-            return value, offset
-    raise ValueError('invalid replay delta run')
-
-
 def apply_delta(frame, state):
     count = struct.unpack_from('<H', frame, 20)[0]
     cursor, offset = 0, 22
     for _ in range(count):
-        skip, offset = read_varint(frame, offset)
-        length, offset = read_varint(frame, offset)
+        if offset + 2 > len(frame):
+            raise ValueError('truncated replay delta run')
+        skip, length = frame[offset:offset + 2]
+        offset += 2
         cursor += skip
-        if not length or offset + 2 * length > len(frame):
+        if offset + 2 * length > len(frame):
             raise ValueError('invalid replay delta run length')
         if cursor >= len(state):
             break

@@ -74,42 +74,107 @@ function robotState(frame, offset, entry) {
   };
 }
 
-function decodeKeyframe(frame, roster, fuelCount) {
+function keyframeState(frame, roster, fuelCount) {
   // V3 keyframes pack every robot's state into a single robot block.
   requireLayout(frame.readUInt16LE(20) === 1 && frame.readUInt16LE(22) === 0, 'Unsupported replay keyframe layout');
   const fuelOffset = 26 + 2 * frame.readUInt16LE(24);
-  let offset = 26;
-  const robots = roster.map(entry => {
-    const next = offset + 2 * (STATE_WORDS + entry.partsLen + entry.netLen);
-    requireLayout(next <= fuelOffset, 'Truncated replay robot block');
-    const robot = robotState(frame, offset, entry);
-    offset = next;
-    return robot;
-  });
-  requireLayout(fuelOffset + 2 + FUEL_RECORD_BYTES * fuelCount <= frame.length
+  const stateWords = roster.reduce((sum, r) => sum + STATE_WORDS + r.partsLen + r.netLen, 0);
+  requireLayout(26 + 2 * stateWords <= fuelOffset && fuelOffset + 2 + FUEL_RECORD_BYTES * fuelCount <= frame.length
     && frame.readUInt16LE(fuelOffset) === fuelCount, 'Invalid replay FUEL block');
-  const balls = [];
+  const fuel = [];
   for (let i = 0; i < fuelCount; i++) {
     const ball = fuelOffset + 2 + i * FUEL_RECORD_BYTES;
     const flags = frame.readUInt16LE(ball);
     requireLayout((flags & 0xfff) === i, 'Unexpected replay FUEL order');
-    const y = frame.readInt16LE(ball + 4) / POSITION_SCALE;
+    fuel.push([flags, frame.readInt16LE(ball + 2), frame.readInt16LE(ball + 4), frame.readInt16LE(ball + 6)]);
+  }
+  return { pose: Buffer.from(frame.subarray(26, fuelOffset)), fuel };
+}
+
+function scene(state, roster) {
+  let offset = 0;
+  const robots = roster.map(entry => {
+    const robot = robotState(state.pose, offset, entry);
+    offset += 2 * (STATE_WORDS + entry.partsLen + entry.netLen);
+    return robot;
+  });
+  const balls = [];
+  for (const [flags, x, y, z] of state.fuel) {
     // The high bits are zero for free field FUEL. Skip held, in-flight and staged FUEL.
-    if ((flags >> 12) !== 0 || y > .5) continue;
+    if ((flags >> 12) !== 0 || y > .5 * POSITION_SCALE) continue;
     balls.push({ state: 'field', pos: {
-      x: frame.readInt16LE(ball + 2) / POSITION_SCALE, y, z: frame.readInt16LE(ball + 6) / POSITION_SCALE,
+      x: x / POSITION_SCALE, y: y / POSITION_SCALE, z: z / POSITION_SCALE,
     } });
   }
   return { robots, fuel: { balls } };
 }
 
-export function* snapshots({ buffer, header, roster, fuelCount, count, offset }) {
+function fuelAction(before, after, robot, evidence) {
+  const state = before[0] >> 12, next = after[0] >> 12;
+  if (state === 2 && next === 1) evidence.launches++;
+  if (state !== 0 || next !== 2) return;
+  evidence.pickups++;
+  const dx = before[1] / POSITION_SCALE - robot.pos.x, dz = before[3] / POSITION_SCALE - robot.pos.z;
+  const distance = Math.hypot(dx, dz);
+  if (distance < .24 || distance > 1.01 || before[2] > .35 * POSITION_SCALE) return;
+  const direction = (dx * Math.cos(robot.yaw) - dz * Math.sin(robot.yaw)) / distance;
+  if (direction > .55) evidence.forward++;
+  if (direction < -.55) evidence.reverse++;
+}
+
+function applyDelta(frame, state, entry, evidence) {
+  // Each run uses two bytes for skip and length. A length of zero can skip unchanged words.
+  let offset = 22, cursor = 0;
+  for (let i = 0; i < frame.readUInt16LE(20); i++) {
+    requireLayout(offset + 2 <= frame.length, 'Truncated replay pose run');
+    cursor += 2 * frame[offset];
+    const bytes = 2 * frame[offset + 1];
+    offset += 2;
+    requireLayout(cursor + bytes <= state.pose.length && offset + bytes <= frame.length, 'Invalid replay pose run');
+    frame.copy(state.pose, cursor, offset, offset + bytes);
+    cursor += bytes;
+    offset += bytes;
+  }
+  const robot = robotState(state.pose, 0, entry);
+  // Absolute and relative position records, first with rotation data and then without it.
+  const changed = new Set();
+  for (const recordSize of [12, 9, 10, 7]) {
+    requireLayout(offset + 2 <= frame.length, 'Missing replay FUEL delta count');
+    const length = frame.readUInt16LE(offset);
+    offset += 2;
+    requireLayout(length <= state.fuel.length && offset + length * recordSize <= frame.length, 'Invalid replay FUEL delta block');
+    const relative = recordSize === 9 || recordSize === 7;
+    for (let i = 0; i < length; i++, offset += recordSize) {
+      const flags = frame.readUInt16LE(offset);
+      const id = flags & 0xfff;
+      requireLayout(id < state.fuel.length && !changed.has(id), 'Invalid replay FUEL delta ID');
+      changed.add(id);
+      const before = state.fuel[id];
+      const updated = [flags];
+      for (let axis = 0; axis < 3; axis++) {
+        updated.push(relative ? before[axis + 1] + frame.readInt8(offset + 2 + axis)
+          : frame.readInt16LE(offset + 2 + 2 * axis));
+      }
+      fuelAction(before, updated, robot, evidence);
+      state.fuel[id] = updated;
+    }
+  }
+  requireLayout(offset === frame.length, 'Unexpected bytes after replay FUEL deltas');
+}
+
+const noActions = () => ({ pickups: 0, launches: 0, forward: 0, reverse: 0 });
+
+export function* snapshots({ buffer, header, roster, fuelCount, count, offset }, { step = null } = {}) {
+  const dense = step != null;
+  requireLayout(!dense || (roster.length === 1 && Number.isSafeInteger(step) && step > 0),
+    'Replay delta sampling requires a solo replay and a positive frame step');
   const timeline = header.metas;
   const autoStart = timeline.find(([, meta]) => meta.phase === 'auto')?.[0];
   const teleopStart = timeline.find(([, meta]) => meta.phase === 'transition')?.[0];
   requireLayout(Number.isInteger(autoStart) && teleopStart - autoStart ===
     (TIMING.auto + TIMING.autoGap) * TICKS_PER_SECOND / FRAME_TICKS, 'Unsupported replay match clock');
   let metaIndex = 0;
+  let state = null, evidence = noActions(), nextFrame = 0;
   for (let index = 0; index < count; index++) {
     const bytes = buffer.readUInt32LE(offset);
     offset += 4;
@@ -121,15 +186,34 @@ export function* snapshots({ buffer, header, roster, fuelCount, count, offset })
     // Recorded rooms can timestamp a frame one tick earlier than solo recordings.
     requireLayout(frame.readUInt16LE(2) === FRAME_VERSION && Math.abs(tick - FRAME_TICKS * index) <= 1
       && (kind === KEYFRAME || kind === DELTA), 'Unsupported replay frame type or timing');
-    if (kind !== KEYFRAME) continue;
+    if (kind !== KEYFRAME && !dense) continue;
     while (timeline[metaIndex + 1]?.[0] <= index) metaIndex++;
     const meta = timeline[metaIndex][1];
-    if (meta.phase !== 'auto' && !TELEOP.has(meta.phase)) continue;
+    const playable = meta.phase === 'auto' || TELEOP.has(meta.phase);
+    if (kind === KEYFRAME && (playable || dense)) {
+      const next = keyframeState(frame, roster, fuelCount);
+      if (dense && state && playable) {
+        const robot = robotState(next.pose, 0, roster[0]);
+        for (let id = 0; id < fuelCount; id++) fuelAction(state.fuel[id], next.fuel[id], robot, evidence);
+      }
+      state = next;
+    } else if (dense) {
+      requireLayout(state != null, 'Replay delta before the first keyframe');
+      applyDelta(frame, state, roster[0], evidence);
+    }
+    if (!playable) {
+      evidence = noActions();
+      continue;
+    }
+    if (dense && index < nextFrame) continue;
+    nextFrame = index + step;
     const start = meta.phase === 'auto' ? autoStart : teleopStart;
     yield {
-      ...decodeKeyframe(frame, roster, fuelCount), meta, time: tick / TICKS_PER_SECOND,
+      ...scene(state, roster), meta, time: tick / TICKS_PER_SECOND,
+      ...(dense ? { evidence } : {}),
       phaseTime: (index - start) * FRAME_TICKS / TICKS_PER_SECOND,
     };
+    evidence = noActions();
   }
   requireLayout(offset === buffer.length, 'Unexpected data after replay frames');
 }

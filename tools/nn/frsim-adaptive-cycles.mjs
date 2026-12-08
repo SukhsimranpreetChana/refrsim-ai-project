@@ -2,7 +2,7 @@ import { BLUE, BUMP, HALF_L, HALF_W, HUB, TRENCH } from '../../js/constants.js';
 import { Field } from '../../js/field.js';
 import { obstacleAt, towerRect, underTrench } from '../../js/nav.js';
 import { returnLane, towerPickup, wallPickup } from '../../js/tactical4414.js';
-import { feedLane, fieldNavigation, gamepadControl, GAMEPAD_TURN_RATE } from './frsim-controls.mjs';
+import { feedLane, fieldNavigation, gamepadControl, GAMEPAD_TURN_RATE, keyboardCommand } from './frsim-controls.mjs';
 import { DrivePlanner } from './frsim-drive-planner.mjs';
 import { LiveCycles } from './frsim-live-cycles.mjs';
 import { railSweep, scoringWindow, SoloPlanner, sweepCandidates } from './frsim-solo-planner.mjs';
@@ -153,9 +153,10 @@ function midfieldStrips(origin, fuel, nav, maxX) {
 }
 
 class FuelDecision extends SoloPlanner {
-  constructor(motion) {
+  constructor(motion, teacher) {
     super({ feed: true });
     this.motion = motion;
+    this.teacher = teacher;
     this.job = null;
     this.search = null;
     this.failed = [];
@@ -167,8 +168,6 @@ class FuelDecision extends SoloPlanner {
     this.lastGainAt = -Infinity;
     this.volleyAt = null;
     this.returnedAt = -Infinity;
-    this.openingLane = null;
-    this.openingCleared = false;
     this.lastLook = -Infinity;
     this.lane = null;
   }
@@ -185,6 +184,8 @@ class FuelDecision extends SoloPlanner {
     const rate = .76 * robot.cfg.shooter.bps;
     const capacity = robot.cfg.storage.capacity;
     const directReturn = local || exit || feed ? 0 : home(robot, false).distance / (.81 * speed);
+    const teacherSpeed = Math.hypot(model.vx, model.vz);
+    const teacherHeading = Math.atan2(-model.vz, model.vx);
     const maxX = input.phase === 'auto' ? -.12 : feed ? 2.65 : 3.17;
     const candidates = local ? homeSweeps(robot, input, nav) : [
       ...sweepCandidates(start, input, nav, false, hub + 1.0, maxX, true, { maxRun: 6.35 }),
@@ -208,13 +209,30 @@ class FuelDecision extends SoloPlanner {
       const baselineShots = feed || local ? 0 : Math.min(load, Math.max(0, left - directReturn - .75) * rate);
       const gain = shots - baselineShots;
       if (gain < (local ? .69 : 5) || travel > left + (local ? .18 : -.32)) continue;
-      const relative = angle(heading(origin, target), Math.atan2(-model.vz, model.vx));
-      const preference = Math.hypot(model.vx, model.vz) > .65 ? .24 * Math.cos(relative) : 0;
+      const relative = angle(heading(this.teacher ? robot.pos : origin, this.teacher ? exit ?? target.entry ?? target : target),
+        teacherHeading);
+      const preference = teacherSpeed > .65 ? Math.cos(relative)
+        * (this.teacher ? 2.2 * clamp((teacherSpeed - .65) / 2.1, 0, 1) : .24) : 0;
       const value = gain - (local ? 1.25 : 2.05) * travel + preference;
       const option = { target, travel, shots, gain, value, exit, local, firstScore };
       if (best == null || option.value > best.value) best = option;
     }
     return best;
+  }
+
+  sweepMotion(robot, model, input, target, pace, aim) {
+    const nav = fieldNavigation(false);
+    const motion = move(robot, input, nav, target, pace, aim);
+    if (!this.teacher || input.inside_blue_zone || target.bite || target.rail
+        || !nav.los(robot.pos.x, robot.pos.z, target.x, target.z)) return motion;
+    const speed = Math.hypot(motion.vx, motion.vz);
+    const proposed = Math.hypot(model.vx, model.vz);
+    const alignment = motion.vx * model.vx + motion.vz * model.vz;
+    if (speed < 1 || proposed < 1 || alignment < .76 * speed * proposed) return motion;
+    const vx = .84 * motion.vx + .16 * speed * model.vx / proposed;
+    const vz = .84 * motion.vz + .16 * speed * model.vz / proposed;
+    const { x, z } = robot.pos;
+    return nav.los(x, z, x + .48 * vx, z + .48 * vz) ? { ...motion, vx, vz } : motion;
   }
 
   setJob(choice, robot, input) {
@@ -334,7 +352,7 @@ class FuelDecision extends SoloPlanner {
         return null;
       } else {
         const pass = off && !this.reserving && feedLane(robot.pos.x, robot.pos.z);
-        const travel = move(robot, input, fieldNavigation(false), job.target.entry, job.local ? 2.53 : 3.12, job.target.face);
+        const travel = this.sweepMotion(robot, model, input, job.target.entry, job.local ? 2.53 : 3.12, job.target.face);
         return this.plan(pass ? 'feed_stockpile' : job.local ? 'line_up_home_sweep' : 'line_up_midfield_sweep',
           robot, job.target.entry, travel, { intake: pass, pass, shoot: job.local && !off },
           { pickup: job.target, expected_fuel: job.target.fuel, predicted_fuel_scored: job.shots });
@@ -359,7 +377,7 @@ class FuelDecision extends SoloPlanner {
     const aim = job.target.bite || near || !job.target.pickup ? job.target.face : heading(robot.pos, job.target.pickup);
     const error = Number.isFinite(input.yaw_rad) ? Math.abs(angle(aim, robot.yaw)) : 0;
     const pace = (near || job.target.entry) && error > .95 ? .82 : job.target.rail ? 1.71 : job.local ? 2.26 : 2.83;
-    const travel = move(robot, input, fieldNavigation(false), job.target, pace, aim);
+    const travel = this.sweepMotion(robot, model, input, job.target, pace, aim);
     const pass = off && !this.reserving && !inside && feedLane(robot.pos.x, robot.pos.z);
     return this.plan(pass ? 'feed_stockpile' : job.local ? 'sweep_home_fuel' : 'sweep_midfield_fuel',
       robot, job.target, travel, { intake: true, shoot: job.local && !off, pass },
@@ -389,8 +407,20 @@ class FuelDecision extends SoloPlanner {
 
   choose(robot, model, input) {
     const { phase, capture_s: now } = input;
+    if (input.starting_exit) {
+      const target = input.starting_exit;
+      return this.plan('clear_starting_trench', robot, target,
+        { vx: 3.72, vz: clamp(3.6 * (target.z - robot.pos.z), -.68, .68) }, {}, { drive_crossing: true });
+    }
     const window = scoringWindow(input);
-    if (!window) return this.plan('read_hub', robot);
+    if (!window) {
+      if (phase === 'auto' && input.inside_blue_zone === true) {
+        const search = this.look(robot, input, 0, false, false);
+        return this.plan('find_fuel_while_reading_auto', robot, search.target,
+          { vx: search.command.vx, vz: search.command.vz });
+      }
+      return this.plan('read_hub', robot);
+    }
     const active = input.hub_lights.blue === true;
     const off = !active && /^shift[1-4]$/.test(phase);
     const inside = input.inside_blue_zone === true;
@@ -419,18 +449,9 @@ class FuelDecision extends SoloPlanner {
     const nav = fieldNavigation(input.trench_open);
     const eta = home(robot, false).distance / (.81 * robot.cfg.drive.maxSpeed);
 
-    if (phase === 'auto' && !this.openingCleared && left >= 16 && Math.abs(z) > 2.88 && x > hub - .90) {
-      this.openingLane ??= { x: fieldX, z: Math.sign(z) * trench };
-      if (x < fieldX - .10 && input.trench_open) {
-        return this.plan('clear_starting_trench', robot, this.openingLane,
-          { vx: 3.72, vz: clamp(3.6 * (this.openingLane.z - z), -.68, .68), omega: 0 }, {},
-          { drive_crossing: true });
-      }
-      this.openingCleared = true;
-    }
-
     if (off) {
-      if (!this.reserving && left <= Math.max(4.10, eta + (fill < .47 ? 2.60 : .92))) {
+      const teacherHolding = this.teacher && !model.pass && fill >= .72 && left <= 5.2;
+      if (!this.reserving && (teacherHolding || left <= Math.max(4.10, eta + (fill < .47 ? 2.60 : .92)))) {
         this.reserving = true;
         if (this.job?.stage !== 'return') this.job = null;
       }
@@ -451,6 +472,17 @@ class FuelDecision extends SoloPlanner {
     }
     const unloading = now - this.returnedAt < 1.5;
     const volleyReady = this.volleyAt == null || now - this.volleyAt < 2.15 || now - this.lastGainAt < 1.55;
+    if (this.teacher && inside && active && left > 2.1 && !unloading && fill >= .29 && fill < .54
+        && model.shoot && model.intake && Number.isFinite(input.yaw_rad) && this.job?.stage !== 'return') {
+      // Let a depleted volley pick up a substantial pile already aligned with the intake.
+      const choice = this.job?.local ? this.job : this.bestSweep(robot, model, visible, left, load, { local: true });
+      if (choice?.target.fuel >= 16 && Math.abs(angle(choice.target.face, robot.yaw)) < .57
+          && distance(robot.pos, choice.target.entry ?? choice.target) < 2.4) {
+        if (!this.job?.local) this.setJob(choice, robot, input);
+        const sweep = this.pursue(robot, model, visible, left, load, off);
+        if (sweep) return sweep;
+      }
+    }
     if (inside && active && this.job?.stage !== 'return' && (unloading
         || (volleyReady && (fill >= .29 || (this.volleyAt != null && !empty && fill >= .16))))) {
       if (this.job?.stage !== 'depart') this.job = null;
@@ -504,12 +536,14 @@ class FuelDecision extends SoloPlanner {
 }
 
 export class AdaptiveCycles extends DrivePlanner {
-  constructor(speed) {
+  constructor(speed, { teacher = false } = {}) {
     const motion = new LiveCycles(speed);
-    super({ analog: true, soloPlanner: new FuelDecision(motion),
+    super({ analog: true, soloPlanner: new FuelDecision(motion, teacher),
       headingTurnRate: GAMEPAD_TURN_RATE, analogTurnRate: GAMEPAD_TURN_RATE });
     this.motion = motion;
     this.visiblyLightAt = null;
+    this.openingChecked = false;
+    this.openingExit = null;
   }
 
   observe(input) {
@@ -519,7 +553,18 @@ export class AdaptiveCycles extends DrivePlanner {
     const cleared = light && observed.capture_s - this.visiblyLightAt >= .50
       && (this.previous?.shoot || this.previous?.pass || (observed.remembered_fill ?? 0) < .23);
     const heading = observed.pickup_heading;
-    const state = { ...observed, trench_open: observed.trench_open || cleared,
+    const { position_x_m: x, position_z_m: z, capture_s: now, phase, clock_s: clock } = observed;
+    const inOpening = x >= hub - 1.10 && x < fieldX - .10 && Math.abs(Math.abs(z) - trench) < .32;
+    if (!this.openingChecked && Number.isFinite(x) && Number.isFinite(z)) {
+      this.openingChecked = true;
+      if (phase === 'auto' && inOpening && (clock == null || clock >= 17) && (input.scores.blue ?? 0) <= 8) {
+        this.openingExit = { x: fieldX, z: Math.sign(z) * trench, until: now + 3.8 };
+      }
+    }
+    if (this.openingExit && (!inOpening || phase !== 'auto' || now > this.openingExit.until
+        || observed.carrying_fuel || observed.observed_hopper_fill > .27)) this.openingExit = null;
+    const opening = this.openingExit;
+    const state = { ...observed, starting_exit: opening, trench_open: observed.trench_open || cleared || !!opening,
       yaw_rad: observed.yaw_rad ?? heading?.yaw_rad ?? null,
       yaw_source: observed.yaw_source === 'unknown' && heading ? heading.source : observed.yaw_source };
     this.motion.fuel.observe(state, this.previous);
@@ -529,6 +574,12 @@ export class AdaptiveCycles extends DrivePlanner {
   command(robot, model, input) {
     const control = this.motion.shape(robot, input, super.command(robot, model, input));
     this.previous = control.executed;
-    return gamepadControl(control, input, robot, robot.cfg.drive.maxSpeed);
+    const keyboard = keyboardCommand(robot, control.executed, input, {
+      escape: this.escape?.side || (input.starting_exit ? 1 : 0),
+      feed: control.solo_plan?.kind === 'feed_stockpile', scoreTiming: control.score_timing,
+      keepHome: control.executed.shoot && input.inside_blue_zone === true, keyboardTurnRate: 4.8,
+    });
+    return gamepadControl({ ...control, keyboard: { keys: keyboard.keys, turn: keyboard.turn } },
+      input, robot, robot.cfg.drive.maxSpeed);
   }
 }

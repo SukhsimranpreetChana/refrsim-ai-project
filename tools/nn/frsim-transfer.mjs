@@ -123,14 +123,14 @@ async function main() {
   if ((headingDropout || args['heading-budget'] != null) && (!args.benchmark || !feed || args.drive !== 'pace')) {
     throw new Error('Heading dropout tests use the --benchmark --solo-feed keyboard controller');
   }
-  const { policy } = await loadLivePolicy(args.policy, args.adapter);
+  const { policy, metadata } = await loadLivePolicy(args.policy, args.adapter);
   const rnd = mulberry32(seed ^ 0x7ab32f4c);
   const rows = [];
   const interval = args.benchmark ? Math.round(1 / (fps * PHYSICS_DT)) : tick;
   const sampleSeconds = interval * PHYSICS_DT;
   const turnKeys = { j: 0, l: 0 };
   const counts = { lateral: 0, turns: 0, shoot: 0, feed: 0, frames: 0 };
-  const planner = adaptive ? new AdaptiveCycles(ROBOTS['4414'].drive.maxSpeed)
+  const planner = adaptive ? new AdaptiveCycles(ROBOTS['4414'].drive.maxSpeed, { teacher: metadata.transfer?.replay_teacher })
     : expert ? new ExpertCycles({ speed: ROBOTS['4414'].drive.maxSpeed, route }) : args.drive === 'legacy' ? null : new DrivePlanner({
     analog: args.drive === 'analog', solo, feed, headingBudget,
   });

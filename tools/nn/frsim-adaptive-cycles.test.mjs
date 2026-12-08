@@ -22,6 +22,44 @@ function step(controller, t, x, z, extra = {}) {
   return controller.command({ pos: { x, z }, yaw: observed.yaw_rad ?? 0, alliance: BLUE, cfg }, movement, observed);
 }
 
+test('fresh AUTO clears either trench without waiting for the clock, HUB or hopper', () => {
+  for (const side of [-1, 1]) {
+    const controller = new AdaptiveCycles(cfg.drive.maxSpeed);
+    const auto = { phase: 'auto', clock_s: null, hopper_fill: null, scores: { blue: null, red: null },
+      hub_lights: { blue: null, red: null } };
+    const firstFrame = step(controller, 3.2, -3.863, side * 3.3955, auto);
+    const nextFrame = step(controller, 3.37, -3.74, side * 3.43, { ...auto, clock_s: 20 });
+    for (const frame of [firstFrame, nextFrame]) {
+      assert.equal(frame.solo_plan.kind, 'clear_starting_trench');
+      assert.ok(frame.gamepad.forward > .6);
+      assert.ok(!frame.gamepad.intake && !frame.gamepad.score && !frame.gamepad.turn);
+      assert.ok(frame.keyboard.keys.includes('w'));
+      assert.ok(!frame.reasons.includes('trench_straight_exit'));
+    }
+    const clear = step(controller, 4.45, -2.25, side * 3.46,
+      { ...auto, clock_s: 19, hub_lights: { blue: true, red: true } });
+    assert.notEqual(clear.solo_plan.kind, 'clear_starting_trench');
+  }
+});
+
+test('the early trench exemption ends if a large load is observed', () => {
+  const controller = new AdaptiveCycles(cfg.drive.maxSpeed);
+  const auto = { phase: 'auto', clock_s: 20, hopper_fill: null, scores: { blue: 0, red: 0 } };
+  assert.equal(step(controller, 3, -3.863, -3.3955, auto).solo_plan.kind, 'clear_starting_trench');
+  const full = step(controller, 3.17, -3.79, -3.41, { ...auto, hopper_fill: .80, high_hopper_fuel: true });
+  assert.notEqual(full.solo_plan.kind, 'clear_starting_trench');
+  assert.ok(full.gamepad.forward < 0);
+});
+
+test('an AUTO start on home carpet can move during an unreadable HUD', () => {
+  const controller = new AdaptiveCycles(cfg.drive.maxSpeed);
+  const frame = step(controller, 3, -5.34, -1.60, { phase: 'auto', clock_s: null,
+    hopper_fill: null, hub_lights: { blue: null, red: null } });
+  assert.equal(frame.solo_plan.kind, 'find_fuel_while_reading_auto');
+  assert.ok(Math.hypot(frame.gamepad.forward, frame.gamepad.right) >= .3);
+  assert.ok(!frame.gamepad.score && !frame.gamepad.intake);
+});
+
 test('an active shift leaves a few home balls for a denser midfield strip', () => {
   const controller = new AdaptiveCycles(cfg.drive.maxSpeed);
   const command = step(controller, 0, -5.50, 1.52);
@@ -111,4 +149,15 @@ test('the off-shift passes along a clear lane and saves the last load', () => {
   const returning = step(controller, 8, .82, 2.01, { ...off, clock_s: 57 });
   assert.equal(returning.solo_plan.kind, 'return_with_load');
   assert.equal(returning.gamepad.score, false);
+});
+
+test('the student can save a full load earlier when it predicts the passing window ending', () => {
+  const off = { phase: 'shift3', clock_s: 60, hub_lights: { blue: false, red: true }, fuel: [], hopper_fill: .83 };
+  const controller = new AdaptiveCycles(cfg.drive.maxSpeed, { teacher: true });
+  step(controller, 0, .82, 2.01, off);
+  const reserve = step(controller, .17, .82, 2.01, off);
+  const ordinary = step(new AdaptiveCycles(cfg.drive.maxSpeed), .17, .82, 2.01, off);
+  assert.equal(reserve.solo_plan.kind, 'return_with_load');
+  assert.equal(reserve.executed.pass, false);
+  assert.equal(ordinary.executed.pass, true);
 });

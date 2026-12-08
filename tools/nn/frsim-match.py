@@ -33,6 +33,7 @@ from frsim_video import crop_arg
 ROOT = Path(__file__).resolve().parents[2]
 CHECKPOINT = ROOT / 'js/nn/shared/all-robot-model.json'
 TRANSFER = ROOT / 'tools/nn/frsim-4414-transfer-heads.json'
+TEACHER = ROOT / 'tools/nn/frsim-4414-teacher-heads.json'
 LIVE_BASELINE = '03824b72160b4489ef81d40f915e16da412ed961'
 EXPERT_BASELINE = 'fbcf164c87556975538594421fcac56b099a0f9a'
 PERSONAL_FUEL = 'game_personal_breakdown'
@@ -276,6 +277,7 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
     read_results = fresh or selected_expert_route or adaptive
     expert_route_started = False
     adaptive_started = False
+    last_wait_log = -math.inf
     retried_restart = False
     captured = 0.
     turn_keys = None
@@ -284,6 +286,7 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
     reason_detail = None
     proposals = 0
     played = False
+    played_at = None
     executed = {'checkpoint': Counter(), 'solo_plan': Counter()}
     fallbacks = Counter()
 
@@ -297,7 +300,9 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
     with ThreadPoolExecutor(max_workers=1) as pool:
         board = LiveHud(pool)
         try:
-            for timestamp, frame in screen_images(args.screen, args.fps, args.seconds, on_capture=on_capture):
+            for timestamp, frame in screen_images(args.screen, args.fps, None, on_capture=on_capture):
+                if ending is None and timestamp >= (played_at or 0.) + args.seconds:
+                    break
                 foreground = keyboard.foreground()
                 down = keyboard.key_down(VK_F8)
                 pressed, f8_down = down and not f8_down, down
@@ -413,7 +418,13 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
                             break
                 played |= phase in PLAYING_PHASES and (not fresh or start_state is not None)
                 if not played:
+                    if adaptive and timestamp - last_wait_log >= 2.:
+                        log.emit('match_wait', capture_s=round(timestamp, 3), phase=phase, clock_s=row['clock_s'],
+                                 position_source=row.get('position_source'), hub_lights=row.get('hub_lights'))
+                        last_wait_log = timestamp
                     continue
+                if played_at is None:
+                    played_at = timestamp
                 if driver is None:
                     driver = MatchDrive(keyboard, window, args.fps, solo_feed=args.solo_feed,
                                         window_title=args.window_title, gamepad=getattr(policy, 'gamepad', None))
@@ -453,11 +464,17 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
                         log.emit('expert_route_start', accepted=True, capture_s=round(timestamp, 3), phase=phase,
                                  clock_s=row['clock_s'])
                         print('Expert route active.', file=sys.stderr, flush=True)
-                if adaptive and action.get('gamepad') is not None and not adaptive_started:
+                if 'gamepad_no_motion_keyboard_fallback' in action['events']:
+                    print('The starting pose stayed still with Xbox input. Switched to keyboard controls.',
+                          file=sys.stderr, flush=True)
+                pad = action.get('gamepad')
+                active_pad = pad and any(pad.values())
+                if adaptive and (active_pad or action.get('keyboard')) and not adaptive_started:
                     adaptive_started = True
+                    backend = 'gamepad' if active_pad else 'keyboard'
                     log.emit('adaptive_controller_start', capture_s=round(timestamp, 3), phase=phase,
-                             clock_s=row['clock_s'])
-                    print('Adaptive controller active.', file=sys.stderr, flush=True)
+                             clock_s=row['clock_s'], input_backend=backend)
+                    print(f'Adaptive controller active using {backend} input.', file=sys.stderr, flush=True)
                 keys = driver.keys()
                 metrics.observe(row, keys, network['controls']['executed'] if network else {},
                                 network.get('heading') if network else None)
@@ -556,9 +573,12 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
 
 
 def log_policy(args, policy, log, **settings):
+    if policy.adaptive_cycles:
+        controller = 'adaptive_gamepad' if policy.gamepad is not None else 'adaptive_keyboard'
+    else:
+        controller = 'expert_cycle_gamepad' if policy.gamepad is not None else 'carry_aware_keyboard'
     log.emit('session', robot='4414', alliance='blue', game_build=args.game_build, **policy.metadata,
-             drive_controller='adaptive_gamepad' if policy.adaptive_cycles else
-             'expert_cycle_gamepad' if policy.gamepad is not None else 'carry_aware_keyboard',
+             drive_controller=controller,
              drive_frame=args.drive_frame, restricted_outputs=['pass'],
              planned_space_feed=args.solo_feed, **settings)
 
@@ -776,12 +796,13 @@ def main():
                       help='choose 4414 pickup and scoring trips from the live field with a virtual Xbox controller')
     mode.add_argument('--expert-cycles', action='store_true',
                       help='track a 4414 solo expert route with a virtual Xbox controller')
+    parser.add_argument('--keyboard-controls', action='store_true', help='start adaptive cycles with keyboard input')
     parser.add_argument('--expert-route', type=Path, help='select an expert route JSON file')
     parser.add_argument('--game-build', default=None, help='FRSim build shown in the game menu, for the log')
     parser.add_argument('--drive-frame', choices=('camera', 'robot'), default='camera')
     parser.add_argument('--log', type=Path, default=Path('runs/frsim-4414-full-match.jsonl'),
                         help='single JSONL output for the session, controls and final scoreboard')
-    parser.add_argument('--seconds', type=float, default=240., help='maximum time including the pre-match wait')
+    parser.add_argument('--seconds', type=float, default=240., help='time limit for setup and, separately, for play')
     parser.add_argument('--fps', type=float, default=6.)
     parser.add_argument('--window-title', default='Rebuilt Sim')
     parser.add_argument('--rounds', type=int, default=1, help='number of candidate matches in a solo batch')
@@ -801,6 +822,8 @@ def main():
         parser.error('--base-policy and --adapter are mutually exclusive')
     if (args.adaptive_cycles or args.expert_cycles) and not args.solo_feed:
         parser.error('--adaptive-cycles and --expert-cycles require --solo-feed')
+    if args.keyboard_controls and not args.adaptive_cycles:
+        parser.error('--keyboard-controls requires --adaptive-cycles')
     if args.expert_route is not None:
         if not args.expert_cycles:
             parser.error('--expert-route requires --expert-cycles')
@@ -813,11 +836,14 @@ def main():
         parser.error(f'a batch report already exists at {args.log}. Use a fresh --log path.')
     adapter = args.adapter
     if not args.base_policy and adapter is None and args.policy.resolve() == CHECKPOINT:
-        adapter = TRANSFER
+        adapter = TEACHER if args.adaptive_cycles else TRANSFER
     try:
-        gamepad = VirtualXbox() if args.adaptive_cycles or args.expert_cycles else None
+        gamepad = VirtualXbox() if (args.adaptive_cycles or args.expert_cycles) and not args.keyboard_controls else None
     except RuntimeError as error:
-        parser.error(str(error))
+        if not args.adaptive_cycles:
+            parser.error(str(error))
+        print(f'{error} Using adaptive keyboard controls.', file=sys.stderr, flush=True)
+        gamepad = None
     args.log.parent.mkdir(parents=True, exist_ok=True)
     with args.log.open('x' if batch else 'w', encoding='utf-8', newline='\n') as file:
         log = MatchLog(file)

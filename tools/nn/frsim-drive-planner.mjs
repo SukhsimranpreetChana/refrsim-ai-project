@@ -306,7 +306,7 @@ export class DrivePlanner {
     if (this.escape && (Math.abs(x - this.escape.gate) >= span || time - this.escape.start > 2.2)) {
       this.escape = null;
     }
-    if (!this.escape && mouth && (!input.trench_open || stalled || (v < .43 && !this.crossing))) {
+    if (!this.escape && mouth && !input.starting_exit && (!input.trench_open || stalled || (v < .43 && !this.crossing))) {
       const entered = this.trenchApproach.get(mouth.x);
       const side = (entered && time - entered[1] < 2.4 && (!input.trench_open || stalled) ? entered[0] : null)
         || Math.sign(x - mouth.x) || Math.sign(proposal.vx) || 1;
