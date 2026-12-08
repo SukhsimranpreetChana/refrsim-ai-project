@@ -41,6 +41,10 @@ HISTORY_FILE = TRAINER_DIR / 'history.jsonl'
 STATE_FILE = TRAINER_DIR / 'state.json'
 CHECKPOINT = Path('js/nn/shared/all-robot-model.json')
 TARGET_FUEL = 1000
+# One robot's FUEL in a 160 s match; the 1,251-point expert replay is half of this.
+PLAUSIBLE_MAX = 2400
+# A real HUD alliance total changes dozens of times; a frozen misread does not change at all.
+MIN_HUD_SCORE_CHANGES = 5
 CODE_PATHS = ['js', 'tools/nn', 'tools/node-env.mjs', 'tools/resolve-hook.mjs', 'tools/headless.mjs', 'package.json']
 # Live left-trench start used by the 549-point match; the simulator benchmark starts there too.
 SIM_POSE = '-3.7415,-3.414,-.2803'
@@ -169,18 +173,22 @@ def champion_candidate(champion):
     return normalize({'name': champion['name'], 'commit': champion['commit'], 'params': champion.get('params', {})})
 
 
-def without_inert(params):
-    """recirc_* settings do nothing while recirculation is off; leaving them out keeps one id per behaviour."""
-    if params.get('recirc'):
-        return params
-    return {k: v for k, v in params.items() if not k.startswith('recirc_')}
+def without_inert(params, schema=None):
+    """Drop settings that do nothing because their switch is off, so one behaviour has one id.
+
+    A schema entry names its switch with `requires` (zone_* needs zone_sweep, for example);
+    recirc_* settings need recirc.
+    """
+    def needs(name):
+        return (schema or {}).get(name, {}).get('requires') or ('recirc' if name.startswith('recirc_') else None)
+    return {k: v for k, v in params.items() if not needs(k) or params.get(needs(k))}
 
 
 def mutate(params, schema, sigma, rng, changes=None):
     """Perturb a few knobs of the champion in normalized units, retrying until the behaviour changes."""
     for _ in range(20):
-        out = without_inert(_mutate_once(params, schema, sigma, rng, changes))
-        if out != without_inert(params):
+        out = without_inert(_mutate_once(params, schema, sigma, rng, changes), schema)
+        if out != without_inert(params, schema):
             return out
     return out
 
@@ -236,7 +244,9 @@ def verdict(challenger, champion, *, confirm=3, margin=25., noise=60.):
     var_c = statistics.variance(challenger) if len(challenger) > 1 else spread ** 2
     var_k = statistics.variance(champion) if len(champion) > 1 else spread ** 2
     se = math.sqrt(max(var_c, 25. ** 2) / len(challenger) + max(var_k, 25. ** 2) / len(champion))
-    if mean_c - mean_k >= margin and (mean_c - mean_k) / se >= 1.0:
+    # The median must agree, so one outlier (a misread score, a lucky match) cannot carry a promotion.
+    typical = statistics.median(challenger) - mean_k >= margin / 2
+    if mean_c - mean_k >= margin and (mean_c - mean_k) / se >= 1.0 and typical:
         return 'promote'
     return 'reject' if len(challenger) >= confirm + 2 else 'evaluate'
 
@@ -499,13 +509,61 @@ def run_live_match(fm, args, keyboard, gamepad, champion, candidate, window, lab
     return outcome, window, log_path
 
 
+def hud_score_changes(log_path):
+    """How often the HUD's blue score changed during the match, from the frames in a match log."""
+    path = ROOT / log_path
+    if not path.exists():
+        return None
+    last, changes = None, 0
+    with path.open(encoding='utf-8') as file:
+        for line in file:
+            if '"frame"' not in line:
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if row.get('type') != 'frame':
+                continue
+            blue = ((row.get('observation') or {}).get('scores') or {}).get('blue')
+            if blue is not None and blue != last:
+                changes += last is not None
+                last = blue
+    return changes
+
+
+def score_problem(score, source, start_pose, log_path):
+    """Why a recorded live score cannot be trusted, or None.
+
+    The results screen's personal breakdown is read directly. The fallback, the HUD alliance
+    total, once recorded 2921 and 2920 after an OCR misread stuck at the start of a match.
+    """
+    if score is None:
+        return None
+    if score > PLAUSIBLE_MAX:
+        return 'implausible_score'
+    if source != 'alliance_total':
+        return None
+    start = ((start_pose or {}).get('scores') or {}).get('blue')
+    if start not in (None, 0):
+        return 'hud_score_misread_at_start'
+    changes = hud_score_changes(log_path)
+    if changes is not None and changes < MIN_HUD_SCORE_CHANGES and score > 60:
+        return 'hud_score_frozen'
+    return None
+
+
 def record_live(candidate, outcome, log_path, reference):
     fm_valid = outcome.get('reason') == 'match_end'
     score, source = live_score(outcome)
     personal = outcome.get('personal_score') or {}
+    problem = score_problem(score, source, outcome.get('start_pose'), log_path.relative_to(ROOT)) if fm_valid else None
+    if problem:
+        print(f'  Not counting {score} ({source}): {problem}.', file=sys.stderr)
     row = {'time': datetime.now().isoformat(timespec='seconds'), 'kind': 'live', 'candidate': candidate,
            'code': worktree_info() if candidate['commit'] == 'WORKTREE' else {'commit': candidate['commit']},
-           'valid': bool(fm_valid and score is not None), 'reason': outcome.get('reason'), 'score': score,
+           'valid': bool(fm_valid and score is not None and not problem), 'reason': problem or outcome.get('reason'),
+           'score': score,
            'score_source': source, 'alliance_total': (outcome.get('final_score') or {}).get('blue'),
            'fuel_by_period': personal.get('fuel_by_period'), 'log': str(log_path.relative_to(ROOT)),
            'start_pose': outcome.get('start_pose'), 'observed_match_s': outcome.get('observed_match_s')}
@@ -783,6 +841,38 @@ def cmd_parity(args):
     return 0
 
 
+def cmd_revalidate(args):
+    """Re-check every recorded live score with the current rules and rewrite the history."""
+    rows = read_history()
+    changed = 0
+    for row in rows:
+        if row.get('kind') != 'live' or not row.get('valid'):
+            continue
+        problem = score_problem(row.get('score'), row.get('score_source'), row.get('start_pose'), row.get('log', ''))
+        if problem:
+            print(f'  {row["time"]}  {row["candidate"]["name"]}: {row["score"]} ({row["score_source"]}) -> {problem}')
+            row['valid'], row['reason'] = False, problem
+            changed += 1
+    if changed:
+        shutil.copyfile(HISTORY_FILE, HISTORY_FILE.with_suffix('.jsonl.bak'))
+        HISTORY_FILE.write_text(''.join(json.dumps(row) + '\n' for row in rows), encoding='utf-8')
+        print(f'Marked {changed} scores invalid. The old history is in {HISTORY_FILE.with_suffix(".jsonl.bak").name}.')
+    else:
+        print('Every recorded live score passes the current checks.')
+    champion = load_json(CHAMPION_FILE, None)
+    promoted = champion.get('promoted') if champion else None
+    if promoted and changed:
+        cid = champion_candidate(champion)['id']
+        stats = summary(scores_for(rows, cid, promoted.get('by', 'live')))
+        previous = summary(scores_for(rows, normalize({**promoted['from'], 'name': promoted['from']['name']})['id'],
+                                      promoted.get('by', 'live')))
+        champion['promoted'] = {**promoted, 'stats': stats, 'revalidated': datetime.now().isoformat(timespec='seconds')}
+        save_json(CHAMPION_FILE, champion)
+        print(f'Champion {champion["name"]} after revalidation: {stats}; the champion it replaced: {previous}.')
+    print_status()
+    return 0
+
+
 def cmd_promote(args):
     rows = read_history()
     matches = [r['candidate'] for r in rows if r['candidate']['id'] == args.id]
@@ -837,6 +927,7 @@ def main():
     an = sub.add_parser('analyze', help='break a live log down by period and time leaks')
     an.add_argument('logs', nargs='+', type=Path)
 
+    sub.add_parser('revalidate', help='re-check recorded live scores (for example OCR misreads) and fix the history')
     pr = sub.add_parser('promote', help='pin a challenger from history as the champion')
     pr.add_argument('id')
 
@@ -851,7 +942,7 @@ def main():
         return 0
     if args.command == 'analyze':
         return max(analyze(path) for path in args.logs)
-    return {'play': cmd_play, 'live': cmd_live, 'sim': cmd_sim, 'promote': cmd_promote,
+    return {'play': cmd_play, 'live': cmd_live, 'sim': cmd_sim, 'promote': cmd_promote, 'revalidate': cmd_revalidate,
             'parity': cmd_parity}[args.command](args)
 
 

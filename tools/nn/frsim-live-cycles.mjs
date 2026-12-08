@@ -75,8 +75,11 @@ function fuelAhead(pos, fuel, vx, vz, range, width) {
 }
 
 export class LiveCycles {
-  constructor(speed) {
+  constructor(speed, params = null) {
     this.speed = speed;
+    // Dark-shift pile thresholds; the defaults are the values the 549-point controller used.
+    this.pile = { seek: params?.pile_seek ?? false, minFuel: params?.pile_min_fuel ?? 28,
+      margin: params?.pile_margin ?? 17 };
     this.fuel = new FuelMap();
     this.volley = null;
     this.pickup = null;
@@ -260,14 +263,16 @@ export class LiveCycles {
       bank.sweep = null;
       bank.sweepAfter = now + 1.5;
     }
-    if (!bank.sweep && (gap > 1.35 || (bank.reserving && fill < .30)) && now >= bank.sweepAfter
+    const offRoute = gap > 1.35 || (bank.reserving && fill < .30) || (this.pile.seek && !bank.reserving);
+    if (!bank.sweep && offRoute && now >= bank.sweepAfter
         && x > fieldSide + .10 && fill < (bank.reserving ? .74 : .54)) {
       const nav = fieldNavigation(false);
       const maxRun = bank.reserving ? clamp((seconds - returnTime - .42) * 2.5, .82, 2.5) : 3.85;
       const accept = point => bank.reserving || feedLane(point.x, point.z);
       const best = sweepCandidates(robot, visible, nav, false, fieldSide + .06, 2.65, true, { maxRun, accept })[0];
       const alongRoute = fuelAhead(robot.pos, this.fuel.points, replay.executed.vx, replay.executed.vz, maxRun, .53);
-      if (best && best.fuel >= Math.max(bank.reserving ? 15 : 28, alongRoute + (bank.reserving ? 9 : 17))) {
+      if (best && best.fuel >= Math.max(bank.reserving ? 15 : this.pile.minFuel,
+        alongRoute + (bank.reserving ? 9 : this.pile.margin))) {
         bank.sweep = { ...best, until: now + clamp(byDistance(robot.pos, best) / 2.05 + .33, .90, 2.2) };
       }
     }

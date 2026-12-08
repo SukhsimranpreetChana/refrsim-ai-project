@@ -1,12 +1,12 @@
 {
   "format": "frsim-champion-v1",
-  "name": "expert-live-route-549",
-  "commit": "da621407f6b2866cc6cea590b3cf5bca222fc503",
+  "name": "current-code-defaults",
+  "commit": "28ef57d25802ce84cee0e14fb99468530e18c858",
   "controller": "expert-cycles",
   "route": "tools/nn/frsim-4414-live-route.json",
   "adapter": "tools/nn/frsim-4414-transfer-heads.json",
   "params": {},
-  "params_supported": false,
+  "params_supported": true,
   "evidence": {
     "live": [
       {
@@ -18,5 +18,27 @@
       }
     ]
   },
-  "notes": "Pinned so the default cannot regress. This is the commit whose --expert-cycles controller with frsim-4414-live-route.json scored 549 personal FUEL live. The next commit made the adaptive planner the default and scored 145. Only `frsim-train.py live` (or `promote`) should change this file."
+  "notes": "Pinned so the default cannot regress. This is the commit whose --expert-cycles controller with frsim-4414-live-route.json scored 549 personal FUEL live. The next commit made the adaptive planner the default and scored 145. Only `frsim-train.py live` (or `promote`) should change this file.",
+  "promoted": {
+    "at": "2026-12-08T02:38:57",
+    "by": "live",
+    "stats": {
+      "n": 3,
+      "mean": 517.7,
+      "sd": 33.0
+    },
+    "from": {
+      "name": "expert-live-route-549",
+      "commit": "da621407f6b2866cc6cea590b3cf5bca222fc503",
+      "params": {}
+    },
+    "revalidated": "2026-12-08T03:44:32"
+  },
+  "history": [
+    {
+      "name": "expert-live-route-549",
+      "commit": "da621407f6b2866cc6cea590b3cf5bca222fc503",
+      "params": {}
+    }
+  ]
 }

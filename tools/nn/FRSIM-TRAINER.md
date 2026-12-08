@@ -27,7 +27,47 @@ The trainer changes this:
 3. A challenger is promoted only after at least `--confirm` matches (3 by default) with an average at least `--margin` (25) FUEL above the champion, and a gain clearly larger than the match-to-match noise. A challenger that falls clearly behind is dropped early.
 4. The champion is re-run every few matches, so a lucky early score can't set an unreachable bar.
 
-The current champion is the 549-point controller at `da62140`. `parity` confirms that today's code with default settings makes the same 942 of 942 decisions as that commit on the 549 log.
+The current champion is `current-code-defaults` at `28ef57d`: the expert route with default settings. It averages **518** over 3 live trainer matches. `parity` confirms that today's code with default settings makes the same 942 of 942 decisions as the champion on the 549 log.
+
+## The 2921-point scores were misreads
+
+`status` once showed a best live score of 2921 and a champion mean of 1118. Those scores weren't real. In two matches the HUD OCR misread the blue score as 2921 at the start of AUTO. The reader only accepted a score once it had seen it twice, and it rejected any later reading that went down, so the misread stuck for the whole match. With no results-screen breakdown, the trainer recorded the stuck HUD total.
+
+Three fixes:
+
+* **A ceiling on HUD scores.** `frsim-match.py` rejects any score above 60 + 14 points per elapsed second (about 2,440 at the buzzer). If a confirmed score is above the ceiling, it's dropped and a fresh reading replaces it.
+* **Checks before a score counts.** A live score is marked invalid if it's above 2,400, if the HUD total started above 0, or if the HUD score changed fewer than 5 times during the match.
+* **`revalidate`** applies those checks to `history.jsonl` and the champion's stats. It keeps the old file as `history.jsonl.bak`. It has already been run: the real live scores are 445–650.
+
+Promotion now also requires the challenger's **median** to beat the champion, so one outlier can't carry a promotion.
+
+```powershell
+python tools/nn/frsim-train.py revalidate
+```
+
+## Why every match followed the same route
+
+The live driver replays a 1,251-FUEL expert route by match time. At 70 s it drives to wherever the expert was at 70 s, whatever FUEL the camera sees. The earlier challengers only tuned how closely it tracks that route, so every match looked the same.
+
+[frsim-decisions.mjs](frsim-decisions.mjs) adds decisions that leave the route when the field calls for it, then hand back to it. Each one is off in the champion and is a separate challenger:
+
+| Setting | What it does | Main knobs |
+|---|---|---|
+| `zone_sweep` | During a lit window inside the alliance zone, it sweeps the biggest pile within reach if the route won't pass it in the next few seconds. It chains sweeps to clear one side of the zone and keeps shooting while it drives. It only leaves the route if it can be back before the route heads out. | `zone_min_fuel` 8, `zone_margin` 6, `zone_reach_m` 3.2, `zone_speed` 0.9, `zone_horizon_s` 4, `zone_hold` |
+| `full_return` | When the hopper is full during a lit window outside the zone, it comes home early, empties the hopper, then rejoins the route. It skips this if the route is already heading home or the window will close first. | `full_fill` 0.82 |
+| `pile_seek` | Lets the live camera planner leave the route for a big pile during the dark-shift collection trips. | `pile_min_fuel` 28, `pile_margin` 17 |
+
+Simulator screening on 8 paired seeds (72601–72608) against the champion's settings (624 FUEL average):
+
+| Challenger | Average | Change |
+|---|---|---|
+| `full_return` | 651 | **+27** |
+| `zone_sweep` | 643 | +19 |
+| `zone_sweep` + `full_return` | 621 | −3 |
+| `pile_seek` with an 18-FUEL pile and a margin of 8 | 621 | −3 |
+| `pile_seek` | 602 | −22 |
+
+The simulator feeds FUEL where the expert's FUEL was, so it understates `zone_sweep` and `pile_seek`. Only live matches decide.
 
 ## Where the next 450 points are
 
@@ -65,7 +105,9 @@ python tools/nn/frsim-train.py status
 python tools/nn/frsim-train.py play --screen '0,0,2560,1384' --record
 ```
 
-**Train unattended.** This plays champion and challenger matches back to back and restarts each match with **R**. Start the first match yourself after arming with F8. Leave the PC alone while it plays. Press **F8** to stop; progress is saved after every match and the next run continues from there.
+**Train unattended.** This plays champion and challenger matches back to back. Start the first match yourself after arming with F8. Leave the PC alone while it plays. Press **F8** to stop; progress is saved after every match and the next run continues from there.
+
+You don't need to press **Play again**. After each match the trainer presses **R**. If no match has started 5 seconds later, it reads the results screen with OCR and clicks **Play again**, retrying every 2.5 seconds. The button reads "Counting" while the score animation runs, and it isn't clicked then. If it can't find the button twice in a row, it presses Enter, which activates the focused button. After 30 seconds without a new match it stops and saves progress. Each attempt is logged as `play_again_click` or `play_again_not_found` in the match log.
 
 ```powershell
 python tools/nn/frsim-train.py live --screen '0,0,2560,1384' --matches 20
@@ -119,16 +161,18 @@ To start the search over, delete `state.json`. Keep `history.jsonl` for the reco
 ## How challengers are chosen
 
 1. **Curated ideas first.** The trainer tries the entries in [frsim-trainer-seeds.json](frsim-trainer-seeds.json) in order:
-   1. Champion settings on today's code. Commits since `da62140` changed the route tracker in ways the 549 log never exercised, so this measures that drift live.
-   2. End Game recirculation.
-   3. Tighter route rejoin.
-   4. Both of the above.
-   5. Recirculation, parking for the End Game volley only with a real load.
-   6. Recirculation in every lit window.
-   7. Eager recirculation.
-2. **Then random mutations.** It changes one to three settings of the current champion, within the ranges in [frsim-params.mjs](frsim-params.mjs). The step size grows after a promotion and shrinks after rejections. Rejected settings are not retried. Recirculation settings are left out while recirculation is off, since they would do nothing.
+   1. Full return.
+   2. Zone sweep.
+   3. Tighter route rejoin with full return.
+   4. Zone sweep with full return.
+   5. Tighter route rejoin.
+   6. Eager zone sweep: smaller piles, a smaller margin over the route.
+   7. Pile seek in the dark shifts.
+   8. Zone sweep that holds the zone even when the route wants to leave.
+   9. End Game recirculation with a tighter rejoin, then the other recirculation ideas.
+2. **Then random mutations.** It changes one to three settings of the current champion, within the ranges in [frsim-params.mjs](frsim-params.mjs). The step size grows after a promotion and shrinks after rejections. Rejected settings are not retried. Settings whose switch is off are left out, since they would do nothing; a setting names its switch with `requires` in `PARAMS`.
 
-Simulator screening from today, run against the champion's settings on 4 paired seeds (604 FUEL average):
+Earlier simulator screening of the tracking and recirculation ideas, run on older code against the champion's settings on 4 paired seeds (604 FUEL average):
 
 | Challenger | Settings | Change vs champion |
 |---|---|---|
@@ -144,10 +188,11 @@ A random mutation found the tighter rejoin. The simulator rarely leaves the rout
 ## Adding your own idea
 
 1. **Add a setting** to `PARAMS` in [frsim-params.mjs](frsim-params.mjs) with a default that keeps today's behaviour, plus a range or a type.
-2. **Use it** through `this.params.<name>` in [frsim-expert-cycles.mjs](frsim-expert-cycles.mjs) (or `frsim-recirc.mjs`).
-3. **Add a test** to [frsim-recirc.test.mjs](frsim-recirc.test.mjs), and confirm the default setting changes nothing:
+   If it only matters while another setting is on, add `requires: '<switch>'`.
+2. **Use it** through `this.params.<name>` in [frsim-expert-cycles.mjs](frsim-expert-cycles.mjs), [frsim-decisions.mjs](frsim-decisions.mjs) or `frsim-recirc.mjs`.
+3. **Add a test** to [frsim-decisions.test.mjs](frsim-decisions.test.mjs) or [frsim-recirc.test.mjs](frsim-recirc.test.mjs), and confirm the default setting changes nothing:
    ```powershell
-   node --import ./tools/node-env.mjs --test tools/nn/frsim-recirc.test.mjs
+   node --import ./tools/node-env.mjs --test tools/nn/frsim-decisions.test.mjs
    ```
    ```powershell
    python tools/nn/frsim-train.py parity runs/frsim-4414-stockpile-live.jsonl
@@ -164,5 +209,5 @@ node --import ./tools/node-env.mjs --test tools/nn/*.test.mjs
 ```
 
 ```powershell
-cd tools/nn; python -m unittest test_frsim_vision test_frsim_gamepad test_frsim_train
+cd tools/nn; python -m unittest test_frsim_vision test_frsim_gamepad test_frsim_train test_frsim_hud_score test_frsim_play_again
 ```

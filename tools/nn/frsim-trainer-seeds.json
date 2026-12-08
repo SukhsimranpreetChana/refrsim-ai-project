@@ -2,23 +2,68 @@
   "about": "Challengers the trainer tries before random mutations, in order. Each is a set of frsim-params.mjs overrides on the current code. Add your own ideas here.",
   "seeds": [
     {
-      "name": "current-code-defaults",
-      "params": {},
-      "why": "Champion settings on today's code. Commits since da62140 changed expert and live cycles (HUD dropout and stalled-volley recovery) in ways the 549 log never exercised, so this measures that drift live."
+      "name": "full-return",
+      "params": {
+        "full_return": true
+      },
+      "why": "Cycle on the hopper, not the clock: outside the zone in a lit window with a full hopper, come home and empty it now. Simulator +27 over 8 paired seeds."
     },
     {
-      "name": "recirc-endgame",
+      "name": "zone-sweep",
       "params": {
-        "recirc": true
+        "zone_sweep": true
       },
-      "why": "The 549 match parked empty for ~9 s of End Game with 30-40 FUEL in view. Collect HUB outflow instead."
+      "why": "In lit windows inside the zone, drive slowly through the FUEL actually seen there when the route's next few seconds pass over empty carpet. Simulator +14 over 8 paired seeds."
+    },
+    {
+      "name": "tighter-rejoin-full-return",
+      "params": {
+        "rejoin_gap_m": 1.477,
+        "full_return": true
+      },
+      "why": "The best live setting so far (tighter rejoin, 554 over 4 matches on earlier code) with the best simulator decision."
+    },
+    {
+      "name": "zone-sweep-full-return",
+      "params": {
+        "zone_sweep": true,
+        "full_return": true
+      },
+      "why": "Both decisions. Simulator +2: they overlap there, but live the zone is less like the expert's."
     },
     {
       "name": "tighter-rejoin",
       "params": {
         "rejoin_gap_m": 1.477
       },
-      "why": "Rejoin the expert route sooner after drifting off it. Best simulator screen so far: +38 over 4 paired seeds."
+      "why": "554 over 4 live matches on earlier code, against the champion's 518. Needs re-measuring on the current code."
+    },
+    {
+      "name": "zone-sweep-eager",
+      "params": {
+        "zone_sweep": true,
+        "zone_min_fuel": 6,
+        "zone_margin": 4,
+        "zone_speed": 1.0
+      },
+      "why": "Sweep the zone more readily. Neutral in the simulator, where the replayed path already crosses most zone FUEL."
+    },
+    {
+      "name": "pile-seek",
+      "params": {
+        "pile_seek": true,
+        "pile_min_fuel": 18,
+        "pile_margin": 8
+      },
+      "why": "In dark shifts, divert to bigger piles to feed even while on the route. Simulator -3."
+    },
+    {
+      "name": "zone-sweep-hold",
+      "params": {
+        "zone_sweep": true,
+        "zone_hold": true
+      },
+      "why": "Keep cleaning up zone FUEL in a lit window even when the route wants to leave the zone."
     },
     {
       "name": "recirc-endgame-tighter-rejoin",
@@ -35,6 +80,13 @@
         "settle_min_fill": 0.25
       },
       "why": "Only park for the End Game volley with a real load; otherwise recirculate."
+    },
+    {
+      "name": "recirc-endgame",
+      "params": {
+        "recirc": true
+      },
+      "why": "The 549 match parked empty for ~9 s of End Game with 30-40 FUEL in view. Collect HUB outflow instead."
     },
     {
       "name": "recirc-all-windows",

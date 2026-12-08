@@ -20,7 +20,7 @@ Run the controller from PowerShell in the GitHub checkout. Use the game window's
 python tools/nn/frsim-train.py play --screen '0,0,2560,1384' --record
 ```
 
-This plays the **champion**: the best controller measured live so far, pinned in `frsim-champion.json`. Today that's the expert route at commit `da62140`, which scored 549 personal FUEL. The adaptive cycles described below scored 145–271 live. To improve the champion without losing ground, use the champion/challenger trainer in [FRSIM-TRAINER.md](FRSIM-TRAINER.md).
+This plays the **champion**: the best controller measured live so far, pinned in `frsim-champion.json`. Today that's the expert route with default settings at commit `28ef57d`, which averages 518 personal FUEL over 3 live trainer matches. The adaptive cycles described below scored 145–271 live. To improve the champion without losing ground, use the champion/challenger trainer in [FRSIM-TRAINER.md](FRSIM-TRAINER.md).
 
 To run the adaptive driver directly instead:
 

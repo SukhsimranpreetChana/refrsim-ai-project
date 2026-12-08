@@ -39,6 +39,32 @@ export const PARAMS = {
     help: 'How far from the robot to look for a FUEL cluster.' },
   recirc_min_fuel: { default: 9, min: 4, max: 25, kind: 'int',
     help: 'Smallest number of visible FUEL along a sweep worth the trip.' },
+
+  // Live decisions (frsim-decisions.mjs). A knob with `requires` does nothing while that switch is off.
+  zone_sweep: { default: false, kind: 'bool',
+    help: 'In a lit window inside the alliance zone, drive through the densest FUEL seen there instead of the replayed path.' },
+  zone_min_fuel: { default: 8, min: 3, max: 20, kind: 'int', requires: 'zone_sweep',
+    help: 'Smallest number of FUEL along a zone sweep worth leaving the route for.' },
+  zone_margin: { default: 6, min: 0, max: 15, kind: 'int', requires: 'zone_sweep',
+    help: 'How many more FUEL a zone sweep must reach than the route is about to drive through.' },
+  zone_reach_m: { default: 3.2, min: 1.5, max: 5.0, kind: 'float', requires: 'zone_sweep',
+    help: 'Longest zone sweep considered, in meters.' },
+  zone_speed: { default: 0.9, min: 0.8, max: 3.6, kind: 'float', requires: 'zone_sweep',
+    help: 'Drive speed through a zone sweep (m/s). Slower picks up more of a pile.' },
+  zone_horizon_s: { default: 4.0, min: 1.5, max: 8.0, kind: 'float', requires: 'zone_sweep',
+    help: 'How many seconds of the route ahead to compare a zone sweep against.' },
+  zone_hold: { default: false, kind: 'bool', requires: 'zone_sweep',
+    help: 'Keep sweeping zone FUEL when the route wants to leave the zone in a lit window.' },
+  full_return: { default: false, kind: 'bool',
+    help: 'Outside the zone in a lit window with a full hopper, come home and empty it now instead of on the route\'s schedule.' },
+  full_fill: { default: 0.82, min: 0.5, max: 0.98, kind: 'float', requires: 'full_return',
+    help: 'Hopper reading that counts as full.' },
+  pile_seek: { default: false, kind: 'bool',
+    help: 'In a dark shift, look for a bigger FUEL pile to collect and feed even while the robot is on the route.' },
+  pile_min_fuel: { default: 28, min: 10, max: 40, kind: 'int',
+    help: 'Smallest pile worth leaving the route for in a dark shift.' },
+  pile_margin: { default: 17, min: 4, max: 30, kind: 'int',
+    help: 'How many more FUEL a dark-shift pile must hold than the route is about to drive through.' },
 };
 
 export function defaultParams() {

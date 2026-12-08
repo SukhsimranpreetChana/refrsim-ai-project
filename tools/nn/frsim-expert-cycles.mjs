@@ -11,6 +11,7 @@ import { LiveCycles } from './frsim-live-cycles.mjs';
 import { AdaptiveCycles } from './frsim-adaptive-cycles.mjs';
 import { defaultParams, validateParams } from './frsim-params.mjs';
 import { Recirculation } from './frsim-recirc.mjs';
+import { FieldDecisions } from './frsim-decisions.mjs';
 
 const episode = JSON.parse(readFileSync(new URL('./frsim-4414-expert-route.json', import.meta.url)));
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
@@ -117,8 +118,10 @@ export class ExpertCycles {
     this.heading = null;
     this.refillOffsets = new Map();
     this.adaptiveRefill = route.adaptive_refill ? new AdaptiveRefill(route.adaptive_refill) : null;
-    this.live = route.live_cycles ? new LiveCycles(this.speed) : null;
+    this.live = route.live_cycles ? new LiveCycles(this.speed, this.params) : null;
     this.recirc = this.params.recirc ? new Recirculation(this.params, this.speed) : null;
+    const decisions = new FieldDecisions(this.params, this.speed);
+    this.decisions = decisions.enabled() ? decisions : null;
     this.adaptivePilot = null;
     this.adaptivePhase = null;
     this.emptyFinishAt = null;
@@ -204,6 +207,19 @@ export class ExpertCycles {
   command(robot, model, input) {
     if (this.adaptivePilot) return this.adaptivePilot.command(robot, model, input);
     let control = this.routeCommand(robot, model, input);
+    if (this.decisions && this.startedOnRoute) {
+      const plan = this.decisions.update(robot, input, this.live?.fuel.points ?? input.fuel, control,
+        { t: this.matchTime(input), poseAt: this.poseAt });
+      if (plan) {
+        let ctl = keyboardCommand(robot, plan.command, input, { analog: true, keyboardTurnRate: gamepadTurnRate,
+          keepHome: plan.kind === 'zone_sweep' || plan.kind === 'full_volley' });
+        ctl.reasons.unshift(plan.kind);
+        ctl.solo_plan = plan;
+        if (this.live) ctl = this.live.shape(robot, input, ctl);
+        this.guard.previous = ctl.executed;
+        return gamepadControl(ctl, input, robot, this.speed);
+      }
+    }
     if (this.recirc && this.startedOnRoute) {
       const routeSpeed = Math.hypot(control.executed.vx, control.executed.vz);
       const trip = this.recirc.update(robot, input, this.live?.fuel.points ?? input.fuel, routeSpeed);

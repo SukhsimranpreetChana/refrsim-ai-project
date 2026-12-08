@@ -26,6 +26,7 @@ from frsim_hud import (CONSOLE_FLAGS, HEIGHT, HUB_BADGE_X, WIDTH, badge_light, p
 from frsim_live_vision import LiveVision
 from frsim_match_drive import MatchDrive, VirtualXbox, game_window_matches
 from frsim_match_report import MatchMetrics, blue_results_anchor, read_score_evidence, results_crop
+from frsim_play_again import click_screen, find_play_again, frame_to_screen
 from frsim_space_test import KEY_UP, PLAYING_PHASES, VK_F8, WindowsKeyboard
 from frsim_video import crop_arg
 
@@ -41,6 +42,10 @@ PERSONAL_FUEL = 'game_personal_breakdown'
 SIDES = ('blue', 'red')
 END_READBACK_SECONDS = 4.0
 RESULTS_WAIT_SECONDS = 10.0
+# R does not always restart from the results screen. After it has had a chance, click Play again,
+# which stays disabled while the score is counting, so keep trying for a while.
+RESTART_TIMEOUT = 30.
+PLAY_AGAIN_AFTER, PLAY_AGAIN_EVERY = 5., 2.5
 HUD_MAX_AGE = 1.45
 HUD_CLOCK_GRACE = 3.4
 BATCH_FOCUS_WAIT = 25.
@@ -48,6 +53,7 @@ PHASE_CLOCKS = {
     'auto': (0, 20), 'transition': (130, 140), 'shift1': (105, 130),
     'shift2': (80, 105), 'shift3': (55, 80), 'shift4': (30, 55), 'endgame': (0, 30),
 }
+SCORE_CEILING_BASE, SCORE_CEILING_RATE = 60, 14
 PREVIOUS_PHASE = {
     'auto': 'starting', 'transition': 'auto_scoring', 'shift1': 'transition', 'shift2': 'shift1',
     'shift3': 'shift2', 'shift4': 'shift3', 'endgame': 'shift4',
@@ -176,6 +182,21 @@ def read_board(hud, read_scores):
     return phase, clock, scores
 
 
+def score_ceiling(phase, clock, teleop):
+    """Most points an alliance can plausibly have at this point of a match.
+
+    One robot averages under 8 points a second even in the 1,251-point expert replay, so 14 a
+    second plus a margin leaves room for any real score while rejecting OCR misreads.
+    """
+    if phase == 'auto':
+        elapsed = 20 - (clock if clock is not None else 0)
+    elif phase in PHASE_CLOCKS:
+        elapsed = 160 - (clock if clock is not None else PHASE_CLOCKS[phase][0])
+    else:
+        elapsed = 170 if teleop else 0
+    return SCORE_CEILING_BASE + SCORE_CEILING_RATE * max(0, elapsed)
+
+
 class LiveHud:
     """Keep OCR off the key-hold watchdog's critical path."""
 
@@ -227,7 +248,16 @@ class LiveHud:
                 self.updated = self.job_time
                 self.teleop |= phase in PLAYING_PHASES and phase != 'auto'
             self.zero_end_reads = self.zero_end_reads + 1 if phase == 'endgame' and clock == self.clock == 0 else 0
+            ceiling = score_ceiling(self.phase, self.clock, self.teleop)
             for side, points in scores.items():
+                # A misread such as 2921 at the start of AUTO once stuck for a whole match: the
+                # first confirmation accepted it and every real (lower) reading looked like a drop.
+                if self.confirmed.get(side, 0) > ceiling:
+                    self.confirmed.pop(side, None)
+                    self.score_time.pop(side, None)
+                    self.prior_scores.pop(side, None)
+                if points is not None and points > ceiling:
+                    points = None
                 if points is not None:
                     prior = self.prior_scores.get(side)
                     if prior is not None and self.job_time - prior[1] <= 3. and prior[0] >= self.confirmed.get(side, 0):
@@ -294,6 +324,7 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
     adaptive_started = False
     last_wait_log = -math.inf
     retried_restart = False
+    next_play_again, play_again_misses = 0., 0
     captured = 0.
     turn_keys = None
     score_held = False
@@ -422,7 +453,7 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
                             resetting, armed_at = True, timestamp
                             board, pose = LiveHud(pool), LiveVision()
                             continue
-                    if resetting and timestamp - armed_at > 12.:
+                    if resetting and timestamp - armed_at > RESTART_TIMEOUT:
                         finish = 'restart_unconfirmed'
                         break
                     if (resetting and args.restart_key == 'r' and not retried_restart and timestamp - armed_at >= 4.
@@ -430,6 +461,14 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
                         retried_restart = True
                         log.emit('restart_retry', capture_s=timestamp)
                         stopped = press_game_key(keyboard, window, args.window_title, ord('R'), 1.1)
+                        if stopped:
+                            finish = stopped
+                            break
+                    if (resetting and phase not in PLAYING_PHASES and timestamp - armed_at >= PLAY_AGAIN_AFTER
+                            and timestamp >= next_play_again):
+                        next_play_again = timestamp + PLAY_AGAIN_EVERY
+                        stopped, found = play_again(args, keyboard, window, frame, log, timestamp, play_again_misses)
+                        play_again_misses = 0 if found else play_again_misses + 1
                         if stopped:
                             finish = stopped
                             break
@@ -617,6 +656,25 @@ def press_game_key(keyboard, window, title, code, seconds):
     finally:
         keyboard.key_events((code,), KEY_UP)
     return None
+
+
+def play_again(args, keyboard, window, frame, log, timestamp, misses):
+    """Click the results screen's Play again button. Returns (stop reason or None, whether it was found)."""
+    spot = find_play_again(frame)
+    if spot is None:
+        log.emit('play_again_not_found', capture_s=round(timestamp, 3), misses=misses + 1)
+        if misses >= 2:
+            # Counting is long over by now, and the button keeps keyboard focus.
+            return press_game_key(keyboard, window, args.window_title, 0x0D, .08), False
+        return None, False
+    if not game_window_matches(window, keyboard.foreground(), args.window_title):
+        return 'focus_lost', True
+    if keyboard.key_down(VK_F8):
+        return 'disarmed', True
+    x, y = frame_to_screen(spot, args.screen)
+    click_screen(x, y)
+    log.emit('play_again_click', capture_s=round(timestamp, 3), frame_xy=[round(v) for v in spot], screen_xy=[x, y])
+    return None, True
 
 
 def restart_game(args, keyboard, window):

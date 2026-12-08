@@ -127,11 +127,16 @@ export function sweepCandidates(robot, input, nav, atHome, minX = -7.70, maxX = 
     const d = distance(robot.pos, target);
     if (d < .60) continue;
     const ux = (target.x - x) / d, uz = (target.z - z) / d;
-    const through = options ? 1.18 : .65;
-    const end = {
+    const endAt = through => ({
       x: clamp(target.x + through * ux, atHome ? -7.70 : minX, atHome ? homeX : input.phase === 'auto' ? -.06 : maxX),
       z: clamp(target.z + through * uz, -3.49, 3.49),
-    };
+    });
+    let end = endAt(options ? 1.18 : .65);
+    // FUEL piles up against walls and in corners: stop short of the wall instead of giving up on it.
+    for (const through of options?.backoff ? [.85, .55, .25] : []) {
+      if (nav.free(end.x, end.z)) break;
+      end = endAt(through);
+    }
     if (!nav.free(end.x, end.z) || (straight && !nav.los(x, z, end.x, end.z))
         || (options?.accept && !options.accept(end))) continue;
     const run = options ? distance(robot.pos, end) : d + .90;

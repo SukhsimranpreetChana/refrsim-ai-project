@@ -1,0 +1,106 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { BLUE } from '../../js/constants.js';
+import { ROBOTS } from '../../js/robotConfigs.js';
+import { FieldDecisions, routeOutlook } from './frsim-decisions.mjs';
+import { ExpertCycles } from './frsim-expert-cycles.mjs';
+import { PARAMS, defaultParams, validateParams } from './frsim-params.mjs';
+
+const robotAt = (x, z, yaw = 0) => ({ pos: { x, z }, yaw, cfg: ROBOTS['4414'], alliance: BLUE });
+const camera = { basis: [[0, 0, 1], [0, -1, 0], [1, 0, 0]] };
+// FUEL fed into the far corner of the alliance zone, away from where the route is heading.
+const cornerPile = Array.from({ length: 16 }, (_, i) => [-7.35 + .14 * (i % 4), -3.0 + .14 * Math.floor(i / 4)]);
+const frame = (time, extra = {}) => ({
+  capture_s: time, phase: 'shift2', clock_s: 95, clock_age_s: 0, hub_lights: { blue: true, red: false },
+  scores: { blue: 300, red: 0 }, inside_blue_zone: true, position_x_m: -6.2, position_z_m: 1.2,
+  yaw_rad: 3.1, yaw_source: 'rear_rail', observed_hopper_fill: .3, hopper_fill: .3, high_hopper_fuel: false,
+  velocity_mps: [0, 0], fuel: cornerPile, camera, trench_open: false, ...extra,
+});
+// A route that stays home and drifts along the empty upper side of the zone.
+const homeRoute = { t: 70, poseAt: t => ({ x: -6.2 - .05 * (t - 70), z: 1.2 + .1 * (t - 70), yaw: 3.1 }) };
+const routeControl = (target, vx = -.2, vz = .4) => ({
+  solo_plan: { kind: 'expert_cycle', target }, executed: { vx, vz, omega: 0, intake: true, shoot: true },
+});
+
+test('decision settings default to off and declare the switch they need', () => {
+  const params = defaultParams();
+  assert.equal(params.zone_sweep, false);
+  assert.equal(params.full_return, false);
+  assert.equal(params.pile_seek, false);
+  assert.equal(params.pile_min_fuel, 28);
+  assert.equal(params.pile_margin, 17);
+  for (const [name, spec] of Object.entries(PARAMS)) {
+    if (name.startsWith('zone_') && name !== 'zone_sweep') assert.equal(spec.requires, 'zone_sweep', name);
+    if (spec.requires) assert.ok(PARAMS[spec.requires]?.kind === 'bool', name);
+  }
+  assert.equal(new ExpertCycles().decisions, null, 'the champion never consults the decisions');
+});
+
+test('a zone sweep heads for FUEL the route is not going to cross', () => {
+  const decisions = new FieldDecisions(validateParams({ zone_sweep: true }), 4.3);
+  // Within reach of the corner pile, with the route drifting away from it toward the other side.
+  const awayRoute = { t: 70, poseAt: t => ({ x: -6.2, z: -.9 + .35 * (t - 70), yaw: 1.57 }) };
+  const plan = decisions.update(robotAt(-6.2, -.9, 3.1), frame(0, { position_z_m: -.9 }), cornerPile,
+    routeControl({ x: -6.2, z: -.8 }, 0, .35), awayRoute);
+  assert.ok(plan, 'expected a zone sweep');
+  assert.equal(plan.kind, 'zone_sweep');
+  assert.ok(plan.target.z < -1.5, 'goes to the corner pile');
+  assert.ok(plan.command.intake && plan.command.shoot, 'collects and keeps shooting');
+  assert.ok(Math.hypot(plan.command.vx, plan.command.vz) <= validateParams({}).zone_speed + 1e-9 + .01);
+  assert.equal(decisions.counts.zone_sweeps, 1);
+});
+
+test('a zone sweep leaves the route alone when the route already drives through the FUEL', () => {
+  const decisions = new FieldDecisions(validateParams({ zone_sweep: true }), 4.3);
+  const throughPile = { t: 70, poseAt: t => ({ x: -7.3, z: -3.0 + .3 * (t - 70), yaw: 1.57 }) };
+  const plan = decisions.update(robotAt(-7.3, -3.2), frame(0, { position_x_m: -7.3, position_z_m: -3.2 }), cornerPile,
+    routeControl({ x: -7.3, z: -3.1 }, 0, .4), throughPile);
+  assert.equal(plan, null);
+  assert.ok(routeOutlook(throughPile, cornerPile, 4).fuel >= 12);
+});
+
+test('a zone sweep does not start when the route is about to leave the zone', () => {
+  const decisions = new FieldDecisions(validateParams({ zone_sweep: true }), 4.3);
+  const leaving = { t: 82, poseAt: t => ({ x: -6.2 + 2.2 * (t - 82), z: 1.2, yaw: 0 }) };
+  assert.ok(routeOutlook(leaving, cornerPile, 4).leaveIn < 1.5);
+  const plan = decisions.update(robotAt(-6.2, 1.2), frame(0), cornerPile, routeControl({ x: -6.0, z: 1.2 }), leaving);
+  assert.equal(plan, null);
+});
+
+test('no zone sweep in a dark shift or outside the zone', () => {
+  const decisions = new FieldDecisions(validateParams({ zone_sweep: true }), 4.3);
+  const dark = frame(0, { phase: 'shift1', clock_s: 120, hub_lights: { blue: false, red: true } });
+  assert.equal(decisions.update(robotAt(-6.2, 1.2), dark, cornerPile, routeControl({ x: -6.2, z: 1.2 }), homeRoute), null);
+  const outside = frame(0, { inside_blue_zone: false, position_x_m: -2.0 });
+  assert.equal(decisions.update(robotAt(-2.0, 1.2), outside, cornerPile, routeControl({ x: -2.2, z: 1.2 }), homeRoute), null);
+});
+
+test('a full hopper in a lit window comes home, empties, then hands back to the route', () => {
+  const decisions = new FieldDecisions(validateParams({ full_return: true }), 4.3);
+  const out = { phase: 'endgame', clock_s: 25, inside_blue_zone: false, position_x_m: -1.2, position_z_m: 1.5,
+    observed_hopper_fill: .9, hopper_fill: .9, hub_lights: { blue: true, red: true } };
+  const away = routeControl({ x: -.5, z: 1.5 }, 2, 0);
+  const going = decisions.update(robotAt(-1.2, 1.5), frame(0, out), [], away);
+  assert.equal(going?.kind, 'full_return');
+  assert.ok(going.command.vx < 0, 'drives home');
+  assert.ok(going.target.x < -4.24, 'to a scoring spot inside the zone');
+  const home = { ...out, inside_blue_zone: true, position_x_m: -5.2 };
+  const volley = decisions.update(robotAt(-5.2, 1.5), frame(2, home), [], away);
+  assert.equal(volley?.kind, 'full_volley');
+  assert.ok(volley.command.shoot && Math.hypot(volley.command.vx, volley.command.vz) === 0);
+  const empty = { ...home, observed_hopper_fill: .02, hopper_fill: .02 };
+  assert.equal(decisions.update(robotAt(-5.2, 1.5), frame(3, empty), [], away)?.kind, 'full_volley');
+  assert.equal(decisions.update(robotAt(-5.2, 1.5), frame(3.6, empty), [], away), null, 'hands back once empty');
+  assert.equal(decisions.counts.full_returns, 1);
+});
+
+test('no full return while the route is already heading home, in a dark shift, or with room left', () => {
+  const decisions = new FieldDecisions(validateParams({ full_return: true }), 4.3);
+  const out = { phase: 'endgame', clock_s: 25, inside_blue_zone: false, position_x_m: -1.2, position_z_m: 1.5,
+    observed_hopper_fill: .9, hopper_fill: .9, hub_lights: { blue: true, red: true } };
+  assert.equal(decisions.update(robotAt(-1.2, 1.5), frame(0, out), [], routeControl({ x: -4.6, z: 1.5 })), null);
+  const dark = { ...out, phase: 'shift1', clock_s: 120, hub_lights: { blue: false, red: true } };
+  assert.equal(decisions.update(robotAt(-1.2, 1.5), frame(0, dark), [], routeControl({ x: -.5, z: 1.5 })), null);
+  const room = { ...out, observed_hopper_fill: .5, hopper_fill: .5 };
+  assert.equal(decisions.update(robotAt(-1.2, 1.5), frame(0, room), [], routeControl({ x: -.5, z: 1.5 })), null);
+});

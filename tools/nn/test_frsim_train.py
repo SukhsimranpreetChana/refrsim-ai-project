@@ -46,6 +46,10 @@ class Verdict(TestCase):
         # 549 -> 145 should never have become the default.
         self.assertEqual(train.verdict([145], [549, 507]), 'reject')
 
+    def test_two_outliers_cannot_carry_a_promotion(self):
+        # The mean and its standard error say promote; the typical match says no better than the champion.
+        self.assertEqual(train.verdict([530, 535, 540, 800, 820], [540, 560, 549, 552]), 'reject')
+
     def test_promotion_refuses_code_that_changed_after_the_matches(self):
         champion = {'name': 'old', 'commit': 'abc', 'params': {}}
         info = {'commit': 'def', 'dirty': False, 'fingerprint': 'code-new'}
@@ -82,6 +86,14 @@ class Mutation(TestCase):
                 self.assertNotEqual(child, train.without_inert(parent))
                 if not child.get('recirc'):
                     self.assertFalse([k for k in child if k.startswith('recirc_')], child)
+
+    def test_settings_named_by_requires_are_inert_without_their_switch(self):
+        schema = {'zone_sweep': {'default': False, 'kind': 'bool'},
+                  'zone_min_fuel': {'default': 8, 'min': 3, 'max': 20, 'kind': 'int', 'requires': 'zone_sweep'}}
+        self.assertEqual(train.without_inert({'zone_min_fuel': 6}, schema), {})
+        self.assertEqual(train.without_inert({'zone_sweep': True, 'zone_min_fuel': 6}, schema),
+                         {'zone_sweep': True, 'zone_min_fuel': 6})
+        self.assertEqual(train.without_inert({'recirc_min_fuel': 6}), {})
 
     def test_ids_are_stable_and_depend_on_params(self):
         with patch.object(train, 'worktree_fingerprint', return_value='abc'):
@@ -220,6 +232,35 @@ class Analysis(TestCase):
         self.assertGreater(leak['parked_empty_while_lit_s'], 10)
         self.assertGreater(leak['lit_without_points_s'], 10)
 
+
+
+class ScoreValidation(TestCase):
+    def match_log(self, scores):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        path = Path(folder.name) / 'match.jsonl'
+        path.write_text(''.join(json.dumps({'type': 'frame', 'observation': {'scores': {'blue': score}}}) + '\n'
+                                for score in scores), encoding='utf-8')
+        return path
+
+    def test_a_score_no_robot_could_reach_is_rejected(self):
+        self.assertEqual(train.score_problem(2921, 'personal_fuel', None, None), 'implausible_score')
+
+    def test_the_personal_breakdown_is_trusted(self):
+        self.assertIsNone(train.score_problem(650, 'personal_fuel', {'scores': {'blue': 2921}}, None))
+
+    def test_a_hud_total_that_started_nonzero_is_a_misread(self):
+        start = {'scores': {'blue': 2121}}
+        self.assertEqual(train.score_problem(2120, 'alliance_total', start, None), 'hud_score_misread_at_start')
+
+    def test_a_hud_total_that_never_moved_is_frozen(self):
+        log = self.match_log([0, 0, 1900, 1900, 1900, 1900])
+        self.assertEqual(train.hud_score_changes(log), 1)
+        self.assertEqual(train.score_problem(1900, 'alliance_total', {'scores': {'blue': 0}}, log), 'hud_score_frozen')
+
+    def test_a_hud_total_that_counted_up_is_kept(self):
+        log = self.match_log([0, 12, 40, 64, 64, 120, 260, 410, 520])
+        self.assertIsNone(train.score_problem(520, 'alliance_total', {'scores': {'blue': 0}}, log))
 
 if __name__ == '__main__':
     main()
