@@ -177,10 +177,11 @@ function clearOfBlockage(x, z, proposal, input, nav) {
 }
 
 export class DrivePlanner {
-  constructor({ analog = false, solo = false, feed = false, headingBudget = DEFAULT_HEADING_BUDGET,
-    headingTurnRate = FRSIM_HEADING_TURN_RATE } = {}) {
+  constructor({ analog = false, solo = false, feed = false, soloPlanner = null,
+    headingBudget = DEFAULT_HEADING_BUDGET, headingTurnRate = FRSIM_HEADING_TURN_RATE,
+    analogTurnRate } = {}) {
     this.analog = analog;
-    this.solo = solo || feed ? new SoloPlanner({ feed }) : null;
+    this.solo = soloPlanner ?? (solo || feed ? new SoloPlanner({ feed }) : null);
     this.load = new HopperMemory();
     this.previous = null;
     this.crossing = null;
@@ -196,6 +197,7 @@ export class DrivePlanner {
     this.headingAnchor = null;
     this.headingBudget = headingBudget;
     this.headingTurnRate = headingTurnRate;
+    this.analogTurnRate = analogTurnRate;
   }
 
   estimateHeading(input, time) {
@@ -319,6 +321,10 @@ export class DrivePlanner {
       goal.omega = 0;
       goal.intake = false;
       reasons.push('trench_straight_exit');
+    } else if (soloPlan?.drive_crossing) {
+      // Keep the adaptive planner's lane between its entry and exit waypoints.
+      // The obstacle guard below still checks the drive command.
+      this.crossing = null;
     } else {
       const gate = this.crossing?.gate ?? wallX.find(g => Math.abs(x - g) <= 2.5 && (
         destination ? (x - g) * (destination.x - g) < 0 && Math.abs(destination.x - g) > .62
@@ -390,12 +396,12 @@ export class DrivePlanner {
     }
     const options = { escape: this.escape?.side, analog: this.analog,
       feed: soloPlan?.kind === 'feed_stockpile', keepHome, scoreTiming,
-      keyboardTurnRate: this.solo?.feed && !this.analog ? keyboardTurnRate : undefined };
+      keyboardTurnRate: this.analog ? this.analogTurnRate : this.solo?.feed ? keyboardTurnRate : undefined };
     let control = keyboardCommand(robot, goal, input, options);
     if (this.unstick && (time >= this.unstick.until || Math.hypot(this.unstick.x - x, this.unstick.z - z) < .40)) {
       this.unstick = null;
     }
-    if (this.escape || this.crossing || (goal.shoot && !keepHome) || v < .45) {
+    if (this.escape || this.crossing || soloPlan?.drive_crossing || (goal.shoot && !keepHome) || v < .45) {
       this.unstick = null;
     } else {
       const nav = fieldNavigation(input.trench_open);

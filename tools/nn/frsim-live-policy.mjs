@@ -11,6 +11,7 @@ import { ACT_BIN, FUEL_OBS_GRID, OBS_LAYOUT, actionToCmd, buildObs } from '../..
 import { Policy } from '../../js/nn/policy.js';
 import { keyboardCommand } from './frsim-controls.mjs';
 import { DrivePlanner } from './frsim-drive-planner.mjs';
+import { AdaptiveCycles } from './frsim-adaptive-cycles.mjs';
 import { ExpertCycles, expertPose, expertRouteSource, loadExpertRoute } from './frsim-expert-cycles.mjs';
 import { seen } from './frsim-fuel-map.mjs';
 
@@ -147,19 +148,23 @@ async function main() {
     'solo-feed': { type: 'boolean' },
     'solo-plan': { type: 'boolean' },
     'expert-cycles': { type: 'boolean' },
+    'adaptive-cycles': { type: 'boolean' },
     'expert-route': { type: 'string' },
   } });
   if (files.length < 1 || files.length > 2) throw new Error('Pass a policy and optional transfer heads');
   const expert = Boolean(values['expert-cycles']);
+  const adaptive = Boolean(values['adaptive-cycles']);
   const feed = Boolean(values['solo-feed']);
   const solo = feed || Boolean(values['solo-plan']);
   const routePath = values['expert-route'];
+  if (adaptive && (expert || !feed)) throw new Error('--adaptive-cycles requires --solo-feed and its own controller mode');
   if (routePath !== undefined && !expert) throw new Error('--expert-route requires --expert-cycles');
   const route = routePath === undefined ? undefined : loadExpertRoute(routePath);
   const { policy, metadata } = await loadLivePolicy(files[0], files[1]);
-  const planner = expert ? new ExpertCycles({ route }) : new DrivePlanner({ solo, feed });
+  const planner = adaptive ? new AdaptiveCycles(robotCfg.drive.maxSpeed)
+    : expert ? new ExpertCycles({ route }) : new DrivePlanner({ solo, feed });
   const routeMetadata = route ? { path: resolve(routePath) } : expertRouteSource;
-  console.log(JSON.stringify({ ...metadata, solo_plan: solo, solo_feed: feed,
+  console.log(JSON.stringify({ ...metadata, solo_plan: solo, solo_feed: feed, adaptive_cycles: adaptive,
     expert_route: expert ? routeMetadata : null,
     expert_route_either_trench: expert && !!route?.opposite_trench_opening,
     expert_route_start: expert ? expertPose(0, route) : null }));

@@ -153,7 +153,7 @@ export function sweepCandidates(robot, input, nav, atHome, minX = -7.70, maxX = 
   return candidates.sort((a, b) => b.merit - a.merit).slice(0, 5);
 }
 
-function railSweep(robot, input, nav) {
+export function railSweep(robot, input, nav) {
   const { x, z } = robot.pos;
   const rails = [
     { fixed: -HALF_L + .62, axis: 'z', min: -3.46, max: 3.46, nz: 0, nx: -1 },

@@ -11,6 +11,7 @@ import { underTrench } from '../../js/nav.js';
 import { decide, liveObservation, loadLivePolicy, seen } from './frsim-live-policy.mjs';
 import { DEFAULT_HEADING_BUDGET, DrivePlanner, FRSIM_HEADING_TURN_RATE } from './frsim-drive-planner.mjs';
 import { ExpertCycles, expertPose, loadExpertRoute } from './frsim-expert-cycles.mjs';
+import { AdaptiveCycles } from './frsim-adaptive-cycles.mjs';
 
 const shiftNames = ['transition', 'shift1', 'shift2', 'shift3', 'shift4', 'endgame'];
 const defaultPolicy = 'js/nn/shared/all-robot-model.json';
@@ -82,6 +83,7 @@ async function main() {
     'active-idle-cost': { type: 'string', default: '.6' },
     'solo-plan': { type: 'boolean' },
     'solo-feed': { type: 'boolean' },
+    'adaptive-cycles': { type: 'boolean' },
     'expert-cycles': { type: 'boolean' },
     'expert-route': { type: 'string' },
     fps: { type: 'string', default: '6' },
@@ -104,7 +106,11 @@ async function main() {
   if (!['legacy', 'pace', 'analog'].includes(args.drive)) throw new Error('--drive must be legacy, pace or analog');
   const feed = Boolean(args['solo-feed']);
   const expert = Boolean(args['expert-cycles']);
+  const adaptive = Boolean(args['adaptive-cycles']);
   const solo = feed || Boolean(args['solo-plan']);
+  if (adaptive && (expert || !args.benchmark || !feed || args.drive !== 'analog')) {
+    throw new Error('Adaptive cycles use --benchmark --solo-feed --drive analog without --expert-cycles');
+  }
   if (expert && (!args.benchmark || !feed || args.drive !== 'analog')) {
     throw new Error('Expert cycles use --benchmark --solo-feed --drive analog');
   }
@@ -124,7 +130,8 @@ async function main() {
   const sampleSeconds = interval * PHYSICS_DT;
   const turnKeys = { j: 0, l: 0 };
   const counts = { lateral: 0, turns: 0, shoot: 0, feed: 0, frames: 0 };
-  const planner = expert ? new ExpertCycles({ speed: ROBOTS['4414'].drive.maxSpeed, route }) : args.drive === 'legacy' ? null : new DrivePlanner({
+  const planner = adaptive ? new AdaptiveCycles(ROBOTS['4414'].drive.maxSpeed)
+    : expert ? new ExpertCycles({ speed: ROBOTS['4414'].drive.maxSpeed, route }) : args.drive === 'legacy' ? null : new DrivePlanner({
     analog: args.drive === 'analog', solo, feed, headingBudget,
   });
   const fuelByPhase = Object.fromEntries(['auto', ...shiftNames].map(shift => [shift, 0]));
@@ -258,7 +265,7 @@ async function main() {
   if (args.out) await writeFile(args.out, Buffer.concat(rows));
   if (args.benchmark) {
     console.log(JSON.stringify({ seed, start: args.start, pose, drive: args.drive, hopper_occlusion: Boolean(args['hopper-occlusion']),
-      solo_plan: solo, solo_feed: feed, expert_cycles: expert, expert_route: args['expert-route'],
+      solo_plan: solo, solo_feed: feed, adaptive_cycles: adaptive, expert_cycles: expert, expert_route: args['expert-route'],
       hopper_false_full: Boolean(args['hopper-false-full']),
       endgame_heading_dropout: headingDropout, heading_budget_s: headingBudget,
       reward: { robot_fuel: personalFuel, fuel_by_phase: robotFuel, active_drought_s: +activeDrought.toFixed(2),

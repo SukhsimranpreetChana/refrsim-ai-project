@@ -87,7 +87,7 @@ class MatchLog:
 
 class LivePolicy:
     def __init__(self, path, adapter=None, *, solo_plan=False, solo_feed=False, code_root=ROOT, gamepad=None,
-                 expert_route=None):
+                 expert_route=None, adaptive_cycles=False):
         self.path = path
         self.code_root = code_root
         self.adapter = adapter
@@ -95,6 +95,7 @@ class LivePolicy:
         self.solo_feed = solo_feed
         self.gamepad = gamepad
         self.expert_route = expert_route
+        self.adaptive_cycles = adaptive_cycles
         self.process = None
         self.responses = SimpleQueue()
 
@@ -121,7 +122,9 @@ class LivePolicy:
             command.append('--solo-feed')
         elif self.solo_plan:
             command.append('--solo-plan')
-        if self.gamepad is not None:
+        if self.adaptive_cycles:
+            command.append('--adaptive-cycles')
+        elif self.gamepad is not None:
             command.append('--expert-cycles')
         if self.expert_route is not None:
             command.extend(['--expert-route', str(self.expert_route.resolve())])
@@ -269,8 +272,10 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
     resetting = window is not None
     requested_breakdown = False
     selected_expert_route = getattr(policy, 'expert_route', None) is not None
-    read_results = fresh or selected_expert_route
+    adaptive = getattr(policy, 'adaptive_cycles', False)
+    read_results = fresh or selected_expert_route or adaptive
     expert_route_started = False
+    adaptive_started = False
     retried_restart = False
     captured = 0.
     turn_keys = None
@@ -448,6 +453,11 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
                         log.emit('expert_route_start', accepted=True, capture_s=round(timestamp, 3), phase=phase,
                                  clock_s=row['clock_s'])
                         print('Expert route active.', file=sys.stderr, flush=True)
+                if adaptive and action.get('gamepad') is not None and not adaptive_started:
+                    adaptive_started = True
+                    log.emit('adaptive_controller_start', capture_s=round(timestamp, 3), phase=phase,
+                             clock_s=row['clock_s'])
+                    print('Adaptive controller active.', file=sys.stderr, flush=True)
                 keys = driver.keys()
                 metrics.observe(row, keys, network['controls']['executed'] if network else {},
                                 network.get('heading') if network else None)
@@ -547,7 +557,8 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
 
 def log_policy(args, policy, log, **settings):
     log.emit('session', robot='4414', alliance='blue', game_build=args.game_build, **policy.metadata,
-             drive_controller='expert_cycle_gamepad' if getattr(policy, 'gamepad', None) is not None else 'carry_aware_keyboard',
+             drive_controller='adaptive_gamepad' if policy.adaptive_cycles else
+             'expert_cycle_gamepad' if policy.gamepad is not None else 'carry_aware_keyboard',
              drive_frame=args.drive_frame, restricted_outputs=['pass'],
              planned_space_feed=args.solo_feed, **settings)
 
@@ -660,7 +671,7 @@ def run_batch(args, adapter, keyboard, log, baseline_root, gamepad=None, *, base
             heads = source / TRANSFER.relative_to(ROOT) if baseline else adapter
             route = None if baseline else args.expert_route
             with LivePolicy(checkpoint, heads, solo_feed=True, code_root=source, gamepad=gamepad,
-                            expert_route=route) as policy:
+                            expert_route=route, adaptive_cycles=args.adaptive_cycles and not baseline) as policy:
                 revision = baseline_revision if baseline else saved
                 log_policy(args, policy, log, group=kind, commit=revision, field_markings=True)
                 if window:
@@ -760,8 +771,11 @@ def main():
     parser.add_argument('--solo-plan', action='store_true', help='use the replay-informed 4414 scoring planner')
     parser.add_argument('--solo-feed', action='store_true',
                         help='stockpile in a Blue 4414 solo match where Space feeds outside the zone')
-    parser.add_argument('--expert-cycles', action='store_true',
-                        help='track a 4414 solo expert route with a virtual Xbox controller')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--adaptive-cycles', action='store_true',
+                      help='choose 4414 pickup and scoring trips from the live field with a virtual Xbox controller')
+    mode.add_argument('--expert-cycles', action='store_true',
+                      help='track a 4414 solo expert route with a virtual Xbox controller')
     parser.add_argument('--expert-route', type=Path, help='select an expert route JSON file')
     parser.add_argument('--game-build', default=None, help='FRSim build shown in the game menu, for the log')
     parser.add_argument('--drive-frame', choices=('camera', 'robot'), default='camera')
@@ -785,8 +799,8 @@ def main():
         parser.error('Tesseract is required for live scoreboard observations')
     if args.base_policy and args.adapter:
         parser.error('--base-policy and --adapter are mutually exclusive')
-    if args.expert_cycles and not args.solo_feed:
-        parser.error('--expert-cycles requires --solo-feed')
+    if (args.adaptive_cycles or args.expert_cycles) and not args.solo_feed:
+        parser.error('--adaptive-cycles and --expert-cycles require --solo-feed')
     if args.expert_route is not None:
         if not args.expert_cycles:
             parser.error('--expert-route requires --expert-cycles')
@@ -801,7 +815,7 @@ def main():
     if not args.base_policy and adapter is None and args.policy.resolve() == CHECKPOINT:
         adapter = TRANSFER
     try:
-        gamepad = VirtualXbox() if args.expert_cycles else None
+        gamepad = VirtualXbox() if args.adaptive_cycles or args.expert_cycles else None
     except RuntimeError as error:
         parser.error(str(error))
     args.log.parent.mkdir(parents=True, exist_ok=True)
@@ -813,11 +827,11 @@ def main():
                 with TemporaryDirectory(prefix='.frsim-batch-', dir=ROOT) as staging:
                     revision = baseline_root = None
                     if args.compare_baseline:
-                        revision = EXPERT_BASELINE if args.expert_cycles else LIVE_BASELINE
+                        revision = EXPERT_BASELINE if args.adaptive_cycles or args.expert_cycles else LIVE_BASELINE
                         baseline_root = archived_baseline(Path(staging), revision)
                     return run_batch(args, adapter, keyboard, log, baseline_root, gamepad, baseline_revision=revision)
             with LivePolicy(args.policy, adapter, solo_plan=args.solo_plan, solo_feed=args.solo_feed, gamepad=gamepad,
-                            expert_route=args.expert_route) as policy:
+                            expert_route=args.expert_route, adaptive_cycles=args.adaptive_cycles) as policy:
                 log_policy(args, policy, log)
                 result, _ = run_match(args, keyboard, policy, log)
                 return result['reason']

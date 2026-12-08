@@ -162,3 +162,21 @@ test('a dense intake-width run wins over a smaller pile closer to the robot', ()
   assert.ok(plan.expected_fuel >= 26);
   assert.ok(plan.target.z > 0);
 });
+
+test('the expert route drops its final waypoint after the hopper empties', () => {
+  const route = loadExpertRoute(new URL('./frsim-4414-live-route.json', import.meta.url));
+  const pilot = new ExpertCycles({ route });
+  pilot.adaptiveRefill.mode = 'second';
+  pilot.adaptiveRefill.arrival = 153.68;
+  const robot = robotAt(-5.166, 1.531);
+  const fuel = [[-5.10, .54], [-5.18, .51], [-5.26, .42], [-5.33, .34], [-5.44, .29]];
+  const state = t => observation(t, { phase: 'endgame', clock_s: 8, observed_hopper_fill: 0,
+    position_x_m: robot.pos.x, position_z_m: robot.pos.z, drive_frame: 'robot', fuel });
+  const routeCommand = control({ vx: -.38, shoot: true });
+  pilot.live.fuel.observe(state(155.17));
+  assert.equal(pilot.pickupOverride(robot, routeCommand.executed, state(155.17), routeCommand), null);
+  const pickup = pilot.pickupOverride(robot, routeCommand.executed, state(155.91), routeCommand);
+  assert.equal(pickup.solo_plan.kind, 'sweep_home_fuel');
+  assert.ok(Math.abs(pickup.gamepad.right) > .18);
+  assert.equal(pickup.gamepad.intake, true);
+});

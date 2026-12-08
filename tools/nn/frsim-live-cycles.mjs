@@ -389,10 +389,11 @@ export class LiveCycles {
     const actualSpeed = Math.hypot(...(input.velocity_mps ?? [command.vx, command.vz]));
     if (command.intake && !command.outtake) {
       const carryingHome = input.high_hopper_fuel && command.vx < -1.0 && nearby < 3;
-      const shooting = command.shoot && (speed < .38 || (actualSpeed < .43 && (load ?? 0) > .42 && nearby < 3));
-      if (carryingHome || shooting) {
+      const atPickup = purpose === 'sweep_home_fuel' && control.solo_plan?.target?.bite;
+      const atVolley = command.shoot && !atPickup && (speed < .38 || (actualSpeed < .43 && (load ?? 0) > .42 && nearby < 3));
+      if (carryingHome || atVolley) {
         command.intake = false;
-        reasons.push(shooting ? 'intake_released_for_volley' : 'intake_released_on_return');
+        reasons.push(atVolley ? 'intake_released_for_volley' : 'intake_released_on_return');
       } else if (now < this.releaseUntil) {
         command.intake = false;
         reasons.push('intake_unjam_release');

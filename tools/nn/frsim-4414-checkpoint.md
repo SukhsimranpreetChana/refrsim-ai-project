@@ -17,18 +17,18 @@ python -c "import vgamepad as vg; pad = vg.VX360Gamepad(); pad.update(); print('
 Run the controller from PowerShell in the GitHub checkout. Use the game window's capture rectangle for `--screen`. Focus FRSim, hold **F8** once to arm, and select **Start Match**.
 
 ```powershell
-python tools/nn/frsim-match.py --screen '0,0,2560,1384' --solo-feed --expert-cycles --expert-route tools/nn/frsim-4414-live-route.json --log runs/frsim-4414-stockpile-live.jsonl
+python tools/nn/frsim-match.py --screen '0,0,2560,1384' --solo-feed --adaptive-cycles --log runs/frsim-4414-adaptive-live.jsonl
 ```
 
-Look for `Expert route active.` in the terminal. Leave FRSim focused through the results screen so the log can read personal FUEL.
+Look for `Adaptive controller active.` in the terminal. Leave FRSim focused through the results screen so the log can read personal FUEL.
 
-The driver clears the starting TRENCH before correcting toward the midfield sweep. It estimates how many balls fit along the entire intake path before leaving the current route for a pile. Field tags locate the robot relative to the HUB, BUMPS and TRENCHES. The camera projects FUEL onto the carpet and ramp surfaces and keeps a short record of piles hidden by field structures.
+The adaptive driver compares reachable home pickups with broader midfield sweeps using observed FUEL, intake width, travel, return time and the HUB clock. It begins another trip when the hopper empties and a return can still score. Late in the match, it collects reachable home FUEL while keeping the scoring trigger available. The checkpoint helps break close decisions. Field tags locate the robot relative to the HUB, BUMPS and TRENCHES, and a short memory retains recent FUEL observations when they go out of view.
 
-During an inactive shift, the driver passes in clear lanes and saves the last pickup for the next scoring window. A loose-FUEL push requires an open TRENCH, a clear route under the arm and a pile already in the lane. A loaded return uses a BUMP. The driver holds the chassis heading and releases the intake for a parked volley.
+During an inactive shift, the driver passes in clear lanes and saves the last pickup for the next scoring window. A loose-FUEL push requires an open TRENCH, a clear route under the arm and a pile already in the lane. A loaded return uses a BUMP. The driver aligns with the chosen crossing before moving through it and holds its heading during a parked volley.
 
-The passing cutoff and opening sweep were checked against the 1,266- and 1,282-point solo FRSim replays and the 1,119-point recording. The latest Windows match log showed 507 on the Blue HUD. The revised controller still needs a full Windows match with confirmed personal FUEL.
+The last Windows run using the expert route recorded 549 personal FUEL and 566 alliance points. It held the final replay waypoint with an empty hopper for about eight seconds. The expert route now hands off to the adaptive driver if that final waypoint runs dry or a stationary robot has an empty hopper and a clearly better midfield refill available.
 
-Three 6 Hz headless runs with one frame of observation delay scored 616, 673 and 721 personal FUEL with zero fouls. The hopper held 76–110 FUEL at the starts of the scoring shifts in those runs. A separate staged push moved 20 of 20 loose balls through each TRENCH.
+Four 6 Hz headless adaptive runs with one frame of observation delay scored 510–577 personal FUEL with zero fouls. The adaptive route selection and late recovery can also be checked against recorded Windows frames. The adaptive mode still needs a complete Windows run to establish its live score.
 
 ## Earlier headless benchmarks
 

@@ -191,6 +191,23 @@ class LiveRouteTest(TestCase):
         self.assertTrue(controls['gamepad']['intake'])
         self.assertFalse(controls['gamepad']['score'])
 
+    def test_windows_driver_can_pick_fuel_with_an_adaptive_gamepad_and_no_route(self):
+        match = load_match()
+        observation = {'phase': 'endgame', 'clock_s': 5, 'capture_s': 158, 'hopper_fill': 0.,
+                       'position_x_m': -5.166, 'position_z_m': 1.531, 'yaw_rad': 0.,
+                       'velocity_mps': [0, 0], 'omega_rad_s': 0, 'inside_blue_zone': True,
+                       'hub_lights': {'blue': True, 'red': True}, 'scores': {'blue': 549, 'red': 0},
+                       'fuel': [[-5.08 - i * .14, .54 - i * .11] for i in range(5)], 'drive_frame': 'robot'}
+        with match.LivePolicy(match.CHECKPOINT, match.TRANSFER, solo_feed=True,
+                              gamepad=object(), adaptive_cycles=True) as policy:
+            self.assertTrue(policy.metadata['adaptive_cycles'])
+            self.assertIsNone(policy.metadata['expert_route'])
+            controls = policy.decide(observation)['controls']
+        self.assertEqual(controls['solo_plan']['kind'], 'sweep_home_fuel')
+        self.assertTrue(controls['gamepad']['intake'])
+        self.assertTrue(controls['gamepad']['score'])
+        self.assertGreater(abs(controls['gamepad']['right']), .18)
+
 
 if __name__ == '__main__':
     main()

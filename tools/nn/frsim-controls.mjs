@@ -13,6 +13,20 @@ const directions = [
 
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
+export const GAMEPAD_TURN_RATE = 4.8;
+
+export function gamepadControl(control, input, robot, maxSpeed) {
+  const { vx, vz, omega, intake, shoot, pass, outtake } = control.executed;
+  const forward = input.drive_frame === 'robot'
+    ? Number.isFinite(input.yaw_rad) && [Math.cos(robot.yaw), -Math.sin(robot.yaw)]
+    : input.camera?.basis?.[2] && [input.camera.basis[2][0], input.camera.basis[2][2]];
+  const length = forward ? Math.hypot(...forward) : 0;
+  const [fx, fz] = length > .2 ? forward.map(value => value / length) : [0, 0];
+  return { ...control, gamepad: { right: clamp((vz * fx - vx * fz) / maxSpeed, -1, 1),
+    forward: clamp((vx * fx + vz * fz) / maxSpeed, -1, 1),
+    turn: clamp(omega / GAMEPAD_TURN_RATE, -1, 1), intake, score: shoot || pass, outtake } };
+}
+
 export function blueBumperEdge(yaw) {
   const reach = Number.isFinite(yaw) ? .40 * Math.abs(Math.cos(yaw)) + .48 * Math.abs(Math.sin(yaw)) : .40;
   return Field.allianceLineX(BLUE) + reach;

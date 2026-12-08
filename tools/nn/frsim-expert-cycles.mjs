@@ -3,15 +3,16 @@ import { readFileSync } from 'node:fs';
 import { BLUE, HALF_W, TRENCH } from '../../js/constants.js';
 import { Field } from '../../js/field.js';
 import { underTrench } from '../../js/nav.js';
-import { blueBumperEdge, feedLane, fieldNavigation, keyboardCommand } from './frsim-controls.mjs';
+import { blueBumperEdge, feedLane, fieldNavigation, gamepadControl, GAMEPAD_TURN_RATE as gamepadTurnRate,
+  keyboardCommand } from './frsim-controls.mjs';
 import { DrivePlanner } from './frsim-drive-planner.mjs';
 import { AdaptiveRefill } from './frsim-adaptive-refill.mjs';
 import { LiveCycles } from './frsim-live-cycles.mjs';
+import { AdaptiveCycles } from './frsim-adaptive-cycles.mjs';
 
 const episode = JSON.parse(readFileSync(new URL('./frsim-4414-expert-route.json', import.meta.url)));
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 const angleError = (target, yaw) => Math.atan2(Math.sin(target - yaw), Math.cos(target - yaw));
-const gamepadTurnRate = 4.8;
 const phaseEnds = { auto: 20, transition: 33, shift1: 58, shift2: 83, shift3: 108, shift4: 133, endgame: 163 };
 const trenchInnerZ = HALF_W - TRENCH.clearWidth;
 const trenchCenterZ = HALF_W - TRENCH.clearWidth / 2;
@@ -97,18 +98,6 @@ export function expertPose(time, route = episode) {
     yaw: yaw + mix * angleError(nextYaw, yaw) };
 }
 
-function gamepadControl(control, input, robot, maxSpeed) {
-  const { vx, vz, omega, intake, shoot, pass, outtake } = control.executed;
-  const forward = input.drive_frame === 'robot'
-    ? Number.isFinite(input.yaw_rad) && [Math.cos(robot.yaw), -Math.sin(robot.yaw)]
-    : input.camera?.basis?.[2] && [input.camera.basis[2][0], input.camera.basis[2][2]];
-  const length = forward ? Math.hypot(...forward) : 0;
-  const [fx, fz] = length > .2 ? forward.map(value => value / length) : [0, 0];
-  return { ...control, gamepad: { right: clamp((vz * fx - vx * fz) / maxSpeed, -1, 1),
-    forward: clamp((vx * fx + vz * fz) / maxSpeed, -1, 1),
-    turn: clamp(omega / gamepadTurnRate, -1, 1), intake, score: shoot || pass, outtake } };
-}
-
 export class ExpertCycles {
   constructor({ speed = 14.1 * .3048, route = episode } = {}) {
     this.speed = speed;
@@ -126,9 +115,17 @@ export class ExpertCycles {
     this.refillOffsets = new Map();
     this.adaptiveRefill = route.adaptive_refill ? new AdaptiveRefill(route.adaptive_refill) : null;
     this.live = route.live_cycles ? new LiveCycles(speed) : null;
+    this.adaptivePilot = null;
+    this.adaptivePhase = null;
+    this.emptyFinishAt = null;
+    this.nextPickupCheck = -Infinity;
+    this.lastConfirmedScore = null;
+    this.lastScoreChange = -Infinity;
   }
 
   observe(input) {
+    if (this.adaptivePhase !== input.phase) this.adaptivePilot = null;
+    if (this.adaptivePilot) return this.adaptivePilot.observe(input);
     const observation = this.guard.observe(input);
     const fill = observation.observed_hopper_fill;
     if (this.lastSeen === null || observation.capture_s - this.lastSeen > .45) this.lightSince = null;
@@ -201,8 +198,11 @@ export class ExpertCycles {
   }
 
   command(robot, model, input) {
+    if (this.adaptivePilot) return this.adaptivePilot.command(robot, model, input);
     let control = this.routeCommand(robot, model, input);
     if (!this.live || !this.startedOnRoute) return control;
+    const pickup = this.pickupOverride(robot, model, input, control);
+    if (pickup) return pickup;
     const plan = this.live.choose(robot, input, control, this.trenchStartSide);
     if (plan) {
       control = keyboardCommand(robot, plan.command, input,
@@ -215,6 +215,37 @@ export class ExpertCycles {
     // The hopper estimate needs the actions actually sent by the replay controller too.
     this.guard.previous = control.executed;
     return gamepadControl(control, input, robot, this.speed);
+  }
+
+  pickupOverride(robot, model, input, control) {
+    const { capture_s: now, observed_hopper_fill: fill, phase } = input;
+    const clock = this.matchTime(input);
+    const score = input.scores.blue;
+    if (score != null && score !== this.lastConfirmedScore) {
+      this.lastConfirmedScore = score;
+      this.lastScoreChange = now;
+    }
+    const atHome = input.inside_blue_zone === true && input.hub_lights.blue === true;
+    const dry = atHome && fill != null && fill < .15 && !input.high_hopper_fuel;
+    this.emptyFinishAt = dry ? this.emptyFinishAt ?? now : null;
+    if (this.emptyFinishAt == null || now - this.emptyFinishAt < .64) return null;
+    const atFinish = phase === 'endgame' && this.adaptiveRefill?.mode === 'second'
+      && clock >= this.adaptiveRefill.arrival + .60;
+    const canRefill = phase !== 'auto' && clock != null && phaseEnds[phase] - clock > 8.2
+      && now - this.lastScoreChange >= 1.8 && now >= this.nextPickupCheck
+      && Math.hypot(control.executed.vx, control.executed.vz) <= 1.05;
+    if (!atFinish && !canRefill) return null;
+    this.nextPickupCheck = now + .72;
+    const pilot = new AdaptiveCycles(robot.cfg.drive.maxSpeed);
+    pilot.motion.fuel = this.live.fuel;
+    const decision = pilot.command(robot, model, input);
+    const plan = decision.solo_plan;
+    const better = plan?.kind === 'depart_for_midfield_refill' && plan.expected_fuel >= 27
+      && plan.predicted_fuel_scored >= (plan.alternate_fuel ?? 0) + 20;
+    if (!atFinish && !better) return null;
+    this.adaptivePilot = pilot;
+    this.adaptivePhase = phase;
+    return decision;
   }
 
   routeCommand(robot, model, input) {
