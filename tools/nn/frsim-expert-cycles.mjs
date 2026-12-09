@@ -408,7 +408,8 @@ export class ExpertCycles {
         target: robot.pos, command } }, input, robot, this.speed);
     }
     const face = expertPose(followAt + .18).yaw;
-    const turnRate = input.yaw_source === 'rear_rail' ? input.omega_rad_s : this.guard.previous?.omega;
+    const turnRate = ['rear_rail', 'violet_rear_rail'].includes(input.yaw_source)
+      ? input.omega_rad_s : this.guard.previous?.omega;
     const headingNow = robot.yaw + delay * clamp(turnRate ?? 0, -gamepadTurnRate, gamepadTurnRate);
     const omega = Number.isFinite(input.yaw_rad) ? clamp(7 * angleError(face, headingNow), -gamepadTurnRate, gamepadTurnRate) : 0;
     // Track the demonstrated speed, with feedback from the current pose and a

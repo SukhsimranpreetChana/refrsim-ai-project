@@ -220,8 +220,8 @@ export class DrivePlanner {
       return input;
     }
     if (Number.isFinite(input.yaw_rad)) {
-      // Vision's brief turn estimate is still tied to a marker seen within 1.6 s.
-      const priorAge = input.yaw_source === 'turn_estimate' ? 1.6 : 0;
+      // Vision's turn estimate is tied to the marker it last trusted, yaw_age_s ago.
+      const priorAge = input.yaw_source === 'turn_estimate' ? input.yaw_age_s ?? 1.6 : 0;
       this.headingAnchor = { time: time - priorAge, yaw: input.yaw_rad, keys };
     }
     const anchor = this.headingAnchor;

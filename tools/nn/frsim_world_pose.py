@@ -158,7 +158,26 @@ class WorldPose:
         return inside, x, z, source, used
 
 
-def rear_heading(rgb, projection, robot, rail):
+def violet_led(red, green, blue):
+    return (red >= 100) & (blue >= 140) & (red - green >= 23) & (blue - green >= 62)
+
+
+def violet_rail(rgb, projection, robot):
+    """Find 4414's rear indicator where it glows violet, as it does in End Game."""
+    if projection is None:
+        return None
+    px, _ = project(np.array([[robot[0], .56, robot[1]]]), *projection)
+    x, y = np.round(px[0]).astype(int)
+    if not 120 <= x < rgb.shape[1] - 120 or not 75 <= y < rgb.shape[0] - 75:
+        return None
+    r, g, b = rgb[y - 66:y + 67, x - 108:x + 109].astype(np.int16).transpose(2, 0, 1)
+    ys, xs = np.nonzero(violet_led(r, g, b))
+    if len(xs) < 24 or np.ptp(xs) > 140 or np.ptp(ys) > 104:
+        return None
+    return np.array([x - 108 + np.median(xs), y - 66 + np.median(ys)])
+
+
+def rear_heading(rgb, projection, robot, rail, *, violet=False):
     if rail is None or projection is None:
         return None
     center, basis, focal = projection
@@ -169,7 +188,8 @@ def rear_heading(rgb, projection, robot, rail):
     x, y = np.round(rail).astype(int)
     rgb = rgb[y - 34:y + 35, x - 77:x + 78].astype(np.int16)
     r, g, b = rgb.transpose(2, 0, 1)
-    py, px = np.nonzero((g >= 105) & (g - r >= 36) & (g - b >= 28))
+    lit = violet_led(r, g, b) if violet else (g >= 105) & (g - r >= 36) & (g - b >= 28)
+    py, px = np.nonzero(lit)
     if len(px) < 24:
         return None
     uv = np.column_stack((px + x - 77, py + y - 34))
@@ -193,7 +213,8 @@ def rear_heading(rgb, projection, robot, rail):
 
 
 def body_rail(rgb, projection, robot, previous):
-    """Find the teal trim on 4414 when the green scoring indicator is dark."""
+    """Find the teal trim on 4414 when the green scoring indicator is dark. Its heading is too rough to steer by
+    (median 25-80 degrees off in replays of live matches), so live vision only uses where it is."""
     if projection is None or previous is None:
         return None, None
     center, basis, focal = projection
@@ -232,38 +253,89 @@ def body_rail(rgb, projection, robot, previous):
     return (best[2], best[1]) if best is not None else (None, None)
 
 
+# FRSim's response to the gamepad's turn axis, fitted to six replays of live trainer matches (2026-12-08): no turn
+# inside a deadband, then a yaw rate proportional to the stick past it, reached after a short lag, starting a fixed
+# latency after the command is sent. The old estimate (4.8 rad/s per unit of stick, at once) drifted a median of
+# 9.6 degrees a second against the replays' true heading; this model drifts 1.6.
+TURN_GAIN = 5.3  # rad/s per unit of stick past the deadband
+TURN_DEADBAND = .12
+TURN_LAG_S = .07
+TURN_LATENCY_S = .17
+# How long the turn model carries a heading after the last trusted marker. The rear indicator is dark for most of
+# shifts 1 and 3 (25 s each); by then the model's median error had grown to about 20 degrees.
+DEAD_RECKONING_S = 30.
+# A marker reading must agree with the carried heading, within a margin that widens with its age. Two readings in a
+# row that agree with each other replace the estimate anyway, so a wrong estimate cannot lock out the marker.
+GATE_RAD = .45
+GATE_RAD_PER_S = .12
+CONFIRM_S = .8
+CONFIRM_RAD = .30
+
+
+def turn_rate(turn):
+    """FRSim's steady yaw rate (rad/s) for a gamepad turn axis value."""
+    return TURN_GAIN * math.copysign(max(0., abs(turn) - TURN_DEADBAND), turn)
+
+
 class Heading:
+    """Chassis heading from trusted rear-indicator readings, carried between them by the turn commands sent."""
+
     def __init__(self):
-        self.last = None
+        self.time = None
         self.angle = None
+        self.omega = 0.
+        self.target = 0.
+        self.pending = []  # (time FRSim starts it, yaw rate), oldest first
         self.last_seen = -math.inf
+        self.candidate = None  # (time, angle) of the last reading that disagreed with the estimate
 
-    def predict(self, timestamp, turn):
-        dt = min(.40, max(0., timestamp - self.last)) if self.last is not None else 0.
-        return wrap(self.angle + turn * 4.8 * dt) if self.angle is not None else None
+    def command(self, sent, turn, until=None):
+        """Record a turn axis value sent at `sent`, held until a newer command or `until` (the input lease)."""
+        start = sent + TURN_LATENCY_S
+        self.pending = [item for item in self.pending if item[0] < start]
+        self.pending.append((start, turn_rate(turn)))
+        if until is not None and until > sent:
+            self.pending.append((until + TURN_LATENCY_S, 0.))
 
-    def observe(self, timestamp, observed, turn, marker='rear_rail'):
-        dt = min(.40, max(0., timestamp - self.last)) if self.last is not None else 0.
-        predicted = self.predict(timestamp, turn)
-        self.last = timestamp
-        prior = self.angle
-        tracking = timestamp - self.last_seen <= 1.6
-        if observed is not None and tracking and prior is not None and abs(wrap(observed - prior)) > .42 + 7.5 * dt:
-            observed = None
+    def _turn(self, timestamp, commit):
+        if self.time is None:
+            if commit:
+                self.time = timestamp
+            return 0.
+        now, omega, target, pending = self.time, self.omega, self.target, list(self.pending)
+        change = 0.
+        while now < timestamp:
+            while pending and pending[0][0] <= now:
+                target = pending.pop(0)[1]
+            stop = min(timestamp, pending[0][0]) if pending else timestamp
+            decay = math.exp(-(stop - now) / TURN_LAG_S)
+            change += target * (stop - now) + (omega - target) * TURN_LAG_S * (1 - decay)
+            omega = target + (omega - target) * decay
+            now = stop
+        if commit:
+            self.time, self.omega, self.target, self.pending = now, omega, target, pending
+        return change
+
+    def predict(self, timestamp):
+        return wrap(self.angle + self._turn(timestamp, False)) if self.angle is not None else None
+
+    def observe(self, timestamp, observed, marker='rear_rail'):
+        """Returns heading, yaw rate, source and seconds since the last trusted reading."""
+        change = self._turn(timestamp, True)
+        if self.angle is not None:
+            self.angle = wrap(self.angle + change)
+        if self.candidate is not None:
+            self.candidate = self.candidate[0], wrap(self.candidate[1] + change)
+        age = timestamp - self.last_seen
         if observed is not None:
-            self.angle = observed
-            self.last_seen = timestamp
-            source = marker
-        elif tracking and predicted is not None:
-            self.angle = predicted
-            source = 'turn_estimate'
-        else:
-            # Keep the last estimate as a search seed for the dark chassis trim.
-            # Driving receives no heading until a marker confirms one again.
-            self.angle = predicted
-            return None, None, 'unknown'
-        omega = (wrap(self.angle - prior) / dt
-                 if tracking and self.angle is not None and prior is not None and dt >= .07 else None)
-        if omega is not None and abs(omega) > 12:
-            omega = None
-        return self.angle, omega, source
+            agrees = (self.angle is None or age > DEAD_RECKONING_S
+                      or abs(wrap(observed - self.angle)) < GATE_RAD + GATE_RAD_PER_S * age)
+            confirmed = (self.candidate is not None and timestamp - self.candidate[0] <= CONFIRM_S
+                         and abs(wrap(observed - self.candidate[1])) < CONFIRM_RAD)
+            if agrees or confirmed:
+                self.angle, self.last_seen, self.candidate = wrap(observed), timestamp, None
+                return self.angle, self.omega, marker, 0.
+            self.candidate = timestamp, wrap(observed)
+        if self.angle is None or age > DEAD_RECKONING_S:
+            return None, None, 'unknown', None
+        return self.angle, self.omega, 'turn_estimate', round(age, 2)

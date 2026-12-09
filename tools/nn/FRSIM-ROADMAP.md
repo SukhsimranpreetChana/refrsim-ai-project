@@ -74,8 +74,10 @@ Each option's value is the FUEL it's expected to score before the current or nex
 - [x] Record the period breakdown in every match. When the results screen is missed, the trainer bins the HUD score changes in the log instead: 19 of 19 valid matches in the 2026-12-08 batch.
 - [x] Run 20-match batches, with about 5 matches per candidate, so a 60-point difference shows up through the noise (first batch 2026-12-08, 19 of 20 unattended).
 - [x] Turn in place to find a tag when the pose is lost, instead of standing still (one match stood for 55 s).
-- [x] Calibrate the simulator's FUEL against the FRSim expert replay (2026-12-08). Its HUB rolled scored FUEL to 4.2 m past the centre against FRSim's 2.4 m. The benchmark now uses `--hub-exit-scale 0.6`, and the rest matched already. See the trainer guide's calibration section.
-- [ ] Save FRSim replays of a few live trainer matches. Their true hopper counts show why the robot spends 11.6 s a match shooting with FUEL aboard and scoring nothing, and why End Game trips come home with about 15 FUEL when the expert's bring 90–110.
+- [x] Calibrate the simulator's FUEL against FRSim replays (2026-12-08). Its HUB rolled scored FUEL to 4.2 m past the centre; in our live matches it stops at 2.9–3.2 m. The benchmark now uses `--hub-exit-scale 0.75`, and the rest matched already. See the trainer guide's calibration section.
+- [x] Line up replays of live trainer matches with their logs (6 matches, 2026-12-08). Pose and shooting are fine. The robot moves half as much FUEL as the expert on the same path, because the intake leads the motion only 37% of the time: the live heading is unknown or wrong between rear-rail sightings. See the trainer guide's replay section.
+- [x] Reliable heading (2026-12-08). Green rear-indicator readings in shifts 1 and 3 were false and End Game had none. Vision now trusts green readings by phase, reads the violet indicator in End Game, and carries the heading between readings with FRSim's fitted turn response. On the six logged matches the dark-shift heading error fell from a median of 38° to 15°. See the trainer guide's heading section.
+- [ ] Run a live batch with the new heading, saving a few replays. Check that the intake leads the motion past the alliance line far more than 37% of the time, and how much more FUEL reaches the zone in shifts 1 and 3.
 
 **Gate:** 20 matches in a row with no manual input, and a period breakdown in at least 90% of them.
 

@@ -91,10 +91,11 @@ async function main() {
     'expert-route': { type: 'string' },
     params: { type: 'string' },
     fps: { type: 'string', default: '6' },
-    // FUEL's speed across the carpet as it leaves the HUB (js/fuel.js hubExitScale). 0.6 matches FRSim
-    // REBUILT, whose FUEL come to rest 2.4 m past the HUB's centre (median of 1,185 in the expert replay,
-    // tools/nn/frsim_replay_fuel.py); this game's own HUB (1) rolls them to 4.1 m
-    'hub-exit-scale': { type: 'string', default: '0.6' },
+    // FUEL's speed across the carpet as it leaves the HUB (js/fuel.js hubExitScale). 0.75 matches FRSim
+    // REBUILT as this driver plays it: in six replays of live trainer matches its FUEL come to rest 2.9-3.2 m
+    // past the HUB's centre, and 2.9 m here (tools/nn/frsim_replay_fuel.py). The expert's dense pile
+    // stopped them at 2.4 m. This game's own HUB (1) rolls them to 4.2 m
+    'hub-exit-scale': { type: 'string', default: '0.75' },
   } });
   const seed = Number(args.seed), pose = args.pose?.split(',').map(Number);
   const headingBudget = Number(args['heading-budget'] ?? DEFAULT_HEADING_BUDGET);

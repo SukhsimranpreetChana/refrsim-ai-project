@@ -129,23 +129,49 @@ The second 20-match batch averaged 509 over 18 valid matches, and `full-return` 
 
 An FRSim replay stores every FUEL's position about every 1.3 s, so the expert replay is ground truth. [frsim_replay_fuel.py](frsim_replay_fuel.py) reads it. Given simulator traces written with `FRSIM_TRACE_BALLS=1`, it prints the same numbers for them.
 
-| Measured | FRSim (expert replay) | Simulator |
+| Measured | FRSim | Simulator |
 |---|---|---|
-| Where FUEL out of the HUB comes to rest, past its centre (median) | 2.4 m | 4.2 m before, 2.3 m now |
+| Where FUEL out of the HUB comes to rest, past its centre (median) | 2.4 m in the expert replay, 2.9–3.2 m in our live matches | 4.2 m before, 2.9 m now |
 | Rolling deceleration on the carpet | about 0.24 m/s² | about 0.33 m/s² |
 | Shots that score | 87–96% at every distance | similar |
 | Hopper | holds 115 (carried up to 110) | 88 |
 
-The HUB was the one big physics difference. The simulator's HUB rolled scored FUEL twice as far, out past the centre line where the End Game route sweeps. In FRSim it piles up just past the alliance line. The benchmark now slows FUEL as it leaves the HUB: `--hub-exit-scale` in `frsim-transfer.mjs` defaults to 0.6, and 1 gives the game's own HUB. The game itself is unchanged. On the 8 paired seeds the champion's settings now score 631 (651 before): AUTO 71, transition 59, shift 2 164, shift 4 142, End Game 178.
-
-Shifts 2 and 4 are now within about 13 points of live (177 and 135). End Game is still 86 above live (92), but that gap isn't physics: the expert scores 303 in End Game in the same FRSim. The live driver loses its points in two ways the logs show but can't explain:
-
-- **Dead volleys.** In an average live match the robot spends 11.6 s (4 s of it in End Game) shooting inside the zone with FUEL aboard while the score doesn't move. Once it moves, it scores 8 or more points from the same load. These happen anywhere in the zone, at any heading, with the intake on or off.
-- **Short End Game trips.** When the route turns back on the first trip, the live robot has reached x −0.2. The route reaches +1.3 and the simulator +1.5.
+The HUB was the one big physics difference. The simulator's HUB rolled scored FUEL out past the centre line, where the End Game route sweeps. The benchmark now slows FUEL as it leaves the HUB: `--hub-exit-scale` in `frsim-transfer.mjs` defaults to 0.75, and 1 gives the game's own HUB. The game itself is unchanged. The target is our own live matches, not the expert's: the expert's dense pile in front of the HUB stopped FUEL sooner. On the 8 paired seeds the champion's settings now score 632 (651 before): AUTO 73, transition 63, shift 2 167, shift 4 142, End Game 171.
 
 FRSim's 4414 holds 115 FUEL against 88 in the simulator's physical hopper, so the simulator undercounts big loads. That is left as it is.
 
-Replays of our own live matches would settle both, because a replay records the true hopper count and robot pose. They would show whether a dead volley has FUEL aboard, and how much each trip collects.
+## What replays of live matches showed (2026-12-08)
+
+Six replays of trainer matches from the second batch (4 `zone-sweep`, 1 `full-return`, 1 `field-play-eager`) give the robot's true pose, heading, hopper count and firing state 30 times a second. Lined up with their logs:
+
+- **Pose is fine.** The live position is a median 0.12 m from the truth, and never over 1 m.
+- **Every shot scores.** In lit periods the FUEL leaving the robot matches the points almost exactly (shift 2: 901 out, 914 scored). The "dead volleys" in the logs were mostly the HUD lagging and an empty hopper. The shooter fires 70% of the time Space is held. Another 16% the hopper is empty, and 10% the replay shows other robot flags set with the hopper loaded.
+- **The hopper reading runs low.** It reads about 60–70% of the true count, and reads 0 in a quarter of the frames even with FUEL aboard.
+- **The robot moves half as much FUEL as the expert.** It follows the route closely in the dark shifts (0.7 m off in shift 1, 1.3 m in shift 3), and as much FUEL lies on the route's path as in the expert's match. Yet it moves about 136 FUEL into the zone per dark shift against the expert's 284–307. So shifts 2 and 4 start with stockpiles of 129 and 155 against the expert's 292 and 304, and fire about 150 each against about 300. The expert's big shift 4 also leaves the 172-FUEL pile in front of the HUB that feeds its End Game; ours leaves 9–39. Live End Game trips pick up a median of 28 FUEL, against the expert's 76 and 99.
+- **The cause is the heading.** Past the alliance line the intake leads the motion only 37% of the moving time, against 71% in the simulator. Intake first the robot gains about 10 FUEL/s, sideways 3.6, and with the intake trailing about 1. The live heading was right when the camera read the green rear indicator in shifts 2 and 4 (median error 2°). It was wrong for most of the periods when the robot collects: in shifts 1 and 3 the dark-shift error was a median of 38°, 45% of frames over 45°, and in End Game 84°.
+
+### Fixing the live heading (2026-12-08)
+
+4414's rear indicator is green only while the Blue HUB is lit, and it glows violet in End Game. The replays showed four faults:
+
+- **Green readings in shifts 1 and 3 were false.** While the HUD showed the HUB dark they were a median of 30° off (a third over 45°), and each one reset the heading.
+- **End Game had no readings at all.** The violet reader was removed on Dec 4. In the one older log that used it, it read the rail in 30% of End Game frames, and back-to-back readings agreed with the turns between them to 7°.
+- **The chassis-trim heading was too rough to steer by**, a median of 25–80° off.
+- **The turn estimate between readings drifted.** It assumed 4.8 rad/s per unit of stick, at once. FRSim ignores the stick below about 0.12, then turns about 5.3 rad/s per unit past that, starting 0.17 s after the command with a 0.07 s lag. That model drifts 1.6° a second against the replays (median), against 9.6° before.
+
+[frsim_world_pose.py](frsim_world_pose.py) and [frsim_live_vision.py](frsim_live_vision.py) now trust a green reading only outside shifts 1 and 3, or inside them while the HUD shows the HUB lit. They read the violet indicator in End Game and no longer take a heading from the trim. Between readings the fitted model carries the heading for up to 30 s, using when each turn command was sent and when its input lease ran out. A reading far from the carried heading needs a second reading to agree before it replaces it. The log's new `yaw_age_s` gives the seconds since the last trusted reading. The tag search's turn is now counted too.
+
+Rerun over the six logged matches (without violet readings, which these logs don't have), the new tracker against what the logs recorded:
+
+| | Before | After |
+|---|---|---|
+| Shifts 1 and 3: median error | 38° | 15° |
+| Shifts 1 and 3: frames over 45° off | 45% | 10% |
+| End Game: frames with a heading | 52% | 97% |
+| End Game: median error | 84° | 19° |
+| Lit periods: median error | 4° | 4° |
+
+What's left is mostly knocks against the trench walls and FUEL, which no turn model predicts. The keyboard fallback still uses the gamepad model, which doesn't fit FRSim's keyboard turn rate. The next live batch will show how much more FUEL the robot collects with the intake leading.
 
 ## Before the first run
 
@@ -288,5 +314,5 @@ node --import ./tools/node-env.mjs --test tools/nn/*.test.mjs
 ```
 
 ```powershell
-cd tools/nn; python -m unittest test_frsim_vision test_frsim_gamepad test_frsim_train test_frsim_hud_score test_frsim_play_again test_frsim_replay_fuel
+cd tools/nn; python -m unittest test_frsim_vision test_frsim_gamepad test_frsim_train test_frsim_hud_score test_frsim_play_again test_frsim_replay_fuel test_frsim_heading
 ```

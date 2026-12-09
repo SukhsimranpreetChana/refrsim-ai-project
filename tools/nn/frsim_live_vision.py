@@ -6,7 +6,7 @@ from scipy.ndimage import distance_transform_edt, find_objects, label, maximum_f
 
 from frsim_camera import FIELD_SIZE, HOME_CLEAR_X_M, OPTICAL_CENTER, project, rail_pixel
 from frsim_field_tags import FIELD_CONSTANTS, js_value
-from frsim_world_pose import Heading, WorldPose, body_rail, rear_heading
+from frsim_world_pose import Heading, WorldPose, body_rail, rear_heading, violet_rail
 
 
 INCH = js_value(FIELD_CONSTANTS, 'IN')
@@ -16,6 +16,18 @@ BUMP_HALF_DEPTH = 44.4 * INCH / 2
 BUMP_WIDTH = 73 * INCH
 BUMP_HEIGHT = 6.513 * INCH
 FUEL_RADIUS = .075
+
+
+def green_rail_trusted(phase, hub_lit):
+    """Whether a green rear-indicator reading can be believed. 4414's indicator is green while the Blue HUB is
+    lit. In shifts 1 and 3, six replays of live matches showed green readings a median of 30 degrees off (a third
+    over 45) unless the HUD showed the HUB lit, against 2 degrees in shifts 2 and 4. In End Game the indicator
+    glows violet. An unread phase keeps the reading."""
+    if phase == 'endgame':
+        return False
+    if phase in ('shift1', 'shift3'):
+        return hub_lit is True
+    return True
 
 
 def yellow(rgb):
@@ -109,14 +121,20 @@ class LiveVision:
         self.previous = None
         self.heading = Heading()
 
-    def observe(self, frame, timestamp, *, turn=0.):
+    def observe(self, frame, timestamp, *, turn=0., turn_sent_s=None, turn_until_s=None, phase=None, hub_lit=None):
+        """`turn` is the gamepad turn axis last sent, at `turn_sent_s` and held until `turn_until_s` at most (both on
+        the `timestamp` clock; by default it took effect at the previous frame). `phase` and `hub_lit` come from the
+        HUD and decide which rear-indicator readings to trust."""
+        sent = turn_sent_s if turn_sent_s is not None else self.heading.time
+        if sent is not None:
+            self.heading.command(sent, turn, turn_until_s)
         field = frame.resize(FIELD_SIZE, Image.Resampling.BICUBIC)
         rgb = np.asarray(field)
         inside, x, z, source, tags = self.tracker.observe(np.asarray(field.convert('L')), timestamp, rgb=rgb)
         rail = rail_pixel(rgb)
         velocity = None
         measured_heading = None
-        marker = 'rear_rail'
+        marker = None
         if x is not None and z is not None:
             if self.previous is not None:
                 then, px, pz = self.previous
@@ -126,15 +144,17 @@ class LiveVision:
                     if np.hypot(vx, vz) <= 6.5:
                         velocity = [round(float(vx), 3), round(float(vz), 3)]
             self.previous = (timestamp, x, z)
-            measured_heading = rear_heading(rgb, self.tracker.projection, (x, z), rail)
-            if measured_heading is None:
-                predicted = self.heading.predict(timestamp, turn)
-                trim, measured_heading = body_rail(rgb, self.tracker.projection, (x, z), predicted)
-                if trim is not None:
-                    marker = 'chassis_trim'
-                    if rail is None:
-                        rail = trim
-        yaw, omega, yaw_source = self.heading.observe(timestamp, measured_heading, turn, marker)
+            if green_rail_trusted(phase, hub_lit):
+                measured_heading = rear_heading(rgb, self.tracker.projection, (x, z), rail)
+                marker = 'rear_rail'
+            if measured_heading is None and phase == 'endgame':
+                violet = violet_rail(rgb, self.tracker.projection, (x, z))
+                measured_heading = rear_heading(rgb, self.tracker.projection, (x, z), violet, violet=True)
+                marker = 'violet_rear_rail' if measured_heading is not None else None
+            if rail is None:
+                # The teal trim locates the hopper for the fill reading and the FUEL mask. Its heading isn't used.
+                rail, _ = body_rail(rgb, self.tracker.projection, (x, z), self.heading.predict(timestamp))
+        yaw, omega, yaw_source, yaw_age = self.heading.observe(timestamp, measured_heading, marker)
         if x is not None:
             reach = .40 * abs(np.cos(yaw)) + .48 * abs(np.sin(yaw)) if yaw is not None else .40
             relative = x + HOME_CLEAR_X_M - .50 - reach
@@ -143,8 +163,8 @@ class LiveVision:
         return {'position_x_m': round(float(x), 3) if x is not None else None,
                 'position_z_m': round(float(z), 3) if z is not None else None,
                 'position_source': source, 'tags': tags, 'inside_blue_zone': inside,
-                'chassis_visible': rail is not None, 'velocity_mps': velocity,
-                'yaw_rad': yaw, 'omega_rad_s': omega, 'yaw_source': yaw_source,
+                'chassis_visible': rail is not None or marker == 'violet_rear_rail', 'velocity_mps': velocity,
+                'yaw_rad': yaw, 'omega_rad_s': omega, 'yaw_source': yaw_source, 'yaw_age_s': yaw_age,
                 'hopper_fill': hopper_fill(rgb, rail, self.tracker.projection, (x, z)),
                 'high_hopper_fuel': high_hopper_fuel(rgb, self.tracker.projection, x, z),
                 'fuel': fuel, 'camera': camera}

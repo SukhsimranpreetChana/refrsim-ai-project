@@ -352,7 +352,7 @@ export class FuelManager {
           const v = b.body.linvel();
           // (a calibration can slow it across the carpet as it leaves: hubExitScale, 1 here. The
           // FRSim benchmark, tools/nn/frsim-transfer.mjs, matches FRSim REBUILT's HUB, whose FUEL
-          // come to rest about 2.4 m past the HUB's centre rather than 4.1 m)
+          // come to rest about 3 m past the HUB's centre rather than 4.2 m)
           if (this.hubExitScale !== 1) {
             v.x *= this.hubExitScale;
             v.z *= this.hubExitScale;

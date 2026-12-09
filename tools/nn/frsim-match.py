@@ -24,7 +24,7 @@ from frsim_capture import HUD_CROP, screen_images
 from frsim_hud import (CONSOLE_FLAGS, HEIGHT, HUB_BADGE_X, WIDTH, badge_light, phase_from_teleop_clock,
                        read_clock, read_phase, read_score, tesseract_executable)
 from frsim_live_vision import LiveVision
-from frsim_match_drive import MatchDrive, VirtualXbox, game_window_matches
+from frsim_match_drive import CONTROL_AGE, MatchDrive, VirtualXbox, game_window_matches
 from frsim_match_report import MatchMetrics, blue_results_anchor, read_score_evidence, results_crop
 from frsim_play_again import click_screen, find_play_again, frame_jpeg, frame_to_screen
 from frsim_space_test import KEY_UP, PLAYING_PHASES, VK_F8, WindowsKeyboard
@@ -379,6 +379,7 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
     next_play_again, play_again_misses = 0., 0
     missed_starts = 0
     captured = 0.
+    turn_sent = turn_until = None
     turn_keys = None
     score_held = False
     ending = None
@@ -489,7 +490,8 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
                         break
                     continue
 
-                row = pose.observe(frame, timestamp, turn=driver.last_turn if driver else 0.) | state | {
+                row = pose.observe(frame, timestamp, turn=driver.last_turn if driver else 0., turn_sent_s=turn_sent,
+                                   turn_until_s=turn_until, phase=phase, hub_lit=state.get('blue_hub_lit')) | state | {
                     'drive_frame': args.drive_frame, 'capture_s': timestamp, 'turn_key_s': turn_keys, 'score_held': score_held,
                 }
                 if start_state is None and phase == 'auto' and (row['clock_s'] or 0) >= 17 and row['position_x_m'] is not None:
@@ -594,6 +596,8 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
                         break
                 row['frame_age_ms'] = round((time.monotonic() - captured) * 1000)
                 action = driver.observe(row, None if waiting_for_route else network, captured)
+                # The heading tracker models this turn from when it was sent until the input lease expires.
+                turn_sent, turn_until = timestamp + row['frame_age_ms'] / 1000, timestamp + CONTROL_AGE
                 if selected_expert_route and not expert_route_started and action.get('gamepad') is not None:
                     plan = (network['controls'].get('solo_plan') or {}).get('kind')
                     if plan in ('expert_cycle', 'expert_rejoin'):

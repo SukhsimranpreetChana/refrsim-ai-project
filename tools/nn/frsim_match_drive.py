@@ -259,8 +259,10 @@ class MatchDrive:
                     pad = {'right': 0., 'forward': 0., 'turn': TAG_SEARCH_TURN,
                            'intake': False, 'score': False, 'outtake': False}
                     turning = self.lease.set([], captured, gamepad=pad)
+                    self.last_turn = TAG_SEARCH_TURN if turning else 0.
                 else:
                     turning = self.lease.set(['j'], captured, pulse=CONTROL_AGE)
+                    self.last_turn = min(1., CONTROL_AGE / self.period) if turning else 0.
                 if turning:
                     events.append('turn_to_find_tags')
                 return {'source': 'guard', 'reason': 'searching_for_tags', 'events': events}
