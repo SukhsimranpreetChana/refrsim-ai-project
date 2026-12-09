@@ -210,6 +210,25 @@ test('in End Game an empty robot goes for the biggest pile it can bring home in 
   assert.ok(sweep.command.vx > 0 && Math.hypot(sweep.command.vx, sweep.command.vz) <= 2.0);
 });
 
+test('with play_chain a pass through a big pile is followed by another while there is room and time', () => {
+  // A 60-FUEL pile: one 1.8 m pass reaches a strip of it. Live, the robot went home after that strip.
+  const wide = Array.from({ length: 60 }, (_, i) => [.3 + .16 * (i % 10), -.2 + .16 * Math.floor(i / 10)]);
+  const home = routeControl({ x: -5.3, z: 1.5 }, 0, 0);
+  const run = (params, intake) => {
+    const decisions = play({ play_trip_min_fuel: 7, ...params });
+    const first = decisions.update(robotAt(-5.3, 1.5), endgame(0, 25), wide, home, parked);
+    assert.equal(first?.kind, 'play_trip');
+    const end = first.target;
+    const rest = wide.filter(([bx, bz]) => Math.hypot(bx - end.centre.x, bz - end.centre.z) > .5);
+    return decisions.update(robotAt(end.x, end.z), { ...endgame(.4, 23), trip_intake_s: intake }, rest, home, parked);
+  };
+  assert.equal(run({}, 2).kind, 'play_return', 'one pass, then home');
+  const again = run({ play_chain: true }, 2);
+  assert.ok(['play_trip', 'play_trip_sweep'].includes(again.kind), again.kind);
+  assert.ok(again.expected_fuel >= 7);
+  assert.equal(run({ play_chain: true }, 12).kind, 'play_return', '11 s of intake counts as full');
+});
+
 test('no End Game trip that cannot get back before the buzzer, or with a loaded hopper', () => {
   const home = routeControl({ x: -5.3, z: 1.5 }, 0, 0);
   const fuel = [...bigPile, ...smallPile];

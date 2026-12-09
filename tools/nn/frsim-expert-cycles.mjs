@@ -157,7 +157,9 @@ export class ExpertCycles {
     }
     const estimated = this.live && yaw == null ? observation.pickup_heading : null;
     const state = { ...observation, yaw_rad: yaw ?? estimated?.yaw_rad ?? null,
-      yaw_source: estimated?.source ?? observation.yaw_source, trench_open: observation.trench_open || visiblyLight };
+      yaw_source: estimated?.source ?? observation.yaw_source,
+      // A hopper that looks light may still hold a trip's load: the reading often shows 0 when full.
+      trench_open: (observation.trench_open || visiblyLight) && !observation.trip_loaded };
     this.live?.fuel.observe(state, this.guard.previous);
     return state;
   }

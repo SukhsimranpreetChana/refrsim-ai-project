@@ -47,6 +47,13 @@ const TRIP_CROSSING_S = .45;
 const AUTO_HOLD_S = 4.0;
 const AUTO_PAUSE_S = 3.2;
 const SHOT_RATE = 12;
+// FRSim's 4414 holds up to ~119 FUEL live (the project config says 88). In 12 live replays a TELEOP trip
+// gained a median 6-7 FUEL per second of intake, and its hopper reading read a median 27/115 when full,
+// so with play_chain a trip's load is the larger of the reading and intake time at that rate.
+const LIVE_HOPPER_FUEL = 110;
+const TRIP_INTAKE_RATE = 6.5;
+// Longer passes weighed through big piles, added to play_trip_sweep_m.
+const CHAIN_EXTRA_PASS_M = [.9, 1.8];
 
 function steer(robot, target, speed, input, nav) {
   const { x, z } = robot.pos;
@@ -97,7 +104,7 @@ export class FieldPlay {
   }
 
   readFill(input, now) {
-    const raw = input.observed_hopper_fill ?? input.hopper_fill;
+    const raw = input.bounded_fill ?? input.observed_hopper_fill ?? input.hopper_fill;
     const age = now - this.fillAt;
     // Shooting empties at most ~0.15 of the hopper per second. A reading that falls faster than
     // that is a hidden hopper, not an empty one: trust the last reading, drained at that rate.
@@ -153,6 +160,7 @@ export class FieldPlay {
       routeOut: target != null && target.x > line - .20,
       // FUEL the route will drive through in the next few seconds anyway.
       ahead: outlook?.fuel ?? 0,
+      fuel,
     };
     if (this.task && this.finished(this.task, robot, input, state)) {
       if (this.task.kind === 'sweep' || this.task.kind === 'trip') {
@@ -219,8 +227,20 @@ export class FieldPlay {
     if (task.kind === 'sweep') return arrived || now > task.until;
     // A trip turns into a return when the hopper is full, time is short, or the pile is swept.
     const back = distance(robot.pos, homeSpot(robot)) / (.75 * this.speed);
-    if (full || arrived || now > task.until || left <= back + 1.2) {
-      task.next = { kind: 'return', target: homeSpot(robot), reason: full ? 'full' : arrived ? 'swept' : 'time' };
+    const p = this.params;
+    const tripFull = full || (p.play_chain && (input.trip_intake_s ?? 0) >= p.play_chain_intake_s);
+    if (p.play_chain && !tripFull && (arrived || now > task.until) && left > back + 2.5) {
+      // Room and time left: another pass, through what is left of this pile or the next one.
+      this.swept.push({ x: task.target.x, z: task.target.z, at: now });
+      const next = this.bestTrip(robot, input, state.fuel ?? [], state);
+      if (next) {
+        task.next = { ...next, passes: (task.passes ?? 1) + 1 };
+        this.counts.chain = (this.counts.chain ?? 0) + 1;
+        return true;
+      }
+    }
+    if (tripFull || arrived || now > task.until || left <= back + 1.2) {
+      task.next = { kind: 'return', target: homeSpot(robot), reason: tripFull ? 'full' : arrived ? 'swept' : 'time' };
       this.counts.return++;
       return true;
     }
@@ -270,16 +290,26 @@ export class FieldPlay {
 
   bestTrip(robot, input, fuel, { left, leaveIn, fill }) {
     const p = this.params;
-    const capacity = robot.cfg?.storage?.capacity ?? 88;
-    const room = Number.isFinite(fill) ? Math.max(8, (1 - fill) * capacity) : capacity;
+    let capacity = robot.cfg?.storage?.capacity ?? 88;
+    let room = Number.isFinite(fill) ? Math.max(8, (1 - fill) * capacity) : capacity;
+    const lengths = [p.play_trip_sweep_m];
+    if (p.play_chain) {
+      capacity = Math.max(capacity, LIVE_HOPPER_FUEL);
+      const load = Math.max(Number.isFinite(fill) ? fill * capacity : 0, (input.trip_intake_s ?? 0) * TRIP_INTAKE_RATE);
+      room = capacity - load;
+      if (room < p.play_trip_min_fuel) return null;
+      lengths.push(...CHAIN_EXTRA_PASS_M.map(extra => p.play_trip_sweep_m + extra));
+    }
     let best = null;
     // Any pile from just past the line out to play_trip_far_x. Live, the robot ignored 30-50 FUEL
     // piles 5-7 m away (trips only looked within 4 m) and sat empty for 21 s of each End Game.
-    for (const pile of pileTrips(robot, fuel, line + .25, p.play_trip_far_x, p.play_trip_sweep_m)) {
+    const passes = lengths.flatMap(length => pileTrips(robot, fuel, line + .25, p.play_trip_far_x, length)
+      .map(pile => ({ pile, length })));
+    for (const { pile, length } of passes) {
       if (pile.fuel < p.play_trip_min_fuel || !this.fresh(pile)) continue;
       const collected = Math.min(pile.fuel, room);
       const outbound = pile.path / (.80 * this.speed) + TRIP_CROSSING_S;
-      const sweep = p.play_trip_sweep_m / TRIP_SWEEP_SPEED;
+      const sweep = length / TRIP_SWEEP_SPEED;
       const back = pile.home / (.75 * this.speed) + TRIP_CROSSING_S;
       // Out, through the pile, back over the BUMP, and still time to shoot, all before the window closes.
       if (outbound + sweep + back + 1.2 > Math.min(left, leaveIn)) continue;
@@ -423,7 +453,8 @@ export class FieldDecisions {
    * timeline: { t, poseAt } so a decision can look at where the route goes next.
    */
   update(robot, input, fuel, route, timeline = null) {
-    const fill = input.observed_hopper_fill ?? input.hopper_fill;
+    // The bounded reading cannot jump to full as the robot drives into a pile.
+    const fill = input.bounded_fill ?? input.observed_hopper_fill ?? input.hopper_fill;
     const left = litSecondsLeft(input);
     return this.play?.update(robot, input, fuel, left, route, timeline)
       ?? this.fullReturn(robot, input, fill, left, route)

@@ -87,6 +87,7 @@ Each option's value is the FUEL it's expected to score before the current or nex
 - [x] Go for big piles: field-play trips now reach any pile from the alliance line to 2 m past the centre line, value it by FUEL per second of the whole round trip, and only go when there is time to get back and shoot.
 - [x] Steady the hopper reading that decisions use (median of half a second), so one bad frame doesn't send an empty robot home.
 - [ ] Start End Game full: the end of shift 4 should go to a refill, not a last volley.
+- [ ] Clean up big piles on both sides. The mirrored route collects on the driver's left, and at End Game 66–152 FUEL lay in the blue half on the right. `play_chain` chains passes through a pile while the hopper has room; it made no difference in the simulator, so it needs live matches.
 - [ ] Run the HUB-outflow loop in End Game. The `recirc-endgame` challengers are already queued.
 
 **Target:** about 650 total.
@@ -95,6 +96,10 @@ Each option's value is the FUEL it's expected to score before the current or nex
 
 - [x] Back off, square up and retry when a command pushes into a BUMP or TRENCH without moving. Line up on the TRENCH lane before the opening (`smooth_crossings`, seeded as `field-play-eager-smooth`). In the batch, pushes at a BUMP edge lasted up to 5 s and off-centre TRENCH entries caused 87 turn-backs.
 - [x] Bring AUTO's second trip home before the post-AUTO pause (`play_auto`, seeded as `field-play-eager-smooth-auto`). Simulator: 644 against 619, 7 of 8 seeds better; transition 67 → 72. Live, the batch's AUTO plus transition averaged 88 against the simulator's 134.
+- [x] Stop AUTO turning home on a false full reading (2026-12-08). The hopper reading jumps to 0.55–0.85 as the robot reaches the centre pile, so AUTO came home with ~40 FUEL instead of ~100. The opening now turns on intake time, and every "full" check uses a reading that rises no faster than the intake can fill.
+- [x] Keep a loaded robot out of the TRENCH: 2 s of intake on a trip shuts it until a volley empties the hopper. In the third batch, loaded robots hit the arm and stuck about 60 times.
+- [x] Keep driving and shooting while the HUD lags: the match clock carries between reads, and score reads no longer hold up clock reads.
+- [ ] Find why the game ignored the gamepad for the whole AUTO in 3 of 45 matches, and fall back to the keyboard there.
 - [ ] Redesign AUTO and the transition in the simulator: search start lanes, first pile and return path for the most FUEL scored by the end of the transition, then confirm the best two or three openings live. AUTO is 54 against the human's 155. Live AUTO opens with `LiveCycles.openingTrip` (diagonal, midfield sweep, return over a BUMP), but the simulator replays the route's opening instead, so the simulator has to reproduce the live opening before it can search openings. Two leads from the live logs: after the first return the route rejoins at x = −6.7 and drives back to x = −5.8 before shooting, and in the transition it overshoots to x = −6.1 and first scores 7 s in.
 
 **Gate:** no stall longer than 2 s in a 20-match batch, and AUTO plus transition at 120 or more.

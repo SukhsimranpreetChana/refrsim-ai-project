@@ -17,6 +17,21 @@ const keyboardTurnRate = 4.8;
 const STALL_BACKOFF_S = .5;
 const STALL_HOLD_S = 1.3;
 const FUNNEL_REACH = 1.1;
+// FRSim's 4414 gets under a TRENCH arm with up to ~19 FUEL aboard; with 31 or more its load hits the arm
+// (12 replays of live matches: 0 of ~60 such tries got through, mostly coming home at the end of shifts
+// 1 and 3). The hopper reading can't tell: with 105-119 aboard its median reads 27. Seconds spent
+// intaking past the alliance line can: every failed try home followed 9-15 s of it, every pass out
+// came after a volley. So the TRENCH stays shut once a trip has TRIP_LOADED_S of intake, until shooting
+// or passing has worked it off (TRIP_UNLOAD_RATE intake-seconds per second) or a volley stops scoring.
+export const TRIP_LOADED_S = 2.0;
+const TRIP_UNLOAD_RATE = 2.0;
+const VOLLEY_EMPTY_S = 1.3;
+const allianceLine = Field.allianceLineX(BLUE);
+// The hopper reading jumps as the robot drives into a pile. In the 2026-12-08 batch it went from 0 to
+// 0.55-0.85 within 0.3 s of the AUTO opening reaching the centre pile, with 20-36 FUEL aboard, and the
+// robot turned home with ~40 where the expert's run collects ~100. The expert's intake filled at most
+// ~0.45 of the hopper per second, so the bounded reading may rise no faster than FILL_RISE_RATE.
+export const FILL_RISE_RATE = .6;
 export const FRSIM_HEADING_TURN_RATE = 1.8;
 export const DEFAULT_HEADING_BUDGET = .92;
 
@@ -35,6 +50,16 @@ class HopperMemory {
     this.lastGain = -Infinity;
     this.scoredDuringDischarge = false;
     this.score = null;
+    this.tripIntake = 0;
+    this.bounded = 0;
+  }
+
+  updateTrip(input, previous, dt, feeding) {
+    const x = input.position_x_m;
+    if (previous?.intake && !feeding && Number.isFinite(x) && x > allianceLine) this.tripIntake += dt;
+    if (feeding) this.tripIntake = Math.max(0, this.tripIntake - TRIP_UNLOAD_RATE * dt);
+    if (feeding && this.scoredDuringDischarge && input.capture_s - this.lastGain >= VOLLEY_EMPTY_S) this.tripIntake = 0;
+    return this.tripIntake >= TRIP_LOADED_S;
   }
 
   update(input, previous, dt) {
@@ -45,6 +70,7 @@ class HopperMemory {
     this.samples = this.samples.filter(([time]) => now - time <= .48);
     const values = this.samples.map(([, value]) => value).sort((a, b) => a - b);
     const fill = values.length ? values[Math.floor(values.length / 2)] : null;
+    if (fill != null) this.bounded = Math.min(fill, this.bounded + FILL_RISE_RATE * dt);
     const feeding = previous?.shoot || previous?.pass || previous?.outtake;
     const score = input.scores.blue;
     if (score != null && this.score != null && score > this.score && now - this.lastDischarge < 1.7) {
@@ -94,13 +120,15 @@ class HopperMemory {
       if (input.high_hopper_fuel) this.floor = Math.max(this.floor, .49);
     }
     const initialPreload = input.phase === 'auto' && input.clock_s >= 17 && empty && !previous;
-    this.trenchOpen = !this.carried && empty && (this.trenchOpen || this.lowFor >= .28 || initialPreload);
+    const tripLoaded = this.updateTrip(input, previous, dt, feeding);
+    this.trenchOpen = !this.carried && empty && !tripLoaded && (this.trenchOpen || this.lowFor >= .28 || initialPreload);
     // Briefly fill in a sudden low or missing read using a recently visible load.
     const masked = this.carried && now - this.lastHigh < 2.4 && now - this.lastDischarge > .75
       && this.floor >= .30 && (raw == null || this.floor - raw > .25);
     const policyFill = input.high_hopper_fuel ? Math.max(.57, raw ?? 0) : masked ? this.floor : raw;
     return { estimate: fill == null && this.floor === 0 ? null : Math.max(fill ?? 0, this.floor),
-      policyFill, carrying: this.carried, trenchOpen: this.trenchOpen };
+      policyFill, carrying: this.carried, trenchOpen: this.trenchOpen, tripLoaded,
+      tripIntake: this.tripIntake, boundedFill: fill == null ? null : this.bounded };
   }
 }
 
@@ -251,7 +279,9 @@ export class DrivePlanner {
     return { ...input, capture_s: time,
       observed_hopper_fill: input.hopper_fill,
       hopper_fill: load.policyFill,
-      remembered_fill: load.estimate, carrying_fuel: load.carrying, trench_open: load.trenchOpen };
+      remembered_fill: load.estimate, carrying_fuel: load.carrying, trench_open: load.trenchOpen,
+      trip_loaded: load.tripLoaded, trip_intake_s: Math.round(load.tripIntake * 100) / 100,
+      bounded_fill: load.boundedFill == null ? null : Math.round(load.boundedFill * 1000) / 1000 };
   }
 
   stalled(x, z, time, wantsMove) {

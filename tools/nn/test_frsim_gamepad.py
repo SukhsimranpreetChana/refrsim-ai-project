@@ -1,6 +1,7 @@
 from importlib.util import module_from_spec, spec_from_file_location
 from concurrent.futures import Future
 import json
+import math
 from pathlib import Path
 import sys
 import time
@@ -140,6 +141,22 @@ class GamepadLeaseTest(TestCase):
                 self.assertEqual(drive.keys(), [])
 
 
+class BreakawayTest(TestCase):
+    def test_small_push_on_a_resting_robot_is_raised_to_the_breakaway(self):
+        from frsim_match_drive import DRIVE_BREAKAWAY, breakaway
+        pad = {'forward': .15, 'right': .15, 'turn': .2, 'intake': True, 'score': False, 'outtake': False}
+        raised = breakaway(pad, [0., .05])
+        self.assertAlmostEqual(math.hypot(raised['forward'], raised['right']), DRIVE_BREAKAWAY)
+        self.assertAlmostEqual(raised['forward'], raised['right'])
+        self.assertEqual((raised['turn'], raised['intake']), (.2, True))
+        self.assertIs(breakaway(pad, [.6, 0.]), pad)
+        stop = {**pad, 'forward': .05, 'right': 0.}
+        self.assertIs(breakaway(stop, [0., 0.]), stop)
+        self.assertIs(breakaway(stop, None), stop)
+        full = {**pad, 'forward': .7, 'right': 0.}
+        self.assertIs(breakaway(full, [0., 0.]), full)
+
+
 class LiveRouteTest(TestCase):
     def test_lost_pose_flips_the_camera_then_turns_to_find_tags(self):
         # Live, one match lost its pose at midfield in shift 3 and stood still for 55 s.
@@ -175,7 +192,7 @@ class LiveRouteTest(TestCase):
                     finally:
                         drive.close('end')
 
-    def test_hud_gap_keeps_driving_inside_shift_and_stops_at_boundary(self):
+    def test_hud_gap_carries_the_clock_across_a_shift_boundary(self):
         match = load_match()
         hud = match.LiveHud(Mock())
         hud.phase, hud.teleop, hud.updated, hud.clock_at, hud.clock = 'shift2', True, 1., 1., 83
@@ -183,12 +200,45 @@ class LiveRouteTest(TestCase):
         pixels = bytes(3 * match.WIDTH * match.HEIGHT)
         with patch.object(match, 'badge_light', side_effect=lambda _hud, _x, _y, side: side == 'blue'):
             continuing = hud.observe(pixels, 3., False)
-            boundary = hud.observe(pixels, 3.65, False)
+            crossed = hud.observe(pixels, 4.5, False)
+            expired = hud.observe(pixels, 6.5, False)
         self.assertEqual((continuing['phase'], continuing['clock_s'], continuing['clock_source']), ('shift2', 81, 'tracked'))
-        self.assertIsNone(boundary['phase'])
-        self.assertFalse(boundary['end_confirmed'])
+        self.assertEqual((crossed['phase'], crossed['clock_s'], crossed['clock_source']), ('shift3', 80, 'tracked'))
+        self.assertFalse(crossed['end_confirmed'])
+        self.assertIsNone(expired['phase'])
         with patch.object(match, 'badge_light', return_value=None):
             self.assertIsNone(hud.observe(pixels, 3., False)['phase'])
+
+    def test_hud_gap_carries_auto_and_end_game_but_not_past_auto(self):
+        match = load_match()
+        pixels = bytes(3 * match.WIDTH * match.HEIGHT)
+        hud = match.LiveHud(Mock())
+        hud.phase, hud.teleop, hud.updated, hud.clock_at, hud.clock = 'auto', False, 0., 0., 4
+        hud.job = Future()
+        with patch.object(match, 'badge_light', return_value=True):
+            self.assertEqual(hud.observe(pixels, 2., False)['phase'], 'auto')
+            self.assertIsNone(hud.observe(pixels, 3.6, False)['phase'])
+            hud.phase, hud.teleop, hud.updated, hud.clock_at, hud.clock = 'shift4', True, 10., 10., 32
+            self.assertEqual((hud.observe(pixels, 12.5, False)['phase'], hud.observe(pixels, 12.5, False)['clock_s']),
+                             ('endgame', 30))
+            self.assertIsNone(hud.observe(pixels, 12.5, True)['phase'])
+
+    def test_score_reads_alternate_with_clock_reads(self):
+        match = load_match()
+        pool = Mock()
+        hud = match.LiveHud(pool)
+        pixels = bytes(3 * match.WIDTH * match.HEIGHT)
+        with patch.object(match, 'badge_light', return_value=True):
+            for stamp in (0., .3, .6, .9, 1.2, 1.5):
+                hud.observe(pixels, stamp, False)
+                done = Future()
+                done.set_result((None, None, {'blue': 5, 'red': 0}) if hud.job_scores_only else ('shift2', 90, {}))
+                hud.job = done
+        kinds = [call.args[0].__name__ for call in pool.submit.call_args_list]
+        self.assertEqual(kinds, ['read_board', 'read_scores_only', 'read_board', 'read_board', 'read_board',
+                                 'read_scores_only'])
+        self.assertEqual(hud.prior_scores['blue'][0], 5)
+        self.assertEqual(hud.phase, 'shift2')
 
     def test_setup_wait_leaves_the_full_match_and_score_readback_time(self):
         match = load_match()

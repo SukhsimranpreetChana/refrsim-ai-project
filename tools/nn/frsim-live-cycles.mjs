@@ -17,6 +17,11 @@ const angleError = (a, b) => Math.atan2(Math.sin(a - b), Math.cos(a - b));
 const stopped = { vx: 0, vz: 0, omega: 0, intake: false, shoot: false, pass: false, outtake: false };
 const byDistance = (a, b) => Math.hypot(a.x - b.x, a.z - b.z);
 const frameLead = input => clamp((input.frame_age_ms ?? 0) / 1000, 0, .18);
+// The AUTO opening runs its intake from the diagonal on and reaches the centre pile ~0.6 s later, so
+// 2.7 s of intake is ~2 s in the pile: what the expert spent filling to ~100 FUEL.
+export const AUTO_FULL_INTAKE_S = 2.7;
+// The AUTO clock at which the opening turns home whatever it holds (4.6 s into AUTO).
+export const AUTO_RETURN_CLOCK_S = 15.4;
 
 function face(robot, input, yaw) {
   const heading = robot.yaw + frameLead(input) * clamp(input.omega_rad_s ?? 0, -4.8, 4.8);
@@ -106,8 +111,8 @@ export class LiveCycles {
     if (!window || replay.reasons?.includes('expert_loaded_trench')) return null;
 
     const fill = Math.max(input.hopper_fill ?? 0, input.remembered_fill ?? 0);
-    if (phase === 'auto') return this.openingTrip(robot, input, startSide, fill, window.close,
-      { referenceTime: replay.solo_plan?.reference_time_s });
+    if (phase === 'auto') return this.openingTrip(robot, input, startSide, input.bounded_fill ?? fill, window.close,
+      { referenceTime: replay.solo_plan?.reference_time_s, intakeSeconds: input.trip_intake_s });
     const off = input.hub_lights.blue === false && /^shift[1-4]$/.test(phase)
       && (input.hub_lights.red === true || this.stockpile?.phase === phase);
     if (off) return this.bankFuel(robot, input, replay, fill, window.open);
@@ -168,7 +173,7 @@ export class LiveCycles {
       command: { ...stopped, ...drive(robot, target, speed, input), omega, intake: true, shoot } };
   }
 
-  openingTrip(robot, input, side, fill, seconds, { referenceTime, observedExit = false }) {
+  openingTrip(robot, input, side, fill, seconds, { referenceTime, observedExit = false, intakeSeconds = null }) {
     const { x, z } = robot.pos;
     if (!side || this.opening?.mode === 'finished') return null;
     // Drive straight until the whole chassis is out from under the arm.
@@ -186,8 +191,12 @@ export class LiveCycles {
       plan.column = stripe.reduce((a, b) => a.count > b.count + 5 ? a : b).column;
       plan.mode = 'sweep';
     }
-    if ((plan.mode === 'diagonal' || plan.mode === 'sweep')
-        && (z * side <= -2.25 || (plan.mode === 'sweep' && fill >= .84) || seconds <= (observedExit ? 14.5 : 15.85))) {
+    // With the intake time known (the drive planner counts it), the robot stays ~0.5 s longer: it
+    // reaches the pile ~0.8 s after the expert, whose run had 91 FUEL 3 s into AUTO and 101 at 4 s.
+    const counted = Number.isFinite(intakeSeconds);
+    const full = plan.mode === 'sweep' && (fill >= .84 || (counted && intakeSeconds >= AUTO_FULL_INTAKE_S));
+    const deadline = observedExit ? 14.5 : counted ? AUTO_RETURN_CLOCK_S : 15.85;
+    if ((plan.mode === 'diagonal' || plan.mode === 'sweep') && (z * side <= -2.25 || full || seconds <= deadline)) {
       plan.mode = 'return';
       plan.lane = loadedReturnLane(robot);
     }

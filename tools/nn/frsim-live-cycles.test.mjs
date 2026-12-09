@@ -35,6 +35,28 @@ test('a straight FRSim start turns inward after clearing the trench', () => {
   assert.ok(sweep.executed.vz > 1);
 });
 
+test('a hopper reading that jumps in the centre pile does not end the AUTO opening', () => {
+  const at = (x, z, extra) => observation(0, { phase: 'auto', clock_s: 18, inside_blue_zone: false,
+    position_x_m: x, position_z_m: z, hopper_fill: 0, ...extra });
+  const replay = { ...control(), solo_plan: { reference_time_s: 1.2 } };
+  const live = new LiveCycles(4.3);
+  assert.equal(live.choose(robotAt(-2.2, -3.3), at(-2.2, -3.3, { bounded_fill: 0, trip_intake_s: 0 }), replay, -1).kind,
+    'auto_diagonal');
+  // Live, the reading read 0.85 with ~30 FUEL aboard 0.3 s after reaching the pile.
+  const spike = { hopper_fill: .85, remembered_fill: .81, bounded_fill: .30, trip_intake_s: 1.2 };
+  assert.equal(live.choose(robotAt(-.8, -2.1), at(-.8, -2.1, spike), replay, -1).kind, 'auto_midfield_sweep');
+  assert.equal(live.choose(robotAt(-.6, -1.2), at(-.6, -1.2, { ...spike, clock_s: 15.7 }), replay, -1).kind,
+    'auto_midfield_sweep');
+  const filled = live.choose(robotAt(-.5, -.6), at(-.5, -.6, { ...spike, trip_intake_s: 2.8 }), replay, -1);
+  assert.equal(filled.kind, 'auto_return_over_bump');
+  // Without the drive planner's counts the reading decides, as before.
+  const plain = new LiveCycles(4.3);
+  plain.choose(robotAt(-2.2, -3.3), at(-2.2, -3.3), replay, -1);
+  assert.equal(plain.choose(robotAt(-.8, -2.1), at(-.8, -2.1), replay, -1).kind, 'auto_midfield_sweep');
+  assert.equal(plain.choose(robotAt(-.6, -1.2), at(-.6, -1.2, { hopper_fill: .85 }), replay, -1).kind,
+    'auto_return_over_bump');
+});
+
 test('remembered fuel can survive a different camera view and clears after an empty view', () => {
   const map = new FuelMap();
   const patch = [[.1, .10], [.2, .14], [.3, .12]];

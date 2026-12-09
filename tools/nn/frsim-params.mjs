@@ -97,6 +97,10 @@ export const PARAMS = {
     help: 'Farthest field x a trip goes for a pile (the centre line is 0). Farther piles cost more travel.' },
   play_trip_sweep_m: { default: 1.8, min: 1.0, max: 3.0, kind: 'float', requires: 'field_play',
     help: 'Length of the pass through a pile on a trip, in meters.' },
+  play_chain: { default: false, kind: 'bool', requires: 'field_play',
+    help: 'After a pass through a pile, make another pass (the same pile from another side, or the next pile) while the hopper has room and there is time to get home, and weigh longer passes through big piles. Off: every trip is one pass, then home.' },
+  play_chain_intake_s: { default: 11, min: 4, max: 16, kind: 'float', requires: 'play_chain',
+    help: 'Seconds of intake on a trip after which the hopper counts as full whatever it reads. 12 live replays: median 70 FUEL aboard after 11 s, 90th percentile 100.' },
 };
 
 export function defaultParams() {

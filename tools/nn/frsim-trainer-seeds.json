@@ -2,6 +2,13 @@
   "about": "Challengers the trainer tries before random mutations, in order. Each is a set of frsim-params.mjs overrides on the current code. Add your own ideas here.",
   "seeds": [
     {
+      "name": "full-return-batch3",
+      "params": {
+        "full_return": true
+      },
+      "why": "The champion's settings on the code with the third batch's fixes: the AUTO opening and full_return no longer turn home on the hopper reading's jump in the centre pile (AUTO came home with ~40 FUEL instead of ~100), and 2 s of intake on a trip keeps the TRENCH shut until a volley empties the robot (loaded robots hit the arm ~60 times in 12 replays). Simulator 633, same as before; it can't test the AUTO opening."
+    },
+    {
       "name": "field-play-eager-smooth",
       "params": {
         "field_play": true,

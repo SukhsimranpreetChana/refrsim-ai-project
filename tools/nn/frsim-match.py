@@ -52,7 +52,10 @@ MENU_QUIET_SECONDS = 2.
 MISSED_START_RETRIES = 2
 MATCH_PHASES = PLAYING_PHASES | {'starting', 'auto_scoring'}
 HUD_MAX_AGE = 1.45
-HUD_CLOCK_GRACE = 3.4
+# How long the match clock is carried from the last HUD clock change when OCR falls behind. Late in a
+# 2026-12-08 batch, one HUD read (clock, label and both scores) took about a second, so reads went
+# stale every second and the robot stopped and released the shooter for ~0.4 s each time.
+HUD_CLOCK_GRACE = 5.
 BATCH_FOCUS_WAIT = 25.
 PHASE_CLOCKS = {
     'auto': (0, 20), 'transition': (130, 140), 'shift1': (105, 130),
@@ -187,6 +190,19 @@ def read_board(hud, read_scores):
     return phase, clock, scores
 
 
+def read_scores_only(hud):
+    """The score OCR on its own, so a clock read never waits behind it."""
+    return None, None, {side: try_read(read_score, hud, side, retry=True) for side in SIDES}
+
+
+def teleop_phase(clock):
+    """The TELEOP period a countdown clock is in. It runs 140 -> 0 across the transition and every shift."""
+    for low, phase in ((130, 'transition'), (105, 'shift1'), (80, 'shift2'), (55, 'shift3'), (30, 'shift4')):
+        if clock > low:
+            return phase
+    return 'endgame' if clock > -.5 else None
+
+
 def score_ceiling(phase, clock, teleop):
     """Most points an alliance can plausibly have at this point of a match.
 
@@ -208,6 +224,10 @@ class LiveHud:
     def __init__(self, pool):
         self.pool = pool
         self.job = None
+        # Whether the job in flight reads only the scores, and whether the last one submitted did
+        # (True at first, so the first job reads the clock).
+        self.job_scores_only = False
+        self.last_scores_only = True
         self.job_time = -math.inf
         self.requested_scores = -math.inf
         self.updated = -math.inf
@@ -241,7 +261,10 @@ class LiveHud:
 
     def observe(self, hud, timestamp, ending):
         lights = {side: badge_light(hud, x, 101, side) for side, x in HUB_BADGE_X.items()}
-        if self.job is not None and self.job.done():
+        if self.job is not None and self.job.done() and self.job_scores_only:
+            self.read_scores(self.job.result()[2], ending)
+            self.job = None
+        elif self.job is not None and self.job.done():
             phase, clock, scores = self.job.result()
             phase = phase or phase_from_teleop_clock(clock)
             if phase is None and clock is not None and 0 <= clock <= 30:
@@ -257,57 +280,67 @@ class LiveHud:
                     self.match_seen_at = self.job_time
                 self.teleop |= phase in PLAYING_PHASES and phase != 'auto'
             self.zero_end_reads = self.zero_end_reads + 1 if phase == 'endgame' and clock == self.clock == 0 else 0
-            ceiling = score_ceiling(self.phase, self.clock, self.teleop)
-            for side, points in scores.items():
-                # A misread such as 2921 at the start of AUTO once stuck for a whole match: the
-                # first confirmation accepted it and every real (lower) reading looked like a drop.
-                if self.confirmed.get(side, 0) > ceiling:
-                    self.confirmed.pop(side, None)
-                    self.score_time.pop(side, None)
-                    self.prior_scores.pop(side, None)
-                if points is not None and points > ceiling:
-                    points = None
-                if points is not None:
-                    prior = self.prior_scores.get(side)
-                    if prior is not None and self.job_time - prior[1] <= 3. and prior[0] >= self.confirmed.get(side, 0):
-                        plausible = side not in self.confirmed or (
-                            prior[0] - self.confirmed[side] <= 32 * (prior[1] - self.score_time[side]) + 3)
-                        advance = 0 < points - prior[0] <= 32 * (self.job_time - prior[1]) + 3
-                        if plausible and points == prior[0]:
-                            self.confirmed[side], self.score_time[side] = points, self.job_time
-                        elif plausible and advance and not ending and side in self.confirmed:
-                            self.confirmed[side], self.score_time[side] = prior
-                    self.prior_scores[side] = (points, self.job_time)
+            self.read_scores(scores, ending)
             self.job = None
         if self.job is None and timestamp - self.job_time >= .26:
-            read_scores = timestamp - self.requested_scores >= (.30 if ending else .94)
-            if read_scores:
+            due = timestamp - self.requested_scores >= (.30 if ending else .94)
+            # Alternate: a score read never delays the next clock read by more than one job.
+            self.job_scores_only = self.last_scores_only = due and not self.last_scores_only
+            if self.job_scores_only:
                 self.requested_scores = timestamp
             self.job_time = timestamp
-            self.job = self.pool.submit(read_board, hud, read_scores)
+            self.job = (self.pool.submit(read_scores_only, hud) if self.job_scores_only
+                        else self.pool.submit(read_board, hud, False))
 
         fresh = timestamp - self.updated <= HUD_MAX_AGE
-        bounds = PHASE_CLOCKS.get(self.phase)
         estimated = (self.clock - (timestamp - self.clock_at)) if self.clock is not None else None
-        # Retain an interior TELEOP clock for a short OCR gap if the current HUD is still visible.
-        # Require a fresh read to cross a shift boundary or to stop the match.
-        tracking = (not fresh and not ending and self.teleop and bounds is not None
-                    and estimated is not None and bounds[0] + .6 < estimated <= bounds[1]
-                    and timestamp - self.clock_at <= HUD_CLOCK_GRACE
-                    and any(light is True for light in lights.values()))
-        clock = self.clock if fresh or tracking else None
+        # When OCR falls behind, carry the clock from its last change while the HUD is still on screen
+        # (a HUB badge reads lit). TELEOP's clock runs on across shifts, so the carried clock also
+        # crosses shift boundaries. A fresh read is still required to stop the match.
+        tracked = None
+        if (not fresh and not ending and estimated is not None and timestamp - self.clock_at <= HUD_CLOCK_GRACE
+                and any(light is True for light in lights.values())):
+            if self.teleop and self.phase in PHASE_CLOCKS and self.phase != 'auto':
+                tracked = teleop_phase(estimated)
+            elif not self.teleop and self.phase == 'auto' and estimated > .6:
+                tracked = 'auto'
+        phase = self.phase if fresh else tracked
+        clock = self.clock if phase is not None else None
         age = timestamp - self.clock_at if clock is not None else None
-        if clock is not None and self.phase in PHASE_CLOCKS:
+        if clock is not None and phase in PHASE_CLOCKS:
             seconds = math.floor(age)
-            clock = max(PHASE_CLOCKS[self.phase][0], clock - seconds)
+            clock = max(PHASE_CLOCKS[phase][0], clock - seconds)
             age -= seconds
-        return {'phase': self.phase if fresh or tracking else None, 'clock_s': clock,
+        return {'phase': phase, 'clock_s': clock,
                 'clock_age_s': round(age, 3) if age is not None else None,
-                'clock_source': 'tracked' if tracking else 'hud' if clock is not None else None,
+                'clock_source': 'tracked' if tracked is not None else 'hud' if clock is not None else None,
                 'end_confirmed': fresh and (self.phase == 'final_scoring' or self.zero_end_reads >= 2),
                 'hub_lights': lights, 'blue_hub_lit': lights['blue'],
                 'score_age_s': round(timestamp - self.score_time['blue'], 3) if 'blue' in self.score_time else None,
                 'scores': {side: self.confirmed.get(side) for side in SIDES}}
+
+    def read_scores(self, scores, ending):
+        ceiling = score_ceiling(self.phase, self.clock, self.teleop)
+        for side, points in scores.items():
+            # A misread such as 2921 at the start of AUTO once stuck for a whole match: the
+            # first confirmation accepted it and every real (lower) reading looked like a drop.
+            if self.confirmed.get(side, 0) > ceiling:
+                self.confirmed.pop(side, None)
+                self.score_time.pop(side, None)
+                self.prior_scores.pop(side, None)
+            if points is not None and points > ceiling:
+                points = None
+            if points is not None:
+                prior = self.prior_scores.get(side)
+                if prior is not None and self.job_time - prior[1] <= 3. and prior[0] >= self.confirmed.get(side, 0):
+                    plausible = side not in self.confirmed or (
+                        prior[0] - self.confirmed[side] <= 32 * (prior[1] - self.score_time[side]) + 3)
+                    advance = 0 < points - prior[0] <= 32 * (self.job_time - prior[1]) + 3
+                    if plausible and points == prior[0]:
+                        self.confirmed[side], self.score_time[side] = points, self.job_time
+                    elif plausible and advance and not ending and side in self.confirmed:
+                        self.confirmed[side], self.score_time[side] = prior
+                self.prior_scores[side] = (points, self.job_time)
 
 
 class MenuSearch:

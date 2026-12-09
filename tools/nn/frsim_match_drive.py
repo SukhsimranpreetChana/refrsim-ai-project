@@ -12,6 +12,25 @@ CONTROL_AGE = .42
 # After the camera flips, a robot still without a pose turns in place to bring field tags into view.
 TAG_SEARCH_AFTER = 2.6
 TAG_SEARCH_TURN = .5
+# FRSim ignores a translation stick under about 0.15, and a robot at rest needs about 0.3 to start:
+# in 12 replays of live matches 96 of 120 starts at 0.2 went nowhere. One AUTO pushed at 0.21 for
+# 20 s under the starting TRENCH without moving. A small command to a resting robot is raised to this.
+DRIVE_BREAKAWAY = .30
+DRIVE_DEADBAND = .15
+RESTING_SPEED = .25
+
+
+def breakaway(pad, velocity):
+    """The gamepad command with a translation between FRSim's deadband and its breakaway raised to the
+    breakaway when the robot is (nearly) at rest; otherwise unchanged."""
+    if not pad:
+        return pad
+    size = math.hypot(pad['forward'], pad['right'])
+    speed = math.hypot(*velocity) if velocity else 0.
+    if not DRIVE_DEADBAND <= size < DRIVE_BREAKAWAY or speed >= RESTING_SPEED:
+        return pad
+    scale = DRIVE_BREAKAWAY / size
+    return {**pad, 'forward': pad['forward'] * scale, 'right': pad['right'] * scale}
 TURN_BURST_MIN = .064
 PAD_REFRESH = .14
 
@@ -286,7 +305,9 @@ class MatchDrive:
             return {'source': 'solo_plan', 'reason': 'look_at_midfield',
                     'guards': controls['reasons'], 'events': events}
         if self.use_gamepad:
-            pad = controls.get('gamepad')
+            pad = breakaway(controls.get('gamepad'), row.get('velocity_mps'))
+            if pad is not controls.get('gamepad'):
+                events.append('drive_breakaway')
             accepted = self.lease.set([], captured, gamepad=pad)
             self.last_turn = pad['turn'] if accepted else 0.
             return {'source': 'solo_plan' if controls.get('solo_plan') else 'checkpoint',

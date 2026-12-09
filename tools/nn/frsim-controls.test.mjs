@@ -402,6 +402,44 @@ test('only a confirmed unload or a known light load reopens the trench', () => {
   assert.equal(opening.observe({ ...start, capture_s: 1 / 6 }).trench_open, true);
 });
 
+test('the bounded hopper reading rises no faster than the intake can fill', () => {
+  const planner = new DrivePlanner();
+  const reads = [0, 0, 0, .55, .81, .85, .85, .85];
+  let state;
+  reads.forEach((fill, i) => { state = planner.observe(observation(i / 6, fill, -.5, -2)); });
+  assert.ok(state.bounded_fill <= .6 * 1.2 + 1e-9);
+  assert.ok(state.hopper_fill > .8);
+  for (let i = reads.length; i < reads.length + 12; i++) state = planner.observe(observation(i / 6, .85, -.5, -2));
+  assert.equal(state.bounded_fill, .85);
+  state = planner.observe(observation(4, .10, -.5, -2));
+  state = planner.observe(observation(4 + 1 / 6, .10, -.5, -2));
+  assert.equal(state.bounded_fill, .10);
+});
+
+test('a trip that intaked for seconds keeps the TRENCH shut until a volley works its load off', () => {
+  const planner = new DrivePlanner();
+  let state;
+  // Three seconds intaking past the alliance line while the hopper reads empty, as it often does when full.
+  for (let i = 0; i <= 18; i++) {
+    state = planner.observe(observation(i / 6, 0, -1, trenchZ));
+    planner.command(robotAt(-1, trenchZ), { ...idle, vx: 1, intake: true }, state);
+  }
+  assert.equal(state.trip_loaded, true);
+  assert.ok(state.trip_intake_s >= 2.9);
+  assert.equal(state.trench_open, false);
+  // Intake inside the zone doesn't add to the trip.
+  const inside = planner.observe(observation(3.3, 0, -6, 1.5));
+  assert.equal(inside.trip_intake_s, state.trip_intake_s);
+  // Home in a lit window: the score climbs while it shoots, then stops climbing.
+  let t = 3.5;
+  for (let i = 0; i < 30; i++, t += 1 / 6) {
+    state = planner.observe(observation(t, 0, -6, 1.5, { inside_blue_zone: true, scores: { blue: 10 + Math.min(i, 12) } }));
+    assert.equal(planner.command(robotAt(-6, 1.5), { ...idle, shoot: true }, state).executed.shoot, true);
+  }
+  assert.equal(state.trip_loaded, false);
+  assert.equal(state.trip_intake_s, 0);
+});
+
 test('a stalled drive into the side wall can resume along the field', () => {
   const planner = new DrivePlanner();
   const robot = robotAt(-7.45, -3.46);

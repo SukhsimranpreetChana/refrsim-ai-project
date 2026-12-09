@@ -173,6 +173,29 @@ Rerun over the six logged matches (without violet readings, which these logs don
 
 What's left is mostly knocks against the trench walls and FUEL, which no turn model predicts. The keyboard fallback still uses the gamepad model, which doesn't fit FRSim's keyboard turn rate. The next live batch will show how much more FUEL the robot collects with the intake leading.
 
+## What the third batch showed (2026-12-08, evening)
+
+Twenty more matches, and six more replays lined up with their logs. Scores ran 292–678: one match in five near 600, most near 450, and the misses had a cause each time.
+
+- **Jitter and stuttering shots were the HUD going stale.** Late in the batch one HUD read (clock, period label and both scores in one tesseract job) took about a second. The match loop treats a read older than 1.45 s as no read, so the period went unknown and the drive guard stopped the robot and released the shooter for about 0.4 s of every second. The battery-brownout look was this.
+- **Loaded robots hit the TRENCH arm.** Across 12 replays the robot got under an arm with up to 19 FUEL aboard; with 31 or more, none of about 60 tries got through. All 26 failed tries home came after 9–15 s of intake on the trip. The policy couldn't tell: with 105–119 aboard the hopper reading's median is 27/115, and the expert-cycles "visibly light" override reopened the TRENCH in 23% of frames with 40+ aboard.
+- **AUTO turned home after under 2 s in the centre pile.** The hopper reading jumps from 0 to 0.55–0.85 within 0.3 s of the opening reaching the pile, with 20–36 FUEL aboard. The opening's own return (challengers) and `full_return` (the champion) both took that as full, so AUTO came home with about 40 FUEL where the expert's run collects about 100. AUTO scored 37–75 against the expert's 155.
+- **Three AUTOs never moved.** In 3 of 45 logged matches the game ignored the full-stick gamepad command for the whole AUTO (the robot first moved 3 s, 25 s and 36 s in), and then drove normally. A weak push matters too: from rest FRSim needs a stick of about 0.3 to start the robot, and the "get clear" step pushed at 0.21.
+- **The right-side bias is the route.** It was recorded from the right TRENCH, so mirrored for the left start it collects on the driver's left. At End Game 66–152 FUEL lay in the blue half on the driver's right and the robot left most of it. Field-play trips do look at both sides, but each trip was one 1.8 m pass through a pile and then home, however much of the pile was left.
+- **The hopper holds more than the config says.** Replays show up to 119 FUEL aboard (the project config says 88). A TELEOP trip gains a median 6–7 FUEL per second of intake: 70 after 11 s, 75 (90th percentile 104) after 14 s.
+
+What changed:
+
+- [frsim-match.py](frsim-match.py) carries the match clock from its last change for up to 5 s while a HUB badge still reads on screen, across shift boundaries too (`clock_source: tracked`). The scores are read in their own job, alternating with clock reads, so a clock read never waits behind them. Stopping the match still needs a fresh read. These run in every match, champion included.
+- [frsim_match_drive.py](frsim_match_drive.py) raises a gamepad push between 0.15 and 0.30 to 0.30 while the robot is below 0.25 m/s (`drive_breakaway` event). Also every match.
+- [frsim-drive-planner.mjs](frsim-drive-planner.mjs) counts a trip's intake seconds past the alliance line. From 2 s on the TRENCH stays shut (`trip_loaded`) until shooting or passing has worked it off, or a volley stops scoring. The "visibly light" override can't reopen it. The planner also gives a bounded hopper reading (`bounded_fill`) that rises no faster than 0.6 a second; the AUTO opening, `full_return` and field play use it.
+- [frsim-live-cycles.mjs](frsim-live-cycles.mjs): the AUTO opening turns home after 2.7 s of intake (about 2 s in the pile), when it has swept across, or at 15.4 s on the AUTO clock (was 15.85), not on the reading.
+- `play_chain` (off by default): a field-play trip makes another pass while the hopper has room (load = the larger of the reading and 6.5 FUEL per intake second, out of 110) and there is time to get home, and weighs 2.7 m and 3.6 m passes through big piles as well as 1.8 m.
+
+The JavaScript changes reach challengers only: the champion runs its pinned commit. The first seed, `full-return-batch3`, is the champion's settings on the new code. In the simulator the champion's settings still score 633 on the new code. The simulator can't test the AUTO change, because it replays the route's opening instead of the live one. `play_chain` made no difference there (586 against 590 over 8 paired seeds), so it isn't seeded yet.
+
+Still open: why the game sometimes ignores the gamepad for a whole AUTO. The keyboard fallback only covers the adaptive start, and the expert-cycles controller sends no keyboard keys to fall back on.
+
 ## Before the first run
 
 Set up FRSim, ViGEmBus, `vgamepad` and Tesseract as described in [frsim-4414-checkpoint.md](frsim-4414-checkpoint.md). Then find the capture rectangle of the FRSim window. The examples use `0,0,2560,1384`.
