@@ -102,6 +102,25 @@ export const PARAMS = {
   play_chain_intake_s: { default: 11, min: 4, max: 16, kind: 'float', requires: 'play_chain',
     help: 'Seconds of intake on a trip after which the hopper counts as full whatever it reads. 12 live replays: median 70 FUEL aboard after 11 s, 90th percentile 100.' },
 
+  // The edges of lit windows (frsim-edges.mjs).
+  edge_shots: { default: false, kind: 'bool',
+    help: 'Inside the zone, hold the score trigger from edge_lead_s before the blue HUB lights until edge_grace_s after it goes dark. FRSim credits FUEL for up to 4.3 s after the light goes off, and a shot takes 2-2.5 s to be credited; the expert landed 50 FUEL after each dark-shift start, we landed 9-38.' },
+  edge_lead_s: { default: 1.5, min: 0, max: 2.5, kind: 'float', requires: 'edge_shots',
+    help: 'Seconds before the HUB lights that shooting starts. The expert started 0.5-0.8 s early and every early FUEL counted.' },
+  edge_grace_s: { default: 2.0, min: 0, max: 3.5, kind: 'float', requires: 'edge_shots',
+    help: 'Seconds after the HUB goes dark that shooting goes on. Our shots up to 1.7 s after all counted, the last credited 4.3 s after the light went off; the expert shot until 2.5 s after.' },
+
+  home_by_light: { default: false, kind: 'bool',
+    help: 'In the last seconds of a dark shift, set off home over the nearer BUMP when the way back takes all but home_lead_s of the time left. In the focus batch the robot was still on the BUMP when the HUB lit in 6 of 9 matches at 108 s.' },
+  home_lead_s: { default: 0.6, min: 0, max: 4.0, kind: 'float', requires: 'home_by_light',
+    help: 'Seconds the robot aims to be home before the HUB lights.' },
+  play_endgame: { default: false, kind: 'bool',
+    help: 'Field play (trips to the best pile the camera sees) in the End Game only. Live the robot emptied its last load by 155-160 s and stood empty for the rest of the match.' },
+
+  // Hopper sensing.
+  steady_trench: { default: false, kind: 'bool',
+    help: 'Keep the TRENCH open once it is, until a trip\'s intake loads the robot or the hopper reading stays high 0.45 s. Live, single 0.28-0.34 readings of a nearly empty hopper shut it and the robot backed away from the opening for 1-2 s.' },
+
   // The score trigger (ShotTrigger in frsim-controls.mjs).
   always_shoot: { default: false, kind: 'bool',
     help: 'Keep the score trigger held while a shot cannot be wasted: inside the zone whenever the HUB is lit, and passing a load home from outside the zone in dark shifts. FRSim\'s 4414 fires about 0.4 s into a press, not the 1.2 s first measured, and the FRSim-matched simulator scores this ~40 FUEL below full_return alone, mostly through the dark-shift passing.' },

@@ -13,7 +13,7 @@ The goal is a 4414 driver that averages 1,000 points and decides on its own, so 
 | Same code, different matches | 459 to 578 (about ±60 of noise) |
 | Route replay in the simulator | 624 |
 | Simulator with the live AUTO opening, `full_return` and `always_shoot`, 16 seeds | 687 |
-| …with the 4414 matched to FRSim's shooter | 792; `full_return` alone 834 |
+| …with the 4414 matched to FRSim's shooter | 792; `full_return` alone 834; with `edge_shots`, `steady_trench` and `home_by_light` 851 |
 | Simulator's own route-free 4414 AI, 1v1 against a 2910 scorer, 5 seeds | 563 average (529 to 601) |
 | The human match the route was recorded from | **1,266** (1,251 FUEL) |
 
@@ -85,7 +85,7 @@ Each option's value is the FUEL it's expected to score before the current or nex
 - [x] Count a match whose results screen was missed, using the HUD score's rises (2026-12-09). 16 of the 40 matches of batches 4 and 5 hadn't counted. Over 47 counted matches the rises came within 35 below to 13 above the counted score.
 - [x] Train one model at a time (`focus`, 2026-12-09). A `live` batch spread 20 matches over four models, a quarter of them on the champion's older code. `focus` plays the settings in `frsim-focus.json` on the current code in every match and reports each code version on its own line.
 - [x] Match the simulator's 4414 to FRSim's (2026-12-09): 14 FUEL a second standing, 10–12 driving, 115 aboard, nearly every shot scoring. It's the benchmark's default (`--shooter frsim`). The fifth batch's model scores 792 there against 575 live, and shift 2 matches live (207 against 203).
-- [ ] Try `full_return` without `always_shoot` live: 834 against 792 in the matched simulator, better on 11 of 16 seeds. It's the focus model from 2026-12-09 ([frsim-focus.json](frsim-focus.json)).
+- [ ] Try `full_return` without `always_shoot` live: 834 against 792 in the matched simulator, better on 11 of 16 seeds. It was the focus model from 2026-12-09; since late that day the focus model adds `edge_shots`, `steady_trench` and `home_by_light` ([frsim-focus.json](frsim-focus.json)).
 - [ ] Track seconds doing neither collecting nor firing, from 2–3 saved replays a batch: 68 a match against the expert's 12 (2026-12-09). It moves before the score does.
 - [ ] Brake for home earlier, on the pose it predicts. Commands reach FRSim about 0.3 s after their frame (0.13 s to send, 0.17 s for FRSim to act), and the robot overshoots home by 0.5–1.7 m.
 - [ ] Run a live batch with the new heading, saving a few replays. Check that the intake leads the motion past the alliance line far more than 37% of the time, and how much more FUEL reaches the zone in shifts 1 and 3.
@@ -114,8 +114,12 @@ Each option's value is the FUEL it's expected to score before the current or nex
 - [x] Keep driving and shooting while the HUD lags: the match clock carries between reads, and score reads no longer hold up clock reads.
 - [ ] Find why the game ignored the gamepad for the whole AUTO in 3 of 45 matches, and fall back to the keyboard there.
 - [x] Run the live AUTO opening in the simulator (2026-12-09). Its start rule never fired there, so the simulator replayed the route's opening. Simulator 687 against 650.
-- [ ] Make AUTO's second trip a short one. It follows the route out past the centre line and takes 8 s, so its load is shot in the transition. The expert's takes 4 s and is shot in AUTO, which leaves the transition for a third trip. A fifth-batch replay confirms it: the shooter fires from the moment the robot is home (the HUD score trails by 3–4 s), and the second load of 90 reaches home 0.7 s after AUTO ends, then waits out the 3 s gap.
+- [ ] Make AUTO's second trip a short one. It follows the route out past the centre line and takes 8 s, so its load is shot in the transition. The expert's takes 4 s and is shot in AUTO, which leaves the transition for a third trip. A fifth-batch replay confirms it: the shooter fires from the moment the robot is home (the HUD score trails by 3–4 s), and the second load of 90 reaches home 0.7 s after AUTO ends, then waits out the 3 s gap. Following the expert's own opening instead (2026-12-09) lost 152 in the simulator: it doesn't fit our first trip or the FUEL that trip leaves, so the short trip has to be planned from the FUEL the robot sees.
 - [ ] Redesign AUTO and the transition in the simulator: search start lanes, first pile and return path for the most FUEL scored by the end of the transition, then confirm the best two or three openings live. AUTO is 54 against the human's 155. The simulator now runs the live opening (`LiveCycles.openingTrip`: diagonal, midfield sweep, return over a BUMP), so it can search openings. Two leads from the live logs: after the first return the route rejoins at x = −6.7 and drives back to x = −5.8 before shooting, and in the transition it overshoots to x = −6.1 and first scores 7 s in.
+- [x] Shoot through the edges of lit windows (`edge_shots`, 2026-12-09). FRSim credits FUEL up to 4.3 s after the HUB goes dark, and a shot takes 2–2.5 s to be credited, so the trigger is held from 1.5 s before the light until 2 s after it goes off. Live only: the simulator shows it costs nothing (842 against 834).
+- [x] Keep the TRENCH open through single noisy hopper readings (`steady_trench`, 2026-12-09). They made the robot back away from the opening for 1–2 s, mostly in End Game.
+- [x] Leave the neutral zone in time to be home when the HUB lights (`home_by_light`, 2026-12-09). The route comes home with no margin, and live the robot was on the BUMP at 108 s in 6 of 9 matches. Simulator 851 against 834, within the noise.
+- [ ] Start AUTO at the end of FRSim's 3 s countdown, as the expert does. Our robot first moves 1.4–1.6 s into AUTO, the expert's 0.1 s in. Needs the live policy to act on the HUD's `starting` phase, a start check that accepts a robot already out of the TRENCH, and a live check that FRSim ignores input during the countdown.
 
 **Gate:** no stall longer than 2 s in a 20-match batch, and AUTO plus transition at 120 or more.
 

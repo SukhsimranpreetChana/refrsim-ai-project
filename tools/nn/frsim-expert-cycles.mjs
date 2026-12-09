@@ -12,6 +12,7 @@ import { AdaptiveCycles } from './frsim-adaptive-cycles.mjs';
 import { defaultParams, validateParams } from './frsim-params.mjs';
 import { Recirculation } from './frsim-recirc.mjs';
 import { FieldDecisions } from './frsim-decisions.mjs';
+import { WindowEdges } from './frsim-edges.mjs';
 
 const episode = JSON.parse(readFileSync(new URL('./frsim-4414-expert-route.json', import.meta.url)));
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
@@ -124,6 +125,9 @@ export class ExpertCycles {
     this.decisions = decisions.enabled() ? decisions : null;
     this.trigger = this.params.always_shoot
       ? new ShotTrigger({ passUntil: this.params.pass_until_s, prespin: this.params.prespin_s }) : null;
+    this.edges = this.params.edge_shots ? new WindowEdges(this.params) : null;
+    this.steadyOpen = false;
+    this.highSince = null;
     this.adaptivePilot = null;
     this.adaptivePhase = null;
     this.emptyFinishAt = null;
@@ -158,10 +162,21 @@ export class ExpertCycles {
       this.heading = { yaw, time: observation.capture_s };
     }
     const estimated = this.live && yaw == null ? observation.pickup_heading : null;
+    // A hopper that looks light may still hold a trip's load: the reading often shows 0 when full.
+    let trenchOpen = (observation.trench_open || visiblyLight) && !observation.trip_loaded;
+    if (this.params.steady_trench) {
+      // Live, a nearly empty hopper reads 0 and 0.28-0.34 on alternate frames. One high frame shut the
+      // TRENCH, the robot at its mouth was then inside an obstacle and backed away for 1-2 s. Once open,
+      // the TRENCH stays open until a trip's intake loads the robot or the reading stays high 0.45 s.
+      const now = observation.capture_s;
+      const high = input.high_hopper_fuel === true || (Number.isFinite(fill) && fill >= .26);
+      this.highSince = high ? this.highSince ?? now : null;
+      const loaded = observation.trip_loaded || (this.highSince != null && now - this.highSince >= .45);
+      this.steadyOpen = !loaded && (trenchOpen || this.steadyOpen);
+      trenchOpen = this.steadyOpen;
+    }
     const state = { ...observation, yaw_rad: yaw ?? estimated?.yaw_rad ?? null,
-      yaw_source: estimated?.source ?? observation.yaw_source,
-      // A hopper that looks light may still hold a trip's load: the reading often shows 0 when full.
-      trench_open: (observation.trench_open || visiblyLight) && !observation.trip_loaded };
+      yaw_source: estimated?.source ?? observation.yaw_source, trench_open: trenchOpen };
     this.live?.fuel.observe(state, this.guard.previous);
     return state;
   }
@@ -210,7 +225,8 @@ export class ExpertCycles {
 
   command(robot, model, input) {
     const chosen = this.chooseControl(robot, model, input);
-    const control = this.params.smooth_crossings ? this.steady(robot, input, chosen) : chosen;
+    let control = this.params.smooth_crossings ? this.steady(robot, input, chosen) : chosen;
+    if (this.edges) control = this.edges.apply(robot, input, control, this.matchTime(input));
     // Last, so whichever part of the controller drove, the shooter stays spun up while a shot can't be wasted.
     return this.trigger ? this.trigger.apply(robot, input, control) : control;
   }

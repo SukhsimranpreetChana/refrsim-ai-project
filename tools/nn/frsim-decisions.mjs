@@ -24,6 +24,7 @@ import { BLUE } from '../../js/constants.js';
 import { Field } from '../../js/field.js';
 import { underTrench } from '../../js/nav.js';
 import { fieldNavigation } from './frsim-controls.mjs';
+import { PERIOD_ENDS } from './frsim-edges.mjs';
 import { homeSpot } from './frsim-recirc.mjs';
 import { intakeReaches, scoringWindow, sweepCandidates } from './frsim-solo-planner.mjs';
 
@@ -54,6 +55,14 @@ const LIVE_HOPPER_FUEL = 110;
 const TRIP_INTAKE_RATE = 6.5;
 // Longer passes weighed through big piles, added to play_trip_sweep_m.
 const CHAIN_EXTRA_PASS_M = [.9, 1.8];
+// home_by_light looks at the way home over the last seconds of a dark shift only.
+const LIGHT_LOOK_S = 9;
+
+/** Seconds until the blue HUB lights, from the match time, while it is dark in a shift; otherwise null. */
+export function secondsToLight(input, t) {
+  if (input.hub_lights?.blue !== false || !Number.isFinite(t) || !/^shift[1-4]$/.test(input.phase ?? '')) return null;
+  return PERIOD_ENDS[input.phase] - t;
+}
 
 function steer(robot, target, speed, input, nav) {
   const { x, z } = robot.pos;
@@ -133,7 +142,9 @@ export class FieldPlay {
   update(robot, input, fuel, left, route = null, timeline = null) {
     const p = this.params;
     const now = input.capture_s;
-    if (!p.field_play || left == null) return this.drop();
+    // play_endgame runs field play in the End Game only, so an emptied robot makes one more trip.
+    const on = p.field_play || (p.play_endgame && input.phase === 'endgame');
+    if (!on || left == null) return this.drop();
     if (input.phase === 'auto') return p.play_auto ? this.autoDeadline(robot, input, left, route, timeline) : this.drop();
     if (!playPhases.has(input.phase)) return this.drop();
     // Shift 4 runs straight into the lit End Game; every other lit window is followed by a dark one,
@@ -440,12 +451,14 @@ export class FieldDecisions {
     this.nextLook = -Infinity;
     this.home = null;
     this.cooldownUntil = -Infinity;
-    this.counts = { zone_sweeps: 0, full_returns: 0 };
-    this.play = params.field_play ? new FieldPlay(params, speed) : null;
+    this.counts = { zone_sweeps: 0, full_returns: 0, light_returns: 0 };
+    this.play = params.field_play || params.play_endgame ? new FieldPlay(params, speed) : null;
+    this.homing = null;
   }
 
   enabled() {
-    return this.params.zone_sweep || this.params.full_return || this.params.field_play;
+    const p = this.params;
+    return p.zone_sweep || p.full_return || p.field_play || p.play_endgame || p.home_by_light;
   }
 
   /**
@@ -456,7 +469,8 @@ export class FieldDecisions {
     // The bounded reading cannot jump to full as the robot drives into a pile.
     const fill = input.bounded_fill ?? input.observed_hopper_fill ?? input.hopper_fill;
     const left = litSecondsLeft(input);
-    return this.play?.update(robot, input, fuel, left, route, timeline)
+    return this.lightReturn(robot, input, timeline?.t)
+      ?? this.play?.update(robot, input, fuel, left, route, timeline)
       ?? this.fullReturn(robot, input, fill, left, route)
       ?? this.zoneSweep(robot, input, fuel, left, route, timeline);
   }
@@ -546,6 +560,41 @@ export class FieldDecisions {
     this.home = { mode: 'return', spot, until: now + eta + 6.0 };
     this.counts.full_returns++;
     return this.fullReturn(robot, input, fill, left, route);
+  }
+
+  /**
+   * Home before the HUB lights. The route comes home on the expert's schedule: at 104 s it is still
+   * 2.4 m past the middle of the field and reaches home at 107-108. Live the robot lags it, and in the
+   * focus batch it was still on the BUMP or the line when the HUB lit in 6 of 9 matches at 108 s and 3 of
+   * 9 at 58 s, with 50-115 FUEL aboard, so its first shot came 0.6-1.8 s late. Here it sets off when the
+   * way home over the nearer BUMP takes all but home_lead_s of the dark time left. Once home the route
+   * and the shooting rules take over again (edge_shots starts the volley just before the light); if the
+   * route leads back out before the light, the robot comes straight home again.
+   * Simulator (no lag, 2026-12-09): with a 2 s lead and a wait at home, 766 against 834. The robot left
+   * the pile 1.5-2 s early and stood still.
+   */
+  lightReturn(robot, input, t) {
+    const p = this.params;
+    const toLight = p.home_by_light ? secondsToLight(input, t) : null;
+    if (toLight == null || toLight > LIGHT_LOOK_S) {
+      this.homing = null;
+      return null;
+    }
+    const { x, z } = robot.pos;
+    const inside = input.inside_blue_zone === true && x < line - .55;
+    if (!this.homing) {
+      if (inside) return null;
+      const spot = homeSpot(robot);
+      const eta = fieldNavigation(false).distance(x, z, spot.x, spot.z) / (.75 * this.speed) + TRIP_CROSSING_S;
+      if (!Number.isFinite(eta) || toLight > eta + p.home_lead_s) return null;
+      this.homing = { spot };
+      this.counts.light_returns++;
+    }
+    if (inside) return null;
+    const { spot } = this.homing;
+    return { target: spot, seconds_to_light: toLight, kind: 'light_return',
+      command: { ...idle, ...steer(robot, spot, .92 * this.speed, input, fieldNavigation(false)),
+        omega: face(robot, input, Math.PI), intake: true } };
   }
 
   endReturn(now) {

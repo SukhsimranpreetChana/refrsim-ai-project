@@ -44,7 +44,7 @@ export const SPIN_UP_S = 1.2;
 const DARK_SHIFT_ENDS = { shift1: 105, shift3: 55 };
 // Plans that are bringing a load home for the next lit window: passing it away would undo them.
 const KEEP_LOAD_PLANS = new Set(['return_with_reserve', 'hold_reserve', 'pack_hopper', 'finish_packing_at_home',
-  'full_return', 'play_return', 'auto_return_over_bump']);
+  'full_return', 'play_return', 'auto_return_over_bump', 'light_return']);
 // Past this field x a pass flies over the middle of the red half (and near the red HUB).
 const FAR_PASS_X = 2.4;
 // The dark-shift load estimate: a TELEOP trip gains a median 6.5 FUEL per second of intake (12 replays),

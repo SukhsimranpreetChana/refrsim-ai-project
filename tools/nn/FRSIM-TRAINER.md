@@ -305,7 +305,7 @@ So no model got more than 6 matches, and a quarter of them ran code from before 
 
 What changed:
 
-- [frsim-train.py](frsim-train.py) `focus` plays one model in every match: the current code with the settings in [frsim-focus.json](frsim-focus.json) (`full_return` alone since 2026-12-09: 834 against 792 with `always_shoot` in the FRSim-matched simulator; `always_shoot` and `full_return` led the fifth batch live). No champion, no mutations and no uncommitted-code check. Each code version gets its own line in the report, so a fix shows up as a new line to compare against the last. The report also shows that version's points per period against the expert, and a bar toward 1,000. `status` shows the same report.
+- [frsim-train.py](frsim-train.py) `focus` plays one model in every match: the current code with the settings in [frsim-focus.json](frsim-focus.json) (`full_return` with `edge_shots`, `steady_trench` and `home_by_light` since 2026-12-09, late: 851 in the FRSim-matched simulator, built for the live window edges, TRENCH flicker and late returns. Before that `full_return` alone: 834 against 792 with `always_shoot`; `always_shoot` and `full_return` led the fifth batch live). No champion, no mutations and no uncommitted-code check. Each code version gets its own line in the report, so a fix shows up as a new line to compare against the last. The report also shows that version's points per period against the expert, and a bar toward 1,000. `status` shows the same report.
 - A match whose results screen was missed now counts with the HUD score's rises through the match (`hud_periods`), in `live` too. Over 47 counted matches those came to 35 below to 13 above the counted score, a median of 5 below. They get the same checks as the HUD total: a HUD score that started above 0 or barely moved isn't counted.
 
 ### What the replays showed about AUTO
@@ -410,6 +410,58 @@ The fourth batch concluded that FRSim's 4414 fires only after the trigger has be
 `always_shoot` costs about 40 FUEL here, mostly in shifts 2 and 4 (207 and 205 against 222 and 228 without it). Stopping its dark-shift passing 12 s before the HUB lights recovers most of that, so the passing is the cost. `always-shoot` led the fifth batch live (575), but against a champion on older code, so live hasn't settled it. `full_return` alone is the next model to try live.
 
 The matched simulator's AUTO is full (115) 3 s in and home at 6 s. It fires down to 35 by 12 s, leaves for a 7.5 s second trip that picks up 51, and in the transition shoots those by 29 s. Then it sits empty for 4 s. The expert uses that time for a third trip. AUTO and the transition are the first thing to redesign in it.
+
+## The edges of lit windows, and AUTO's opening (2026-12-09, late)
+
+### When FRSim credits FUEL
+
+Lined up from the replays' own score per tick (the header's `metas`) against the robot's FUEL count, in the 9 focus-batch replays and the expert's:
+
+- FUEL is credited for up to 4.3 s after the blue HUB goes dark. Our last shots, fired up to 1.7 s after the light went off, all counted; the expert kept shooting until 2.5 s after.
+- Nothing scores before the HUB lights. But a shot takes 2–2.5 s from leaving the robot to being credited, so FUEL fired 0.5–0.8 s early counts in full. The expert started that early.
+- The project simulator's HUB has the same 3 s grace (`HUB.scoreGrace`, js/constants.js), and its planner already starts its volley about one flight time before the light.
+
+So the useful edges are: be home and loaded just before the HUB lights, and keep shooting for 2 s after it goes dark.
+
+### New settings
+
+| Setting | What it does |
+|---|---|
+| `edge_shots` (`edge_lead_s` 1.5, `edge_grace_s` 2.0) | Inside the zone, holds the score trigger from 1.5 s before the blue HUB lights until 2 s after it goes dark ([frsim-edges.mjs](frsim-edges.mjs)). It only adds holds, and releases while the robot drives out across the line. |
+| `steady_trench` | Once the TRENCH is open, keeps it open until a trip's intake loads the robot or the hopper reading stays high for 0.45 s. Live, single 0.28–0.34 readings of a nearly empty hopper shut it, and the robot at the opening backed away for 1–2 s. That was the slow TRENCH in End Game. |
+| `home_by_light` (`home_lead_s` 0.6) | In the last 9 s of a dark shift, sets off home over the nearer BUMP once the way back takes all but 0.6 s of the dark time left. The route comes home on the expert's schedule with no margin: at 104 s it's still 2.4 m past the middle. In the focus batch the robot was still on the BUMP when the HUB lit in 6 of 9 matches at 108 s, with 50–115 FUEL aboard. |
+| `play_endgame` | Field play's trips (the best pile the camera sees) in End Game only, so an emptied robot goes again instead of parking. |
+
+### In the simulator
+
+16 paired seeds against `full_return` alone (834):
+
+| Settings, all with `full_return` | Robot FUEL | Change | Seeds better |
+|---|---|---|---|
+| `edge_shots`, `steady_trench`, `home_by_light` (lead 0.6 s) | 851 | +17 | 11 of 16 |
+| `edge_shots`, `steady_trench` | 842 | +7 | 8 |
+| `edge_shots`, `steady_trench`, `home_by_light` (lead 0.3 s) | 831 | −3 | 7 |
+| `edge_shots`, `steady_trench`, `home_by_light` (lead 1.2 s) | 824 | −10 | 7 |
+| first `home_by_light` (2 s lead, waits at home), with or without `play_endgame` | 766 | −68 | 1 |
+| the expert's own opening, alone | 682 | −152 | 0 |
+
+The simulator sees the robot at once, has no capture lag and has no noisy hopper readings. So `edge_shots`, `steady_trench` and `home_by_light` can only show there that they cost nothing; their gains are live ones. The first `home_by_light` waited at home facing the HUB once it got there, with a 2 s lead. It left the pile 1.5–2 s early and lost 69. The lead tried at 0.3, 0.6 and 1.2 s came out at −3, +17 and −10, which is within the noise. `play_endgame` changed single seeds but not the average.
+
+### The expert's own opening: tried and dropped
+
+The route's AUTO second trip takes 7.5 s, so its load is shot in the transition and there's no time for a transition trip. The human's replay (expert-replays/rebuilt-2026-11-05-0908-4414.frcreplay, AUTO 155) starts in the same TRENCH as our robot. Its second trip goes out under the TRENCH and back over the BUMP in 4 s, and it makes a 3 s transition trip. Followed in place of the route's opening up to 35 s, AUTO rose from 98 to 113 but the transition fell from 93 to 11, for 682 against 834, worse on all 16 seeds. A trace showed why:
+
+- Our first trip is the live opening's own, and it comes home over the other BUMP. The robot then crossed the zone loaded to catch up with the expert's path and shot slowly on the way.
+- It still held 50–80 FUEL when the expert's path went under the TRENCH, so it skipped the second trip and drove onto a BUMP after the expert's return.
+- The transition trip went where our first trip had already collected, and picked up 12 FUEL instead of the expert's 76.
+
+A recorded path only works with the FUEL and the first trip it was recorded with. A shorter second trip and a transition trip have to be planned from the FUEL the robot sees.
+
+### AUTO starts 1.2–1.5 s late
+
+FRSim runs a 3 s countdown before AUTO, and the HUD reads `starting` during it. In our replays the robot first moves 1.43–1.6 s into AUTO. The expert's moves 0.1 s in, accelerating from rest, so its stick was already held when the countdown ended. The trainer drives only once the HUD reads AUTO and the robot has a pose.
+
+Holding the first command through the countdown's last second would win that back: about 17 FUEL of AUTO shooting, and a second trip that's home before the post-AUTO pause. It isn't built. The live policy only runs in playing phases, and the AUTO start check (`startedOnRoute`) would need to accept a robot that's already 2–3 m out of the TRENCH. It also needs a live check that FRSim really ignores input during the countdown.
 
 ## Before the first run
 
