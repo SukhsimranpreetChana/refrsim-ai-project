@@ -9,7 +9,12 @@ to FRSim. So a 549-point controller was replaced by one that scored 145. This tr
   or in the project simulator as a cheap screen,
 * promotes a challenger only after several matches beat the champion's recent average.
 
+It also trains one model on its own: `focus` plays the current code with the settings in
+frsim-focus.json in every match, with no champion and no challengers, and reports its record.
+
     python tools/nn/frsim-train.py status
+    python tools/nn/frsim-train.py focus --screen 0,0,2560,1384 --matches 20
+    python tools/nn/frsim-train.py focus --report
     python tools/nn/frsim-train.py play --screen 0,0,2560,1384
     python tools/nn/frsim-train.py live --screen 0,0,2560,1384 --matches 20
     python tools/nn/frsim-train.py sim --rounds 3 --workers 8
@@ -36,6 +41,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 CHAMPION_FILE = HERE / 'frsim-champion.json'
 SEEDS_FILE = HERE / 'frsim-trainer-seeds.json'
+FOCUS_FILE = HERE / 'frsim-focus.json'
 TRAINER_DIR = ROOT / 'runs' / 'trainer'
 HISTORY_FILE = TRAINER_DIR / 'history.jsonl'
 STATE_FILE = TRAINER_DIR / 'state.json'
@@ -97,7 +103,7 @@ def git(*args):
 
 
 # Trainer bookkeeping, docs and tests do not change what the controller does.
-CODE_SPEC = ['js', 'tools/nn', ':!tools/nn/frsim-champion.json', ':!tools/nn/frsim-trainer-seeds.json',
+CODE_SPEC = ['js', 'tools/nn', ':!tools/nn/frsim-champion.json', ':!tools/nn/frsim-trainer-seeds.json', ':!tools/nn/frsim-focus.json',
              ':!tools/nn/frsim-train.py', ':!tools/nn/*.md', ':!tools/nn/*.test.mjs', ':!tools/nn/test_*.py']
 _fingerprint = None
 
@@ -652,7 +658,7 @@ def score_problem(score, source, start_pose, log_path):
         return None
     if score > PLAUSIBLE_MAX:
         return 'implausible_score'
-    if source != 'alliance_total':
+    if source not in ('alliance_total', 'hud_periods'):
         return None
     start = ((start_pose or {}).get('scores') or {}).get('blue')
     if start not in (None, 0):
@@ -683,14 +689,26 @@ def logged_periods(outcome, log_path):
     return {period: points.get(period, 0) for period in PERIOD_SECONDS}, source
 
 
-def record_live(candidate, outcome, log_path, reference):
+def hud_fallback(score, source, periods, period_source):
+    """The match's score from the HUD's rises when the results screen was missed.
+
+    16 of the 40 matches of batches 4 and 5 ended with no results-screen score, so they didn't count,
+    though their logs held the HUD score all match. Over 47 counted matches the HUD's rises came to
+    35 below to 13 above the counted score, median 5 below."""
+    if score is None and periods and period_source == 'HUD score changes':
+        return sum(periods.values()), 'hud_periods'
+    return score, source
+
+
+def record_live(candidate, outcome, log_path, reference, focus=False):
     fm_valid = outcome.get('reason') == 'match_end'
     score, source = live_score(outcome)
     personal = outcome.get('personal_score') or {}
+    periods, period_source = logged_periods(outcome, log_path) if fm_valid else (None, None)
+    score, source = hud_fallback(score, source, periods, period_source)
     problem = score_problem(score, source, outcome.get('start_pose'), log_path.relative_to(ROOT)) if fm_valid else None
     if problem:
         print(f'  Not counting {score} ({source}): {problem}.', file=sys.stderr)
-    periods, period_source = logged_periods(outcome, log_path) if fm_valid else (None, None)
     row = {'time': datetime.now().isoformat(timespec='seconds'), 'kind': 'live', 'candidate': candidate,
            'code': worktree_info() if candidate['commit'] == 'WORKTREE' else {'commit': candidate['commit']},
            'valid': bool(fm_valid and score is not None and not problem), 'reason': problem or outcome.get('reason'),
@@ -698,6 +716,8 @@ def record_live(candidate, outcome, log_path, reference):
            'score_source': source, 'alliance_total': (outcome.get('final_score') or {}).get('blue'),
            'fuel_by_period': periods, 'period_source': period_source, 'log': str(log_path.relative_to(ROOT)),
            'start_pose': outcome.get('start_pose'), 'observed_match_s': outcome.get('observed_match_s')}
+    if focus:
+        row['focus'] = True
     append_history(row)
     return row
 
@@ -797,6 +817,104 @@ def cmd_play(args):
     print(f'{outcome.get("reason")}: {score} ({source}). Log: {log_path}', file=sys.stderr)
     analyze(log_path)
     return 0
+
+
+def focus_model():
+    """The one model `focus` trains: the current code with the settings in frsim-focus.json."""
+    spec = load_json(FOCUS_FILE, None)
+    if not spec:
+        sys.exit(f'{FOCUS_FILE} is missing: it names the settings of the one model to train.')
+    return normalize({'name': spec.get('name', 'focus'), 'commit': 'WORKTREE', 'params': spec.get('params', {})})
+
+
+def cmd_focus(args):
+    """Play the one model in every match and keep its record.
+
+    The champion/challenger batches split 20 matches over 4-5 models, so each got 3-6 matches, the
+    champion ran code from an older commit, and a new idea took a whole batch to judge. Here every
+    match plays today's code with one set of settings. Each code version keeps its own record, so a
+    change shows up as a new row in the report."""
+    if args.report:
+        print_focus()
+        return 0
+    if sys.platform != 'win32':
+        sys.exit('Live FRSim training needs Windows and the FRSim window.')
+    fm = load_match_module()
+    if fm.tesseract_executable() is None:
+        sys.exit('Tesseract is required for live scoreboard observations.')
+    champion = load_json(CHAMPION_FILE, None)  # for the route and the adapter only
+    model = focus_model()
+    try:
+        gamepad = None if args.keyboard_controls else fm.VirtualXbox()
+    except RuntimeError as error:
+        sys.exit(f'{error} Install ViGEmBus and vgamepad, or pass --keyboard-controls.')
+    keyboard = fm.WindowsKeyboard()
+    print(f'Focus model {model["name"]} ({model["id"]}): current code, settings {model["params"] or "{}"}\n'
+          'Open FRSim: Singleplayer, Blue, 4414, Normal match, start in either trench facing downfield.\n'
+          'Focus FRSim and hold F8 once to arm, then start the match. Later matches restart with R.\n'
+          'Leave the PC alone while it plays; press F8 to stop.', file=sys.stderr, flush=True)
+    window, reference, focus_retry, played = None, None, False, 0
+    while played < args.matches:
+        print(f'\nMatch {played + 1}/{args.matches}: {model["name"]}', file=sys.stderr, flush=True)
+        try:
+            outcome, window, log_path = run_live_match(fm, args, keyboard, gamepad, champion, model, window, 'focus')
+        except KeyboardInterrupt:
+            print('Interrupted. Progress is saved.', file=sys.stderr)
+            break
+        if outcome.get('reason') in ('disarmed', 'interrupted', 'focus_lost_between_matches',
+                                     'focus_lost_before_start', 'never_armed'):
+            print(f'Stopped: {outcome["reason"]}. Progress is saved.', file=sys.stderr)
+            break
+        if outcome.get('reason') == 'focus_lost' and not outcome.get('match_end_observed'):
+            if focus_retry:
+                print('FRSim lost focus twice. Stopping; progress is saved.', file=sys.stderr)
+                break
+            focus_retry = True
+            continue
+        focus_retry = False
+        same = fm.same_start(reference, outcome) if outcome.get('start_pose') else False
+        if same and reference is None:
+            reference = outcome['start_pose']
+        row = record_live(model, outcome, log_path, reference, focus=True)
+        played += 1
+        mine = summary(scores_for(read_history(), model['id'], 'live'))
+        print(f'  -> {row["score"]} ({row["score_source"]}, {row["reason"]}); this version so far {mine}',
+              file=sys.stderr, flush=True)
+    print_focus()
+    return 0
+
+
+def print_focus(rows=None):
+    """The focus model's record: one line per code version, then its periods against the expert."""
+    rows = read_history() if rows is None else rows
+    mine = [r for r in rows if r.get('focus') and r['kind'] == 'live']
+    if not mine:
+        print('No focus matches yet: py tools/nn/frsim-train.py focus --screen 0,0,2560,1384 --matches 20')
+        return
+    versions = {}
+    for row in mine:
+        versions.setdefault(row['candidate']['id'], []).append(row)
+    current = focus_model()['id'] if FOCUS_FILE.exists() else None
+    print('Focus model, one line per code version (oldest first):')
+    for cid, group in versions.items():
+        scores = [r['score'] for r in group if r.get('valid')]
+        stats = (f'mean {statistics.fmean(scores):5.0f}  best {max(scores):4d}  last 5 {statistics.fmean(scores[-5:]):5.0f}'
+                 if scores else 'no counted score')
+        marker = '  <- current' if cid == current else ''
+        print(f'  {group[0]["time"][:16]}  {cid}  {len(scores):2d}/{len(group):2d} counted  {stats}  '
+              f'{group[0]["candidate"]["params"] or "{}"}{marker}')
+    latest = versions.get(current) or list(versions.values())[-1]
+    seen = [r['fuel_by_period'] for r in latest if r.get('valid') and r.get('fuel_by_period')]
+    if seen:
+        print('  by period (this version, mean)   ours  expert')
+        for period, expert in EXPERT_BY_PERIOD.items():
+            ours = statistics.fmean(s.get(period, 0) or 0 for s in seen)
+            print(f'    {period:10s}                    {ours:5.0f}   {expert:5d}')
+    scores = [r['score'] for r in latest if r.get('valid')]
+    if scores:
+        mean = statistics.fmean(scores)
+        filled = int(30 * min(1, mean / TARGET_FUEL))
+        print(f'  progress to {TARGET_FUEL}: [{"#" * filled}{"." * (30 - filled)}] mean {mean:.0f}, best {max(scores)}')
 
 
 # ---------------------------------------------------------------- analysis
@@ -938,6 +1056,9 @@ def print_status():
     reference = live_best or max((e['personal_fuel'] for e in champion.get('evidence', {}).get('live', [])), default=0)
     filled = int(30 * min(1, reference / TARGET_FUEL))
     print(f'  progress to {TARGET_FUEL}: [{"#" * filled}{"." * (30 - filled)}] best live {reference}')
+    if any(r.get('focus') for r in rows):
+        print()
+        print_focus(rows)
 
 
 def cmd_parity(args):
@@ -1046,6 +1167,16 @@ def main():
         p.add_argument('--game-build', default=None)
         p.add_argument('--keyboard-controls', action='store_true', help='drive with keys instead of a virtual Xbox pad')
 
+    focus = sub.add_parser('focus', help='train one model: play the current code with the settings in frsim-focus.json every match')
+    focus.add_argument('--screen', help='FRSim capture rectangle LEFT,TOP,WIDTH,HEIGHT')
+    focus.add_argument('--fps', type=float, default=6.)
+    focus.add_argument('--seconds', type=float, default=240.)
+    focus.add_argument('--window-title', default='Rebuilt Sim')
+    focus.add_argument('--game-build', default=None)
+    focus.add_argument('--keyboard-controls', action='store_true', help='drive with keys instead of a virtual Xbox pad')
+    focus.add_argument('--matches', type=int, default=20)
+    focus.add_argument('--report', action='store_true', help='print the focus model\'s record and stop')
+
     play = sub.add_parser('play', help='run the champion for one live match')
     live_options(play)
     play.add_argument('--record', action='store_true', help='count this match toward the champion statistics')
@@ -1086,13 +1217,15 @@ def main():
     pa.add_argument('--limit', type=int, default=0)
 
     args = parser.parse_args()
+    if args.command == 'focus' and not args.report and not args.screen:
+        parser.error('focus needs --screen (or --report)')
     if args.command == 'status':
         print_status()
         return 0
     if args.command == 'analyze':
         return max(analyze(path) for path in args.logs)
     return {'play': cmd_play, 'live': cmd_live, 'sim': cmd_sim, 'promote': cmd_promote, 'revalidate': cmd_revalidate,
-            'parity': cmd_parity}[args.command](args)
+            'parity': cmd_parity, 'focus': cmd_focus}[args.command](args)
 
 
 if __name__ == '__main__':

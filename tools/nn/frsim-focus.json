@@ -1,0 +1,8 @@
+{
+  "about": "The one model `frsim-train.py focus` plays in every match: the current code with these settings (names and ranges in frsim-params.mjs). Each code version keeps its own record in the focus report, so edit the settings here and the next match starts a new line.",
+  "name": "focus",
+  "params": {
+    "always_shoot": true,
+    "full_return": true
+  }
+}

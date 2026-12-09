@@ -299,8 +299,13 @@ class LiveHud:
         # When OCR falls behind, carry the clock from its last change while the HUD is still on screen
         # (a HUB badge reads lit). TELEOP's clock runs on across shifts, so the carried clock also
         # crosses shift boundaries. A fresh read is still required to stop the match.
+        # The grace runs from the later of the last clock change and the last fresh phase read: FRSim's
+        # End Game clock is gold and unreadable, so its last change was End Game's start and the carry
+        # used to lapse 5 s in. After that the robot stopped and let go of the trigger whenever a read ran
+        # late: 28% of End Game frames in all 20 matches of the 2026-12-09 batch.
+        anchor = max(self.clock_at, self.updated)
         tracked = None
-        if (not fresh and not ending and estimated is not None and timestamp - self.clock_at <= HUD_CLOCK_GRACE
+        if (not fresh and not ending and estimated is not None and timestamp - anchor <= HUD_CLOCK_GRACE
                 and any(light is True for light in lights.values())):
             if self.teleop and self.phase in PHASE_CLOCKS and self.phase != 'auto':
                 tracked = teleop_phase(estimated)

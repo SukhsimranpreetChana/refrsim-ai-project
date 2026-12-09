@@ -9,8 +9,10 @@ The goal is a 4414 driver that averages 1,000 points and decides on its own, so 
 | Live, 17 valid matches | median 524, best 650 |
 | Live, 20-match batch on 2026-12-08 (19 valid) | `field-play-eager` 552 over 6, now the champion |
 | Live, fourth batch on 2026-12-09, 8 replays | 458 to 657, average 572 |
+| Live, fifth batch on 2026-12-09, 3 replays | 499 to 507 |
 | Same code, different matches | 459 to 578 (about ±60 of noise) |
 | Route replay in the simulator | 624 |
+| Simulator with the live AUTO opening, `full_return` and `always_shoot`, 16 seeds | 687 |
 | Simulator's own route-free 4414 AI, 1v1 against a 2910 scorer, 5 seeds | 563 average (529 to 601) |
 | The human match the route was recorded from | **1,266** (1,251 FUEL) |
 
@@ -79,6 +81,8 @@ Each option's value is the FUEL it's expected to score before the current or nex
 - [x] Line up replays of live trainer matches with their logs (6 matches, 2026-12-08). Pose and shooting are fine. The robot moves half as much FUEL as the expert on the same path, because the intake leads the motion only 37% of the time: the live heading is unknown or wrong between rear-rail sightings. See the trainer guide's replay section.
 - [x] Reliable heading (2026-12-08). Green rear-indicator readings in shifts 1 and 3 were false and End Game had none. Vision now trusts green readings by phase, reads the violet indicator in End Game, and carries the heading between readings with FRSim's fitted turn response. On the six logged matches the dark-shift heading error fell from a median of 38° to 15°. See the trainer guide's heading section.
 - [x] Count every match: after the match ends every HUD read is a score read (12 of 20 final scores went uncounted in the fourth batch), and a champion match that settles a race promotes the challenger, pinned to the commit it was measured on (2026-12-09).
+- [x] Count a match whose results screen was missed, using the HUD score's rises (2026-12-09). 16 of the 40 matches of batches 4 and 5 hadn't counted. Over 47 counted matches the rises came within 35 below to 13 above the counted score.
+- [x] Train one model at a time (`focus`, 2026-12-09). A `live` batch spread 20 matches over four models, a quarter of them on the champion's older code. `focus` plays the settings in `frsim-focus.json` on the current code in every match and reports each code version on its own line.
 - [ ] Run a live batch with the new heading, saving a few replays. Check that the intake leads the motion past the alliance line far more than 37% of the time, and how much more FUEL reaches the zone in shifts 1 and 3.
 
 **Gate:** 20 matches in a row with no manual input, and a period breakdown in at least 90% of them.
@@ -91,6 +95,8 @@ Each option's value is the FUEL it's expected to score before the current or nex
 - [ ] Start End Game full: the end of shift 4 should go to a refill, not a last volley.
 - [ ] Clean up big piles on both sides. The mirrored route collects on the driver's left, and at End Game 66–152 FUEL lay in the blue half on the right. `play_chain` chains passes through a pile while the hopper has room; it made no difference in the simulator, so it needs live matches.
 - [ ] Run the HUB-outflow loop in End Game. The `recirc-endgame` challengers are already queued.
+- [x] Keep End Game's phase between HUD reads (2026-12-09). Its gold clock can't be read, so the clock carry lapsed 5 s into End Game and every late read after that stopped the robot and dropped the trigger: 28% of End Game frames in the fifth batch. The carry now runs from the last fresh read.
+- [x] Keep the triggers held 0.6 s when a late frame expires the input lease (2026-12-09). It expired about 16 times a match, each time dropping a volley or the intake.
 
 **Target:** about 650 total.
 
@@ -102,7 +108,9 @@ Each option's value is the FUEL it's expected to score before the current or nex
 - [x] Keep a loaded robot out of the TRENCH: 2 s of intake on a trip shuts it until a volley empties the hopper. In the third batch, loaded robots hit the arm and stuck about 60 times.
 - [x] Keep driving and shooting while the HUD lags: the match clock carries between reads, and score reads no longer hold up clock reads.
 - [ ] Find why the game ignored the gamepad for the whole AUTO in 3 of 45 matches, and fall back to the keyboard there.
-- [ ] Redesign AUTO and the transition in the simulator: search start lanes, first pile and return path for the most FUEL scored by the end of the transition, then confirm the best two or three openings live. AUTO is 54 against the human's 155. Live AUTO opens with `LiveCycles.openingTrip` (diagonal, midfield sweep, return over a BUMP), but the simulator replays the route's opening instead, so the simulator has to reproduce the live opening before it can search openings. Two leads from the live logs: after the first return the route rejoins at x = −6.7 and drives back to x = −5.8 before shooting, and in the transition it overshoots to x = −6.1 and first scores 7 s in.
+- [x] Run the live AUTO opening in the simulator (2026-12-09). Its start rule never fired there, so the simulator replayed the route's opening. Simulator 687 against 650.
+- [ ] Make AUTO's second trip a short one. It follows the route out past the centre line and takes 8 s, so its load is shot in the transition. The expert's takes 4 s and is shot in AUTO, which leaves the transition for a third trip. A fifth-batch replay confirms it: the shooter fires from the moment the robot is home (the HUD score trails by 3–4 s), and the second load of 90 reaches home 0.7 s after AUTO ends, then waits out the 3 s gap.
+- [ ] Redesign AUTO and the transition in the simulator: search start lanes, first pile and return path for the most FUEL scored by the end of the transition, then confirm the best two or three openings live. AUTO is 54 against the human's 155. The simulator now runs the live opening (`LiveCycles.openingTrip`: diagonal, midfield sweep, return over a BUMP), so it can search openings. Two leads from the live logs: after the first return the route rejoins at x = −6.7 and drives back to x = −5.8 before shooting, and in the transition it overshoots to x = −6.1 and first scores 7 s in.
 
 **Gate:** no stall longer than 2 s in a 20-match batch, and AUTO plus transition at 120 or more.
 
@@ -112,6 +120,7 @@ Each option's value is the FUEL it's expected to score before the current or nex
 - [x] Keep stockpiling all dark shift (`always_shoot`, 2026-12-09): pass a load home from the neutral zone instead of carrying a full hopper (63–89% of shift 3 in the fourth batch), and repeat the TRENCH-lane push. Simulator 650 against 638.
 - [ ] Confirm live that `always_shoot` raises shift 3's FUEL out (3–24 in the fourth batch) and the zone's FUEL at the start of shifts 2 and 4.
 - [ ] Track FUEL in the hopper plus the staged pile at the start of each lit window, and make it a trainer metric.
+- [ ] Score our own pile in lit shifts. The route sweeps where the expert's pile was: in the fifth batch ours scored ~10 FUEL a second in our pile, then 1–3 a second for the last 10 s of shift 2 in the corner the expert's pile had been in. The expert creeps through its own pile at 0.1–0.7 m/s and keeps the hopper full while it shoots. `zone_sweep` and `field_play` chase visible FUEL but lose to the route in the simulator (672 and 657 against 687). A wall patrol round the TOWER lost too (431) and was removed. The simulator's shooter scores about 7.5 a second, so a lit shift tops out near 190 there: this needs `focus` matches live.
 
 **Target:** about 750 total.
 

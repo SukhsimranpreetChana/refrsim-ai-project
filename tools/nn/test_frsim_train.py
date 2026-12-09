@@ -1,6 +1,8 @@
 """Tests for the champion/challenger trainer's decisions. Run: python tools/nn/test_frsim_train.py"""
 
+from contextlib import redirect_stdout
 from importlib.util import module_from_spec, spec_from_file_location
+import io
 import json
 from pathlib import Path
 import random
@@ -328,6 +330,65 @@ class ScoreValidation(TestCase):
     def test_a_hud_total_that_counted_up_is_kept(self):
         log = self.match_log([0, 12, 40, 64, 64, 120, 260, 410, 520])
         self.assertIsNone(train.score_problem(520, 'alliance_total', {'scores': {'blue': 0}}, log))
+
+
+class FocusTraining(TestCase):
+    """`focus` plays one model every match and counts a match whose results screen was missed."""
+
+    def hud_log(self, folder, rows):
+        path = Path(folder) / 'runs' / 'match.jsonl'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(''.join(json.dumps({'type': 'frame', 'observation': {'phase': phase, 'scores': {'blue': score}}}) + '\n'
+                                for phase, score in rows), encoding='utf-8')
+        return path
+
+    def test_a_missed_results_screen_counts_the_hud_rises(self):
+        periods = {'auto': 54, 'transition': 58, 'shift2': 200, 'shift4': 165, 'endgame': 80}
+        self.assertEqual(train.hud_fallback(None, None, periods, 'HUD score changes'), (557, 'hud_periods'))
+
+    def test_a_results_screen_score_is_kept(self):
+        periods = {'auto': 54, 'shift2': 200}
+        self.assertEqual(train.hud_fallback(575, 'personal_fuel', periods, 'HUD score changes'), (575, 'personal_fuel'))
+        self.assertEqual(train.hud_fallback(None, None, None, None), (None, None))
+
+    def test_hud_period_scores_get_the_hud_checks(self):
+        log = ScoreValidation.match_log(self, [0, 0, 1900, 1900, 1900, 1900])
+        self.assertEqual(train.score_problem(1900, 'hud_periods', {'scores': {'blue': 0}}, log), 'hud_score_frozen')
+        self.assertEqual(train.score_problem(600, 'hud_periods', {'scores': {'blue': 2121}}, None), 'hud_score_misread_at_start')
+
+    def test_a_match_with_no_results_screen_is_counted_and_marked_focus(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        rows = [('auto', 0), ('auto', 20), ('auto', 54), ('transition', 112), ('shift2', 200), ('shift2', 312),
+                ('shift4', 420), ('endgame', 470), ('endgame', 512)]
+        log = self.hud_log(folder.name, rows)
+        written = []
+        outcome = {'reason': 'match_end', 'start_pose': {'scores': {'blue': 0}}}
+        with patch.object(train, 'ROOT', Path(folder.name)), patch.object(train, 'append_history', written.append):
+            row = train.record_live({'id': 'abc', 'name': 'focus', 'commit': 'abc123', 'params': {}}, outcome, log, None,
+                                    focus=True)
+        self.assertEqual((row['score'], row['score_source'], row['valid'], row['focus']), (512, 'hud_periods', True, True))
+        self.assertEqual(written, [row])
+
+    def test_the_report_keeps_one_line_per_version_and_marks_the_current_one(self):
+        def match(cid, score, valid=True):
+            return {'time': '2026-12-09T12:00:00', 'kind': 'live', 'focus': True, 'valid': valid, 'score': score,
+                    'candidate': {'id': cid, 'params': {'always_shoot': True}},
+                    'fuel_by_period': {'auto': score // 10, 'endgame': score // 5} if score else None}
+        rows = [match('old', 540), match('old', 560), match('new', 600), match('new', None, valid=False), match('new', 640),
+                {'kind': 'live', 'candidate': {'id': 'challenger'}, 'valid': True, 'score': 900}]
+        out = io.StringIO()
+        with patch.object(train, 'FOCUS_FILE', Path(__file__)), patch.object(train, 'focus_model', return_value={'id': 'new'}), \
+                redirect_stdout(out):
+            train.print_focus(rows)
+        lines = [line for line in out.getvalue().splitlines() if '  old  ' in line or '  new  ' in line]
+        self.assertEqual(len(lines), 2)
+        self.assertIn(' 2/ 2 counted  mean   550', lines[0])
+        self.assertNotIn('current', lines[0])
+        self.assertIn(' 2/ 3 counted  mean   620', lines[1])
+        self.assertTrue(lines[1].endswith('<- current'))
+        self.assertIn('mean 620, best 640', out.getvalue())
+        self.assertNotIn('900', out.getvalue())
 
 if __name__ == '__main__':
     main()

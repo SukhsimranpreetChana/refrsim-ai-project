@@ -248,6 +248,92 @@ Pre-spin is a seed of its own, because FRSim's slower spin-up may make it pay.
 
 Big piles: field play already leaves the route for the pile with the most FUEL per second of round trip in lit windows and End Game, and `play_chain` keeps passing through a big pile while the hopper has room. In the simulator field play scores below the route (594 against 638), but live `field-play-eager-smooth` scored 575, 567 and 657 in this batch, so the first seed puts it together with the trigger. Pile seek in the dark shifts didn't help in the simulator.
 
+## What the fifth batch showed (2026-12-09, evening)
+
+Twenty more matches, scoring about the same as the fourth batch. Three replays lined up with their logs: 499, 506 and 507. Per period, against the expert:
+
+| Period | Expert points | Ours | Expert firing | Ours firing |
+|---|---|---|---|---|
+| AUTO | 155 | 55–66 | 53% | 27% |
+| Transition | 70 | 57–91 | 57% | 57–86% |
+| Shift 1 (dark) | 43 | 1–33 | 74% | 21–63% |
+| Shift 2 | 331 | 142–178 | 100% | 84–100% |
+| Shift 3 (dark) | 34 | 2–10 | 50% | 11–47% |
+| Shift 4 | 323 | 111–117 | 100% | 78–89% |
+| End Game | 286 | **66–93** | 65% | **22–35%** |
+
+- **End Game lost its phase between HUD reads.** FRSim draws the End Game clock in gold, which the clock reader can't read. That left the start of End Game as the clock's last change. The HUD reader carried the clock only 5 s past its last change. After that, every late read left the phase unknown: 28% of End Game frames in all 20 matches, the champion's included. Each one stopped the robot and released the trigger, and the shooter needs ~1.2 s to spin up again. This was the jittery shooting, and End Game fired 22–35% of the time where the simulator fires most of it.
+- **Input timeouts dropped the trigger and the intake.** When a frame's command came more than 0.42 s after its capture, the safety timer released every input: about 16 times a match. In one match 5 of those came in AUTO at the centre pile, so the robot also stopped in the middle of its pickup.
+- **The simulator never ran the live AUTO opening.** Its start rule waited for a moment the simulator's robot never reached, so the simulator replayed the route's own opening and couldn't test the AUTO played live.
+- **In lit shifts the route sweeps the expert's pile, not ours.** In shift 2 the expert creeps through its own pile at 0.1–0.7 m/s and scores ~13 FUEL a second, its hopper 70–86 full the whole shift. Ours scores ~10 a second while it is in our pile, in the −z corner. Then the route takes it to the +z corner, where the expert's pile was. Ours has 10–15 FUEL there, so the robot scores 1–3 a second for the last 10 s. The simulator does the same: ~220 FUEL in the zone as shift 2 starts, and 135–195 scored.
+- **AUTO's trips are slower.** The expert is home 4 s into AUTO with ~93 FUEL. Ours takes 6 s and overshoots to x = −6 to −7, where the expert stops at −4.7 to −5.0. Our second trip follows the route out past the centre line and takes 8 s, so its load is shot in the transition. The expert's takes 4 s and is shot in AUTO.
+
+What changed:
+
+- [frsim-match.py](frsim-match.py): the clock carry now lasts 5 s from the later of the clock's last change and the last fresh phase read. End Game keeps its phase between reads as long as the HUD still answers. This applies to every match, the champion's included.
+- [frsim_match_drive.py](frsim_match_drive.py): when the input lease expires, the sticks go neutral at once, but the score and intake triggers stay held another 0.6 s (`BUTTON_GRACE`). Every match.
+- [frsim-live-cycles.mjs](frsim-live-cycles.mjs): the AUTO opening starts once the robot is out from under the TRENCH arm and the route is less than 1.95 s in, whichever way it's heading. Live this changes little, since the opening already started in 18 of 20 matches. The simulator now runs the opening instead of the route's own.
+
+In the simulator, over 16 paired seeds with `full_return` and `always_shoot`:
+
+| Settings | Robot FUEL |
+|---|---|
+| Old opening start (the route's opening) | 650 |
+| Live opening | **687** (13 of 16 seeds better) |
+| …and hold home, shooting, until the load is gone (AUTO, lit windows, End Game) | 606 |
+| …the same, End Game only | 678 |
+| …`zone_sweep` | 672 |
+| …`zone_sweep` and `zone_hold` | 607 |
+| …`field_play` | 657 |
+| …`field_play` and `play_chain` | 657 |
+| …`zone_sweep` from 5 FUEL, margin 2, 1.2 m/s | 611 |
+
+Holding home until the load was shot was dropped. In AUTO it cost the second trip, and that trip came home with 88 FUEL, not a full hopper, so the 20–40 FUEL carried out cost nothing. The zone and field-play modes chase visible FUEL but still lose to the route overall, so they don't fix the lit-shift pile yet. The next lever is a lit-shift mode that stays in our own pile and creeps through it the way the expert does, keeping the hopper full while it shoots. See Phase 2 of [FRSIM-ROADMAP.md](FRSIM-ROADMAP.md).
+
+## Training one model (2026-12-09, night)
+
+A `live` batch is a tournament, not one model training. The champion plays about every fourth match on the code it was promoted with (2f44473 at the time), and the other matches go to challengers on the current code: curated seeds first, then random mutations, at least 3 matches each. The fifth batch spread its 20 matches over four models:
+
+| Model | Matches | Counted | Scores |
+|---|---|---|---|
+| `full-return-batch3` (champion, old code) | 5 | 4 | 624, 551, 470, 487 |
+| `always-shoot` | 6 | 5 | 538, 581, 588, 543, 624 (mean 575) |
+| `field-play-always-shoot` | 5 | 3 | 570, 551, 482 |
+| `always-shoot-prespin` | 4 | 3 | 532, 507, 506 |
+
+So no model got more than 6 matches, and a quarter of them ran code from before the last fixes. 16 of the 40 matches of batches 4 and 5 also didn't count at all, because the results screen was missed.
+
+What changed:
+
+- [frsim-train.py](frsim-train.py) `focus` plays one model in every match: the current code with the settings in [frsim-focus.json](frsim-focus.json) (`always_shoot` and `full_return`, the best of the fifth batch). No champion, no mutations and no uncommitted-code check. Each code version gets its own line in the report, so a fix shows up as a new line to compare against the last. The report also shows that version's points per period against the expert, and a bar toward 1,000. `status` shows the same report.
+- A match whose results screen was missed now counts with the HUD score's rises through the match (`hud_periods`), in `live` too. Over 47 counted matches those came to 35 below to 13 above the counted score, a median of 5 below. They get the same checks as the HUD total: a HUD score that started above 0 or barely moved isn't counted.
+
+### What the replays showed about AUTO
+
+The live logs looked as though a full robot sat at home for 4–7 s in AUTO and the transition before it scored. The replays' true hopper count shows the shots leave as soon as it's home. The HUD score trails them by 3–4 s.
+
+In one fifth-batch replay (`always-shoot-prespin`, 507):
+
+- The robot is home 6.7 s into AUTO with 104 FUEL and fires about 14 a second from there. It pauses 1 s at 69 and leaves with 47 aboard, 12.3 s into AUTO. It fires down to 34 on the way out.
+- The second load, 90 FUEL, reaches home 0.7 s after AUTO ends. The robot is disabled for the 3 s gap, then fires from 1 s into the transition until the load is gone, 8 s in.
+- By the end of the transition the HUD shows 109, with the last shots still in the air. The expert scores 225 in AUTO and the transition.
+
+The time is lost to the second trip, not to the shooter. A second trip back before AUTO ends would leave the transition for a third load.
+
+### Wall patrol: tried and dropped
+
+The idea was a lit-shift mode that drives along the ALLIANCE WALL and round the TOWER, where FUEL passed home in the dark shifts ends up. In the simulator it lost:
+
+| Settings | Robot FUEL |
+|---|---|
+| `full_return` and `always_shoot`, 16 seeds | 687 |
+| …with the wall patrol, 16 seeds | 431 |
+| Seed 72601, without and with the patrol after fixes | 672 and 539 |
+
+In the simulator the route already sweeps the zone at about 2 m/s and picks up 30 FUEL a second where it is dense. The patrol picked up 86 FUEL in shift 4 where the route took 188. Below about 0.5 m/s while shooting, the live controller stops turning and lets go of the intake, so a slow patrol can't creep the way the expert does. The code was removed.
+
+The simulator also can't show the lit-shift gain the patrol was after. Its 4414 fires about 9.5 FUEL a second and scores 79% on the move, about 7.5 a second, so a lit shift tops out near 190. FRSim's 4414 fires in bursts of 20–30 a second, and the expert scores 331 in shift 2. A better supply of FUEL in lit shifts has to be measured live, which is what `focus` is for.
+
 ## Before the first run
 
 Set up FRSim, ViGEmBus, `vgamepad` and Tesseract as described in [frsim-4414-checkpoint.md](frsim-4414-checkpoint.md). Then find the capture rectangle of the FRSim window. The examples use `0,0,2560,1384`.
@@ -268,6 +354,13 @@ python tools/nn/frsim-train.py status
 
 ```powershell
 python tools/nn/frsim-train.py play --screen '0,0,2560,1384' --record
+```
+
+**Train one model.** Plays the model in [frsim-focus.json](frsim-focus.json) on the current code in every match, with the same arming, F8 stop and Play again handling as `live`. Code changes don't need a commit: each version gets its own line in the report. On Windows, use `py` where `python` isn't found.
+
+```powershell
+py tools/nn/frsim-train.py focus --screen 0,0,2560,1384 --matches 20
+py tools/nn/frsim-train.py focus --report
 ```
 
 **Train unattended.** This plays champion and challenger matches back to back. Start the first match yourself after arming with F8. Leave the PC alone while it plays. Press **F8** to stop; progress is saved after every match and the next run continues from there.

@@ -181,11 +181,13 @@ export class LiveCycles {
   openingTrip(robot, input, side, fill, seconds, { referenceTime, observedExit = false, intakeSeconds = null }) {
     const { x, z } = robot.pos;
     if (!side || this.opening?.mode === 'finished') return null;
-    // Drive straight until the whole chassis is out from under the arm.
+    // Drive straight until the whole chassis is out from under the arm, then start. Live, the opening
+    // started in 18 of 20 matches, 1 s into AUTO at x ~ -2.4 by the wall. The simulator's robot is
+    // seen at once and turns inward sooner, so the old start (route time 0.96-1.95 s, still by the
+    // wall, not yet turning in) never came and it replayed the route's own opening instead.
     if (!this.opening) {
-      const movingInward = (input.velocity_mps?.[1] ?? 0) * side < -.85;
-      const confident = observedExit || (referenceTime >= .96 && referenceTime <= 1.95 && !movingInward);
-      if (!confident || x < trenchEnd + .44 || z * side < (observedExit ? 2.73 : 2.88) || x > -.48) return null;
+      const early = observedExit || (Number.isFinite(referenceTime) && referenceTime <= 1.95);
+      if (!early || x < trenchEnd + .44 || z * side < 1.2 || x > -.48) return null;
     }
     this.opening ??= { mode: 'diagonal', column: -.28 };
     const plan = this.opening;

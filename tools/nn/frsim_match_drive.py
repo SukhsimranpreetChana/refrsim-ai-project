@@ -33,6 +33,11 @@ def breakaway(pad, velocity):
     return {**pad, 'forward': pad['forward'] * scale, 'right': pad['right'] * scale}
 TURN_BURST_MIN = .064
 PAD_REFRESH = .14
+# When a late frame lets the input lease expire, the sticks are released at once but the score and intake
+# triggers stay held this much longer. FRSim's 4414 needs ~1.2 s of trigger before it fires again. In one
+# 2026-12-09 match the lease expired 16 times, each time dropping the trigger or the intake; 5 of those
+# came in AUTO at the centre pile.
+BUTTON_GRACE = .6
 
 
 def game_window_matches(armed, foreground, title):
@@ -147,8 +152,15 @@ class InputLease:
                         break
                     now = time.monotonic()
                     if (self.pressed or self.gamepad_state is not None) and now >= self.deadline:
-                        self.apply(set())
-                        self.expired = True
+                        pad = self.gamepad_state
+                        if pad is not None and (pad['score'] or pad['intake']) and now < self.deadline + BUTTON_GRACE:
+                            still = {**pad, 'forward': 0., 'right': 0., 'turn': 0.}
+                            if pad != still or self.pressed:
+                                self.apply(set(), still)
+                                self.expired = True
+                        else:
+                            self.apply(set())
+                            self.expired = True
                     elif self.pressed & {'j', 'l'} and now >= self.turn_deadline:
                         self.apply(self.pressed - {'j', 'l'}, self.gamepad_state)
         except OSError:

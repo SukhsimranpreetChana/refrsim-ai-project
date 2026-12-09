@@ -94,9 +94,15 @@ class GamepadLeaseTest(TestCase):
             assert drive.keys() == [] and pad.device.sent[-1]['rt'] == 0
             drive.observe(state, network, time.monotonic())
             deadline = time.monotonic() + .8
+            while time.monotonic() < deadline and pad.device.sent[-1]['left'] != (0, 0):
+                time.sleep(.015)
+            # The sticks go first; the triggers stay held a little longer, so the shooter keeps spinning.
+            assert pad.device.sent[-1]['left'] == (0, 0) and pad.device.sent[-1]['rt'] == 1
+            assert drive.keys() == ['f', 'space']
+            deadline = time.monotonic() + 1.0
             while time.monotonic() < deadline and drive.keys():
                 time.sleep(.015)
-            assert drive.keys() == [] and pad.device.sent[-1]['left'] == (0, 0)
+            assert drive.keys() == [] and pad.device.sent[-1]['rt'] == 0
             drive.observe(state, network, time.monotonic())
             keyboard.current = (11, 'Other')
             deadline = time.monotonic() + .3
@@ -222,6 +228,32 @@ class LiveRouteTest(TestCase):
             self.assertEqual((hud.observe(pixels, 12.5, False)['phase'], hud.observe(pixels, 12.5, False)['clock_s']),
                              ('endgame', 30))
             self.assertIsNone(hud.observe(pixels, 12.5, True)['phase'])
+
+    def test_end_game_carry_lasts_while_the_phase_label_still_reads(self):
+        # FRSim's End Game clock is gold and unreadable. The carry used to lapse 5 s after its last change,
+        # so every late read after that stopped the robot: 28% of End Game frames on 2026-12-09.
+        match = load_match()
+        pixels = bytes(3 * match.WIDTH * match.HEIGHT)
+        hud = match.LiveHud(Mock())
+
+        def capture(phase, clock, stamp):
+            hud.job = Future()
+            hud.job.set_result((phase, clock, {}))
+            hud.job_time = stamp
+            return hud.observe(pixels, stamp, False)
+
+        def between(stamp):
+            hud.job = Future()
+            return hud.observe(pixels, stamp, False)
+
+        with patch.object(match, 'badge_light', return_value=True):
+            capture('shift2', 90, 40.)
+            capture('shift4', 31, 100.)
+            for stamp in (101.5, 104., 106.5, 109.):
+                self.assertEqual(capture('endgame', None, stamp)['phase'], 'endgame')
+            late = between(110.6)
+            self.assertEqual((late['phase'], late['clock_source'], late['clock_s']), ('endgame', 'tracked', 21))
+            self.assertIsNone(between(114.6)['phase'], 'no fresh read for 5.6 s: the carry lapses')
 
     def test_score_reads_alternate_with_clock_reads(self):
         match = load_match()
