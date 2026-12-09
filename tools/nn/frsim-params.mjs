@@ -104,11 +104,11 @@ export const PARAMS = {
 
   // The score trigger (ShotTrigger in frsim-controls.mjs).
   always_shoot: { default: false, kind: 'bool',
-    help: 'Keep the score trigger held while a shot cannot be wasted: inside the zone whenever the HUB is lit, and passing a load home from outside the zone in dark shifts. FRSim\'s 4414 needs ~1.2 s held before it fires.' },
+    help: 'Keep the score trigger held while a shot cannot be wasted: inside the zone whenever the HUB is lit, and passing a load home from outside the zone in dark shifts. FRSim\'s 4414 fires about 0.4 s into a press, not the 1.2 s first measured, and the FRSim-matched simulator scores this ~40 FUEL below full_return alone, mostly through the dark-shift passing.' },
   pass_until_s: { default: 5.0, min: 2.0, max: 12.0, kind: 'float', requires: 'always_shoot',
     help: 'Seconds before the HUB lights when dark-shift passing stops, so the robot brings a load home. The expert stopped 4-5 s before.' },
   prespin_s: { default: 0, min: 0, max: 3.0, kind: 'float', requires: 'always_shoot',
-    help: 'Seconds before the HUB lights when the trigger goes down inside the zone (also arriving home in a lit window); 0 is off. Spin-up (~1.2 s) plus most of a shot\'s flight is ~2.2 s live, but the simulator lost 9-20 FUEL with it.' },
+    help: 'Seconds before the HUB lights when the trigger goes down inside the zone (also arriving home in a lit window); 0 is off. Meant to cover spin-up and most of a shot\'s flight; spin-up is ~0.4 s live, and the simulator lost 5-20 FUEL with it.' },
 };
 
 export function defaultParams() {

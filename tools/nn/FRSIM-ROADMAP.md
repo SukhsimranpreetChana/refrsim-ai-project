@@ -13,6 +13,7 @@ The goal is a 4414 driver that averages 1,000 points and decides on its own, so 
 | Same code, different matches | 459 to 578 (about ±60 of noise) |
 | Route replay in the simulator | 624 |
 | Simulator with the live AUTO opening, `full_return` and `always_shoot`, 16 seeds | 687 |
+| …with the 4414 matched to FRSim's shooter | 792; `full_return` alone 834 |
 | Simulator's own route-free 4414 AI, 1v1 against a 2910 scorer, 5 seeds | 563 average (529 to 601) |
 | The human match the route was recorded from | **1,266** (1,251 FUEL) |
 
@@ -83,6 +84,10 @@ Each option's value is the FUEL it's expected to score before the current or nex
 - [x] Count every match: after the match ends every HUD read is a score read (12 of 20 final scores went uncounted in the fourth batch), and a champion match that settles a race promotes the challenger, pinned to the commit it was measured on (2026-12-09).
 - [x] Count a match whose results screen was missed, using the HUD score's rises (2026-12-09). 16 of the 40 matches of batches 4 and 5 hadn't counted. Over 47 counted matches the rises came within 35 below to 13 above the counted score.
 - [x] Train one model at a time (`focus`, 2026-12-09). A `live` batch spread 20 matches over four models, a quarter of them on the champion's older code. `focus` plays the settings in `frsim-focus.json` on the current code in every match and reports each code version on its own line.
+- [x] Match the simulator's 4414 to FRSim's (2026-12-09): 14 FUEL a second standing, 10–12 driving, 115 aboard, nearly every shot scoring. It's the benchmark's default (`--shooter frsim`). The fifth batch's model scores 792 there against 575 live, and shift 2 matches live (207 against 203).
+- [ ] Try `full_return` without `always_shoot` live: 834 against 792 in the matched simulator, better on 11 of 16 seeds. It's the focus model from 2026-12-09 ([frsim-focus.json](frsim-focus.json)).
+- [ ] Track seconds doing neither collecting nor firing, from 2–3 saved replays a batch: 68 a match against the expert's 12 (2026-12-09). It moves before the score does.
+- [ ] Brake for home earlier, on the pose it predicts. Commands reach FRSim about 0.3 s after their frame (0.13 s to send, 0.17 s for FRSim to act), and the robot overshoots home by 0.5–1.7 m.
 - [ ] Run a live batch with the new heading, saving a few replays. Check that the intake leads the motion past the alliance line far more than 37% of the time, and how much more FUEL reaches the zone in shifts 1 and 3.
 
 **Gate:** 20 matches in a row with no manual input, and a period breakdown in at least 90% of them.
@@ -138,7 +143,7 @@ Each option's value is the FUEL it's expected to score before the current or nex
 ### Phase 4: throughput (toward 9 FUEL per lit second)
 
 - [ ] Shoot on the move while collecting near the HUB, and shorten cycles.
-- [x] Keep the shooter spun up (`always_shoot`, 2026-12-09). FRSim's 4414 fires only after the trigger has been held about 1.2 s, and 38% of our presses were shorter. The trigger now stays held inside the lit zone, driving or not.
+- [x] Keep the shooter spun up (`always_shoot`, 2026-12-09). FRSim's 4414 seemed to fire only after the trigger had been held about 1.2 s. Measured by the FUEL count, it fires a median 0.4 s after a press, and the FRSim-matched simulator scores `always_shoot` below `full_return` alone.
 - [ ] Confirm live that shift 4 fires far more than 39–72% of the time (the expert: 100%).
 - [ ] Choose among the AUTO openings from Phase 1b by start lane, and against where the partner robots start.
 

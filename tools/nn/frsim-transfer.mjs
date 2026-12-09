@@ -14,6 +14,7 @@ import { DEFAULT_HEADING_BUDGET, DrivePlanner, FRSIM_HEADING_TURN_RATE } from '.
 import { ExpertCycles, expertPose, loadExpertRoute } from './frsim-expert-cycles.mjs';
 import { AdaptiveCycles } from './frsim-adaptive-cycles.mjs';
 import { loadParams } from './frsim-params.mjs';
+import { frsim4414 } from './frsim-4414-model.mjs';
 
 const shiftNames = ['transition', 'shift1', 'shift2', 'shift3', 'shift4', 'endgame'];
 const defaultPolicy = 'js/nn/shared/all-robot-model.json';
@@ -96,6 +97,9 @@ async function main() {
     // past the HUB's centre, and 2.9 m here (tools/nn/frsim_replay_fuel.py). The expert's dense pile
     // stopped them at 2.4 m. This game's own HUB (1) rolls them to 4.2 m
     'hub-exit-scale': { type: 'string', default: '0.75' },
+    // The 4414: 'frsim' plays as FRSim's (14 FUEL a second, 115 aboard: frsim-4414-model.mjs); 'physical'
+    // is this game's own, whose Dye Rotor feeds 9 a second over a full load and holds 88
+    shooter: { type: 'string', default: 'frsim' },
   } });
   const seed = Number(args.seed), pose = args.pose?.split(',').map(Number);
   const headingBudget = Number(args['heading-budget'] ?? DEFAULT_HEADING_BUDGET);
@@ -103,6 +107,10 @@ async function main() {
   const fps = Number(args.fps);
   const hubExitScale = Number(args['hub-exit-scale']);
   if (!(hubExitScale > 0 && hubExitScale <= 1.5)) throw new Error('Expected --hub-exit-scale from 0 to 1.5');
+  if (!['frsim', 'physical'].includes(args.shooter)) throw new Error('--shooter must be frsim or physical');
+  // The game looks the robot up when the match starts (js/game.js cfgOf). Planners that read robot.cfg then
+  // see 115 FUEL where the live controller assumes 88.
+  if (args.shooter === 'frsim') ROBOTS['4414'] = frsim4414(ROBOTS['4414']);
   if (!Number.isInteger(seed) || (pose && (pose.length !== 3 || !pose.every(Number.isFinite)))) {
     throw new Error('Expected integer --seed and optional --pose X,Z,YAW');
   }
@@ -326,7 +334,7 @@ async function main() {
   });
   if (args.out) await writeFile(args.out, Buffer.concat(rows));
   if (args.benchmark) {
-    console.log(JSON.stringify({ seed, start: args.start, pose, drive: args.drive, hopper_occlusion: Boolean(args['hopper-occlusion']),
+    console.log(JSON.stringify({ seed, start: args.start, pose, drive: args.drive, hopper_occlusion: Boolean(args['hopper-occlusion']), shooter: args.shooter,
       solo_plan: solo, solo_feed: feed, adaptive_cycles: adaptive, expert_cycles: expert, expert_route: args['expert-route'],
       params: expert ? params : null, recirc_trips: planner?.recirc?.trips ?? 0,
       hopper_false_full: Boolean(args['hopper-false-full']), keyboard_controls: keyboard, delay_frame: delayedFrame,

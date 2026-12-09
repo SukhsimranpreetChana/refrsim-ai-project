@@ -211,7 +211,7 @@ Twenty more matches, and eight replays lined up with their logs: 458 to 657, 572
 
 - **12 of the 20 final scores went uncounted.** After the match ended the HUD reader still alternated score reads with clock reads, so two equal score reads in 3 s often never came.
 - **`full-return-batch3` won its race, but wasn't promoted.** The match that settled the race was a champion match, and the trainer only checked for a promotion after a challenger's match.
-- **The shooter only fires once the trigger has been held about 1.2 s.** FRSim's 4414 fired in 16% of frames in a press's first second and in 81–88% from 1.5 s on. 38% of our presses were shorter than a second, so their FUEL never left: the "brownout" look. The expert holds the trigger nearly all match.
+- **The shooter only fires once the trigger has been held about 1.2 s.** FRSim's 4414 fired in 16% of frames in a press's first second and in 81–88% from 1.5 s on. 38% of our presses were shorter than a second, so their FUEL never left: the "brownout" look. The expert holds the trigger nearly all match. (Corrected the same night: measured by the FUEL count, the first FUEL leaves a median 0.4 s after a press. See "Matching the simulator's 4414 to FRSim".)
 - **The dark shifts are where the expert builds its lit windows.** It ends shift 1 with 295 FUEL in the blue zone and shift 3 with 314; we end with about 140. In shift 3 our robot picked up 86–134 FUEL but sent out 3–24, and carried a full hopper without shooting for 63–89% of the shift. The expert keeps passing home from the neutral zone (passes from outside the zone fly to the home corner), pushes piles down the TRENCH lanes with a light hopper, and shoots through the dark HUB (that FUEL rolls out into the blue zone).
 - **End Game picks up half as much.** We collected 35–103 FUEL against the expert's 182.
 
@@ -305,7 +305,7 @@ So no model got more than 6 matches, and a quarter of them ran code from before 
 
 What changed:
 
-- [frsim-train.py](frsim-train.py) `focus` plays one model in every match: the current code with the settings in [frsim-focus.json](frsim-focus.json) (`always_shoot` and `full_return`, the best of the fifth batch). No champion, no mutations and no uncommitted-code check. Each code version gets its own line in the report, so a fix shows up as a new line to compare against the last. The report also shows that version's points per period against the expert, and a bar toward 1,000. `status` shows the same report.
+- [frsim-train.py](frsim-train.py) `focus` plays one model in every match: the current code with the settings in [frsim-focus.json](frsim-focus.json) (`full_return` alone since 2026-12-09: 834 against 792 with `always_shoot` in the FRSim-matched simulator; `always_shoot` and `full_return` led the fifth batch live). No champion, no mutations and no uncommitted-code check. Each code version gets its own line in the report, so a fix shows up as a new line to compare against the last. The report also shows that version's points per period against the expert, and a bar toward 1,000. `status` shows the same report.
 - A match whose results screen was missed now counts with the HUD score's rises through the match (`hud_periods`), in `live` too. Over 47 counted matches those came to 35 below to 13 above the counted score, a median of 5 below. They get the same checks as the HUD total: a HUD score that started above 0 or barely moved isn't counted.
 
 ### What the replays showed about AUTO
@@ -333,6 +333,83 @@ The idea was a lit-shift mode that drives along the ALLIANCE WALL and round the 
 In the simulator the route already sweeps the zone at about 2 m/s and picks up 30 FUEL a second where it is dense. The patrol picked up 86 FUEL in shift 4 where the route took 188. Below about 0.5 m/s while shooting, the live controller stops turning and lets go of the intake, so a slow patrol can't creep the way the expert does. The code was removed.
 
 The simulator also can't show the lit-shift gain the patrol was after. Its 4414 fires about 9.5 FUEL a second and scores 79% on the move, about 7.5 a second, so a lit shift tops out near 190. FRSim's 4414 fires in bursts of 20–30 a second, and the expert scores 331 in shift 2. A better supply of FUEL in lit shifts has to be measured live, which is what `focus` is for.
+
+## Where the match time goes (2026-12-09, replays)
+
+Fifteen replays of our live matches (batches 2, 3 and 5) against the expert's 1,266 match, with the true hopper count 30 times a second. Each half second counts as collecting (count rising), firing (count falling) or neither.
+
+| Whole match | Ours (mean) | Expert |
+|---|---|---|
+| FUEL collected | 615 | 1,246 |
+| FUEL fired | 613 | 1,242 |
+| Seconds collecting | 46 | 87 |
+| Seconds firing | 62 | 113 |
+| Seconds doing neither | **68** | **12** |
+| …with 20 or more FUEL aboard | 31 | 4 |
+| FUEL a second while collecting | 13.4 | 14.3 |
+| FUEL a second while firing | 9.8 | 11.0 |
+| Distance driven | 203 m | 219 m |
+
+- **The robot collects and fires almost as fast as the expert. It loses on time.** For 68 s of the match it does neither, against the expert's 12. It drives as far, but more of that driving is through empty field or carrying a load it isn't shooting.
+- **The expert collects while it fires.** It picks up 191 FUEL in shift 2 (ours 75), 154 in shift 4 (ours 67) and 239 in End Game (ours 73), and keeps 56–69 aboard on average in those periods (ours 25–42).
+- **AUTO is a fixed sequence for the expert.** It's home 4.5 s in with 101 FUEL and fires them all by 12 s, shooting from x = −4.5 to −5.2. Its second trip is a 4.5 s dash to the centre for 85 more, shot before AUTO ends. The transition then gets a third trip. Ours is home 6.7 s in, leaves with 47 aboard, and its second trip takes 8.4 s.
+- **The robot overshoots home.** It counts as home at x = −4.8, but stops at −5.3 to −6.5. Commands go out a median 0.13 s after their frame is captured, at 6 frames a second, and FRSim starts acting on one about 0.17 s later, so at 3.4 m/s the robot covers about 1 m before a stop takes hold.
+- **The simulator's 4414 isn't FRSim's.** It holds 88 FUEL and scores about 7.5 a second; FRSim's holds 115 and scores 11–14 a second. So the simulator undervalues staying home to finish a load and the two-trip AUTO, and can't show a lit-shift supply gain. That's why changes that won in the simulator have rarely shown live.
+
+## Matching the simulator's 4414 to FRSim (2026-12-09, night)
+
+The simulator's 4414 was built from its physical mechanisms (`js/mech/phys4414.js`). Its Dye Rotor feeds a full load at 9 FUEL a second on average (12.8 through the middle, `tools/mechlab4414.mjs dump`), and its hopper holds 88. FRSim's 4414 fires a steady 14 a second, holds 115 and scores almost every shot. So the simulator undervalued anything that needs fast shooting: staying home to finish a load, a second trip in AUTO, and a bigger supply in lit shifts. That's a large part of why changes that won in the simulator didn't show live.
+
+The benchmark now plays FRSim's 4414 by default (`frsim-transfer.mjs --shooter frsim`, [frsim-4414-model.mjs](frsim-4414-model.mjs)): the game's simple single-stream shooter at 14 a second and its simple hopper at 115. `--shooter physical` gives the old one. The trainer's `sim` screen uses the new default.
+
+| Half-second windows inside a volley | FRSim replays (15 of ours) | Simulator now | Simulator before |
+|---|---|---|---|
+| Standing still | 14/s | 14/s | 12/s |
+| Under 1.5 m/s | 12/s | 12/s | 10/s |
+| Faster | 10/s | 10/s | 8/s |
+| Most FUEL aboard | 115 | 115 | 103 |
+| AUTO FUEL fired that scored | ~100% | 96 of 96 | 79 of 85 |
+
+`full_return` and `always_shoot`, 16 paired seeds, against the 5 counted live matches of the fifth batch:
+
+| Period | Live | Simulator now | Simulator before |
+|---|---|---|---|
+| AUTO | 54 | 98 | 80 |
+| Transition | 58 | 93 | 85 |
+| Shift 2 | 203 | 207 | 166 |
+| Shift 4 | 165 | 205 | 152 |
+| End Game | 81 | 178 | 189 |
+| Robot FUEL | 575 | **792** | 687 |
+
+Shift 2 now matches live. The rest of the gap is how the robot plays live: AUTO and the transition (about 80 points), End Game (about 100, mostly the lost phase fixed in b9846a5) and shift 4 (40).
+
+### What FRSim's shooter needs before it fires
+
+The fourth batch concluded that FRSim's 4414 fires only after the trigger has been held about 1.2 s, and `always_shoot` was built on that. Measured by the true FUEL count instead, with each log lined up to its replay by position, the first FUEL leaves a median 0.4 s after a press is sent. FRSim's own input lag is 0.17 s of that. It's the same whether the trigger was let go 0.3 s or 3 s before (0.38–0.49 s), and with 20 or more aboard the rate is up within a second. The simple flywheel is ready about as soon, so the spin-up was left alone.
+
+### Settings in the matched simulator
+
+16 paired seeds against `full_return` and `always_shoot` (792):
+
+| Settings | Robot FUEL | Change | Seeds better |
+|---|---|---|---|
+| **`full_return` alone** | **834** | **+42** | 11 of 16 |
+| `full_return`, `always_shoot`, `pass_until_s` 12 | 828 | +36 | 11 |
+| `full_return`, `field_play` | 818 | +26 | 10 |
+| `full_return`, `field_play`, `play_auto` | 812 | +19 | 10 |
+| `full_return`, `always_shoot`, `field_play` | 809 | +16 | 8 |
+| `full_return`, `zone_sweep` | 809 | +17 | 10 |
+| `full_return`, `always_shoot`, `zone_sweep` | 792 | 0 | 7 |
+| `full_return`, `always_shoot`, `prespin_s` 2.2 | 788 | −5 | 8 |
+| `always_shoot` alone | 784 | −9 | 6 |
+| `full_return`, `always_shoot`, `pile_seek` | 783 | −9 | 6 |
+| `full_return`, `always_shoot`, `zone_sweep`, `zone_hold` | 708 | −85 | 1 |
+
+`recirc` changed nothing: it never started a trip on these seeds.
+
+`always_shoot` costs about 40 FUEL here, mostly in shifts 2 and 4 (207 and 205 against 222 and 228 without it). Stopping its dark-shift passing 12 s before the HUB lights recovers most of that, so the passing is the cost. `always-shoot` led the fifth batch live (575), but against a champion on older code, so live hasn't settled it. `full_return` alone is the next model to try live.
+
+The matched simulator's AUTO is full (115) 3 s in and home at 6 s. It fires down to 35 by 12 s, leaves for a 7.5 s second trip that picks up 51, and in the transition shoots those by 29 s. Then it sits empty for 4 s. The expert uses that time for a third trip. AUTO and the transition are the first thing to redesign in it.
 
 ## Before the first run
 
