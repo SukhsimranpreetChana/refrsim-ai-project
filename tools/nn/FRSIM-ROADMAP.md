@@ -8,6 +8,7 @@ The goal is a 4414 driver that averages 1,000 points and decides on its own, so 
 |---|---|
 | Live, 17 valid matches | median 524, best 650 |
 | Live, 20-match batch on 2026-12-08 (19 valid) | `field-play-eager` 552 over 6, now the champion |
+| Live, fourth batch on 2026-12-09, 8 replays | 458 to 657, average 572 |
 | Same code, different matches | 459 to 578 (about ±60 of noise) |
 | Route replay in the simulator | 624 |
 | Simulator's own route-free 4414 AI, 1v1 against a 2910 scorer, 5 seeds | 563 average (529 to 601) |
@@ -77,6 +78,7 @@ Each option's value is the FUEL it's expected to score before the current or nex
 - [x] Calibrate the simulator's FUEL against FRSim replays (2026-12-08). Its HUB rolled scored FUEL to 4.2 m past the centre; in our live matches it stops at 2.9–3.2 m. The benchmark now uses `--hub-exit-scale 0.75`, and the rest matched already. See the trainer guide's calibration section.
 - [x] Line up replays of live trainer matches with their logs (6 matches, 2026-12-08). Pose and shooting are fine. The robot moves half as much FUEL as the expert on the same path, because the intake leads the motion only 37% of the time: the live heading is unknown or wrong between rear-rail sightings. See the trainer guide's replay section.
 - [x] Reliable heading (2026-12-08). Green rear-indicator readings in shifts 1 and 3 were false and End Game had none. Vision now trusts green readings by phase, reads the violet indicator in End Game, and carries the heading between readings with FRSim's fitted turn response. On the six logged matches the dark-shift heading error fell from a median of 38° to 15°. See the trainer guide's heading section.
+- [x] Count every match: after the match ends every HUD read is a score read (12 of 20 final scores went uncounted in the fourth batch), and a champion match that settles a race promotes the challenger, pinned to the commit it was measured on (2026-12-09).
 - [ ] Run a live batch with the new heading, saving a few replays. Check that the intake leads the motion past the alliance line far more than 37% of the time, and how much more FUEL reaches the zone in shifts 1 and 3.
 
 **Gate:** 20 matches in a row with no manual input, and a period breakdown in at least 90% of them.
@@ -106,7 +108,9 @@ Each option's value is the FUEL it's expected to score before the current or nex
 
 ### Phase 2: dark-shift staging (shifts 2 and 4 → 200+ each)
 
-- [ ] Use shifts 1 and 3 to fill the hopper and leave a pile just inside the zone near the shooting spot. The tactical AI's `_stockpile4414` is a reference.
+- [ ] Use shifts 1 and 3 to fill the hopper and leave a pile just inside the zone near the shooting spot. The tactical AI's `_stockpile4414` is a reference. The expert ends shift 1 with 295 FUEL in the blue zone and shift 3 with 314; we end with about 140.
+- [x] Keep stockpiling all dark shift (`always_shoot`, 2026-12-09): pass a load home from the neutral zone instead of carrying a full hopper (63–89% of shift 3 in the fourth batch), and repeat the TRENCH-lane push. Simulator 650 against 638.
+- [ ] Confirm live that `always_shoot` raises shift 3's FUEL out (3–24 in the fourth batch) and the zone's FUEL at the start of shifts 2 and 4.
 - [ ] Track FUEL in the hopper plus the staged pile at the start of each lit window, and make it a trainer metric.
 
 **Target:** about 750 total.
@@ -125,6 +129,8 @@ Each option's value is the FUEL it's expected to score before the current or nex
 ### Phase 4: throughput (toward 9 FUEL per lit second)
 
 - [ ] Shoot on the move while collecting near the HUB, and shorten cycles.
+- [x] Keep the shooter spun up (`always_shoot`, 2026-12-09). FRSim's 4414 fires only after the trigger has been held about 1.2 s, and 38% of our presses were shorter. The trigger now stays held inside the lit zone, driving or not.
+- [ ] Confirm live that shift 4 fires far more than 39–72% of the time (the expert: 100%).
 - [ ] Choose among the AUTO openings from Phase 1b by start lane, and against where the partner robots start.
 
 **Target:** 900 to 1,000.

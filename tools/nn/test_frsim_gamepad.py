@@ -240,6 +240,23 @@ class LiveRouteTest(TestCase):
         self.assertEqual(hud.prior_scores['blue'][0], 5)
         self.assertEqual(hud.phase, 'shift2')
 
+    def test_after_the_match_every_read_is_a_score_read(self):
+        match = load_match()
+        pool = Mock()
+        hud = match.LiveHud(pool)
+        hud.phase, hud.teleop = 'endgame', True
+        pixels = bytes(3 * match.WIDTH * match.HEIGHT)
+        with patch.object(match, 'badge_light', return_value=True):
+            for stamp in (100., 100.3, 100.6, 100.9):
+                hud.observe(pixels, stamp, True)
+                done = Future()
+                done.set_result((None, None, {'blue': 612, 'red': 0}))
+                hud.job = done
+        kinds = [call.args[0].__name__ for call in pool.submit.call_args_list]
+        self.assertEqual(kinds, ['read_scores_only'] * 4)
+        self.assertEqual(hud.confirmed['blue'], 612)
+        self.assertGreaterEqual(hud.score_time['blue'], 100.)
+
     def test_setup_wait_leaves_the_full_match_and_score_readback_time(self):
         match = load_match()
         args = SimpleNamespace(screen=(0, 0, 2560, 1384), fps=6., seconds=165., solo_feed=True,

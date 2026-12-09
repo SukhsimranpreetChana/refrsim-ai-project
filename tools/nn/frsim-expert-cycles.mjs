@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { BLUE, HALF_W, TRENCH } from '../../js/constants.js';
 import { Field } from '../../js/field.js';
 import { underTrench } from '../../js/nav.js';
-import { blueBumperEdge, feedLane, fieldNavigation, gamepadControl, GAMEPAD_TURN_RATE as gamepadTurnRate,
+import { blueBumperEdge, feedLane, fieldNavigation, gamepadControl, GAMEPAD_TURN_RATE as gamepadTurnRate, ShotTrigger,
   keyboardCommand } from './frsim-controls.mjs';
 import { DrivePlanner } from './frsim-drive-planner.mjs';
 import { AdaptiveRefill } from './frsim-adaptive-refill.mjs';
@@ -122,6 +122,8 @@ export class ExpertCycles {
     this.recirc = this.params.recirc ? new Recirculation(this.params, this.speed) : null;
     const decisions = new FieldDecisions(this.params, this.speed);
     this.decisions = decisions.enabled() ? decisions : null;
+    this.trigger = this.params.always_shoot
+      ? new ShotTrigger({ passUntil: this.params.pass_until_s, prespin: this.params.prespin_s }) : null;
     this.adaptivePilot = null;
     this.adaptivePhase = null;
     this.emptyFinishAt = null;
@@ -207,8 +209,10 @@ export class ExpertCycles {
   }
 
   command(robot, model, input) {
-    const control = this.chooseControl(robot, model, input);
-    return this.params.smooth_crossings ? this.steady(robot, input, control) : control;
+    const chosen = this.chooseControl(robot, model, input);
+    const control = this.params.smooth_crossings ? this.steady(robot, input, chosen) : chosen;
+    // Last, so whichever part of the controller drove, the shooter stays spun up while a shot can't be wasted.
+    return this.trigger ? this.trigger.apply(robot, input, control) : control;
   }
 
   /**

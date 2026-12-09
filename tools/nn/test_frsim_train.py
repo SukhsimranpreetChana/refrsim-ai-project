@@ -221,6 +221,41 @@ class Scheduling(TestCase):
         self.assertEqual(mutation['name'], 'mutation')
         self.assertEqual(mutation['commit'], 'WORKTREE')
 
+    def test_a_champion_match_that_decides_a_race_promotes_the_challenger(self):
+        # Dec 8: after a champion match dropped its average, full-return-batch3 qualified but was skipped.
+        sched = self.scheduler()
+        champ = sched.champ()
+        seed = sched.queue([])
+        code = {'commit': 'c0ffee', 'dirty': False}
+        rows = [self.row(champ, s) for s in (478, 632, 533, 636, 429, 468, 467, 585, 475, 578, 535)]
+        rows += [{**self.row(seed, s), 'code': code} for s in (651, 472, 633, 539)]
+        self.assertEqual(sched.judge(rows, seed), 'evaluate')
+        self.assertIsNone(sched.pending_promotion(rows))
+        rows.append(self.row(champ, 446))
+        self.assertEqual(sched.judge(rows, champ), 'champion')
+        self.assertEqual(sched.pending_promotion(rows)['id'], seed['id'])
+        info = {'commit': 'later', 'dirty': True, 'fingerprint': 'code-newer'}
+        with patch.object(train, 'worktree_info', return_value=info), \
+                patch.object(train, 'worktree_fingerprint', return_value='code-newer'), \
+                patch.object(train, 'save_json') as save:
+            champion, done = train.promote(self.champion, seed, rows, 'live')
+        self.assertTrue(done, 'pinned to the commit its matches ran on, though the code moved on since')
+        self.assertEqual(champion['commit'], 'c0ffee')
+        save.assert_called_once()
+        sched.champion = champion
+        self.assertEqual(train.champion_ids(champion), {train.champion_candidate(champion)['id'], seed['id']})
+        self.assertEqual(sched.champion_scores(rows), [651, 472, 633, 539], 'its matches count for the new champion')
+        self.assertIsNone(sched.pending_promotion(rows))
+
+    def test_a_challenger_measured_on_mixed_or_dirty_code_is_not_pinned(self):
+        cand = train.normalize({'name': 'x', 'params': {'recirc': True}})
+        clean, other = {'commit': 'a', 'dirty': False}, {'commit': 'b', 'dirty': False}
+        self.assertEqual(train.measured_commit([{**self.row(cand, 500), 'code': clean}] * 2, cand), 'a')
+        self.assertIsNone(train.measured_commit([{**self.row(cand, 500), 'code': clean},
+                                                 {**self.row(cand, 510), 'code': other}], cand))
+        self.assertIsNone(train.measured_commit([{**self.row(cand, 500), 'code': {'commit': 'a', 'dirty': True}}], cand))
+        self.assertIsNone(train.measured_commit([], cand))
+
     def test_a_simulator_failure_is_skipped_live(self):
         sched = self.scheduler()
         recirc = train.normalize({'name': 'recirc', 'params': {'recirc': True}})

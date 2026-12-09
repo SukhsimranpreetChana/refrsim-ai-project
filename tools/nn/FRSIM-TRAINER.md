@@ -196,6 +196,58 @@ The JavaScript changes reach challengers only: the champion runs its pinned comm
 
 Still open: why the game sometimes ignores the gamepad for a whole AUTO. The keyboard fallback only covers the adaptive start, and the expert-cycles controller sends no keyboard keys to fall back on.
 
+## What the fourth batch showed (2026-12-09)
+
+Twenty more matches, and eight replays lined up with their logs: 458 to 657, 572 on average. The expert's run scores 1,251 on the same field. Per period, the eight replays against the expert:
+
+| Period | Expert points | Ours | Expert firing | Ours firing | FUEL in the zone at the end (expert / ours) |
+|---|---|---|---|---|---|
+| AUTO | 155 | 38–90 | 53% | 13–47% | 39 / 31–60 |
+| Shift 1 (dark) | 43 | 2–42 | 74% | 32–53% | **295 / 134–154** |
+| Shift 2 | 331 | 116–231 | 100% | 68–95% | 29 / 28–98 |
+| Shift 3 (dark) | 34 | 0–10 | 50% | **11–26%** | **314 / 74–158** |
+| Shift 4 | 323 | 120–187 | 100% | 39–72% | 47 / 43–101 |
+| End Game | 286 | 47–142 | 65% | 22–39% | 38 / 40–78 |
+
+- **12 of the 20 final scores went uncounted.** After the match ended the HUD reader still alternated score reads with clock reads, so two equal score reads in 3 s often never came.
+- **`full-return-batch3` won its race, but wasn't promoted.** The match that settled the race was a champion match, and the trainer only checked for a promotion after a challenger's match.
+- **The shooter only fires once the trigger has been held about 1.2 s.** FRSim's 4414 fired in 16% of frames in a press's first second and in 81–88% from 1.5 s on. 38% of our presses were shorter than a second, so their FUEL never left: the "brownout" look. The expert holds the trigger nearly all match.
+- **The dark shifts are where the expert builds its lit windows.** It ends shift 1 with 295 FUEL in the blue zone and shift 3 with 314; we end with about 140. In shift 3 our robot picked up 86–134 FUEL but sent out 3–24, and carried a full hopper without shooting for 63–89% of the shift. The expert keeps passing home from the neutral zone (passes from outside the zone fly to the home corner), pushes piles down the TRENCH lanes with a light hopper, and shoots through the dark HUB (that FUEL rolls out into the blue zone).
+- **End Game picks up half as much.** We collected 35–103 FUEL against the expert's 182.
+
+What changed:
+
+- [frsim-match.py](frsim-match.py): once the match has ended, every HUD read is a score read. Every match, champion included.
+- [frsim-train.py](frsim-train.py): after every match, champion's or challenger's, it checks whether a challenger has won its race. A challenger measured on one clean commit is pinned to that commit, even if the code has moved on since, and the new champion keeps its scores (`promoted.candidate_id`). The first `live` run promotes `full-return-batch3`, pinned to 2f44473.
+- `always_shoot` (off by default; [frsim-controls.mjs](frsim-controls.mjs) `ShotTrigger`, the last stage before the gamepad). It only adds trigger holds, never drops a plan's shot:
+  - **hold** inside the zone whenever the blue HUB is lit, driving or not;
+  - **pass** outside the zone in a dark shift once the robot carries about 45 FUEL (by intake time or the bounded reading), until it's down to about 12, stopping `pass_until_s` (5 s) before the HUB lights and while a plan brings a reserve home;
+  - **prespin** (`prespin_s`, off by default) inside the zone in the last seconds before the HUB lights, and arriving home in a lit window.
+
+  It lets go under a TRENCH arm, while leaving the zone, past x = 2.4 and in AUTO. With `always_shoot` on, [frsim-live-cycles.mjs](frsim-live-cycles.mjs) also repeats the dark-shift TRENCH-lane push 3 s after the last one ends (it was once a period), from piles of 12 FUEL (was 16).
+- Seeds: `field-play-always-shoot` (field play with chained passes through big piles, plus the trigger), `always-shoot` and `always-shoot-prespin`.
+
+In the simulator, over 16 paired seeds:
+
+| Settings | Robot FUEL |
+|---|---|
+| Champion settings (`full_return`) | 638 |
+| `always-shoot` | **650** |
+| `always-shoot` with `prespin_s` 2.2 | 622 |
+| `always-shoot` with pile seek (18 FUEL, margin 8) | 621 |
+| `field-play-eager-smooth` | 594 |
+| …with `always_shoot` | 610 |
+| …with `always_shoot` and `play_chain` (`field-play-always-shoot`) | 609 |
+
+The simulator's shooter spins up in about 0.6 s and keeps spinning 1.5 s after release, so it can't show the spin-up gain, which is the main point of `always_shoot` live. Three versions lost in the simulator and were dropped:
+- passing from the first second of a dark shift (606): the robot came home with half the load;
+- keeping the trigger held through gaps under 0.35 s (594–609): each held gap started the next;
+- pre-spinning on the way home for a dark window (the trigger passed the load away just outside the line).
+
+Pre-spin is a seed of its own, because FRSim's slower spin-up may make it pay.
+
+Big piles: field play already leaves the route for the pile with the most FUEL per second of round trip in lit windows and End Game, and `play_chain` keeps passing through a big pile while the hopper has room. In the simulator field play scores below the route (594 against 638), but live `field-play-eager-smooth` scored 575, 567 and 657 in this batch, so the first seed puts it together with the trigger. Pile seek in the dark shifts didn't help in the simulator.
+
 ## Before the first run
 
 Set up FRSim, ViGEmBus, `vgamepad` and Tesseract as described in [frsim-4414-checkpoint.md](frsim-4414-checkpoint.md). Then find the capture rectangle of the FRSim window. The examples use `0,0,2560,1384`.
@@ -284,16 +336,17 @@ To start the search over, delete `state.json`. Keep `history.jsonl` for the reco
 ## How challengers are chosen
 
 1. **Curated ideas first.** The trainer tries the entries in [frsim-trainer-seeds.json](frsim-trainer-seeds.json) in order:
-   1. Field play, the decision-led driver.
-   2. Full return.
-   3. Zone sweep.
-   4. Eager field play: it leaves the route for smaller advantages.
-   5. Tighter route rejoin with full return.
-   6. Zone sweep with full return.
-   7. Tighter route rejoin.
-   8. Eager zone sweep: smaller piles, a smaller margin over the route.
-   9. Pile seek in the dark shifts.
-   10. End Game recirculation with a tighter rejoin, then the other recirculation ideas.
+   1. Field play for big piles, with the score trigger held (`field-play-always-shoot`).
+   2. The champion's settings with the score trigger held (`always-shoot`), then with pre-spin.
+   3. Eager field play with smoother crossings, then with AUTO's second trip brought home.
+   4. Field play, full return and zone sweep.
+   5. Eager field play: it leaves the route for smaller advantages.
+   6. Tighter route rejoin with full return.
+   7. Zone sweep with full return.
+   8. Tighter route rejoin.
+   9. Eager zone sweep: smaller piles, a smaller margin over the route.
+   10. Pile seek in the dark shifts.
+   11. End Game recirculation with a tighter rejoin, then the other recirculation ideas.
 
    Changing the controller code gives every challenger a fresh id. So `full-return`, rejected after its first live match with the hopper-flag bug, is tried again.
 2. **Then mutations aimed at the weakest periods.** It changes one to three settings of the current champion, within the ranges in [frsim-params.mjs](frsim-params.mjs). It learns from the matches it has played: it compares the champion's points in each period with the 1,000-point plan. Settings that act on the periods losing the most points get picked up to three times as often. For example, if the End Game is short, the End Game settings come up most. `status` shows which periods the search is aiming at.

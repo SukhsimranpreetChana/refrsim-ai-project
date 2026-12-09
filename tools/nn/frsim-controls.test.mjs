@@ -5,7 +5,7 @@ import { startPose } from '../../js/auto.js';
 import { Field } from '../../js/field.js';
 import { towerRect } from '../../js/nav.js';
 import { BUMPER_T, ROBOTS } from '../../js/robotConfigs.js';
-import { fieldNavigation, keyboardCommand } from './frsim-controls.mjs';
+import { fieldNavigation, keyboardCommand, ShotTrigger } from './frsim-controls.mjs';
 import { DrivePlanner } from './frsim-drive-planner.mjs';
 import { ExpertCycles, expertPose, loadExpertRoute } from './frsim-expert-cycles.mjs';
 import { SoloPlanner, scoringWindow } from './frsim-solo-planner.mjs';
@@ -16,6 +16,70 @@ const idle = { vx: 0, vz: 0, omega: 0, intake: false, shoot: false, pass: false,
 const vision = forward => ({
   camera: { basis: [null, null, forward] }, yaw_rad: 0, hopper_fill: .18,
   velocity_mps: [0, 0], hub_lights: { blue: true }, inside_blue_zone: false,
+});
+
+const triggerInput = overrides => ({ phase: 'shift1', clock_s: 120, clock_age_s: 0, capture_s: 10,
+  hub_lights: { blue: false, red: true }, inside_blue_zone: false, yaw_rad: Math.PI, omega_rad_s: 0,
+  velocity_mps: [0, 0], trip_intake_s: 9, ...overrides });
+const triggerControl = (executed = {}, plan = 'expert_cycle') => ({ keys: ['analog'], reasons: [],
+  executed: { ...idle, intake: true, ...executed }, gamepad: { forward: 0, right: 0, turn: 0, score: false },
+  solo_plan: { kind: plan } });
+
+test('always_shoot passes a dark-shift load home and keeps the last one for the lit window', () => {
+  const trigger = new ShotTrigger();
+  // A light hopper keeps collecting: passing it now would leave nothing to bring home.
+  const light = trigger.apply(robotAt(-1.2, 1.8), triggerInput({ trip_intake_s: 2 }), triggerControl());
+  assert.equal(light.gamepad.score, false);
+  // 9 s of intake (~60 FUEL), 15 s before the HUB lights, out in the neutral zone: the load flies home.
+  const loaded = trigger.apply(robotAt(-1.2, 1.8), triggerInput({}), triggerControl());
+  assert.equal(loaded.executed.pass, true);
+  assert.equal(loaded.gamepad.score, true);
+  assert.ok(loaded.reasons.includes('trigger_pass'));
+  // It keeps passing as the load drains, and stops once it is nearly gone.
+  assert.equal(trigger.apply(robotAt(-1.2, 1.8), triggerInput({ trip_intake_s: 4 }), triggerControl()).executed.pass, true);
+  assert.equal(trigger.apply(robotAt(-1.2, 1.8), triggerInput({ trip_intake_s: 1 }), triggerControl()).gamepad.score, false);
+  // 4 s before the HUB lights, or on a plan bringing a reserve home, the load stays aboard.
+  const late = new ShotTrigger().apply(robotAt(-1.2, 1.8), triggerInput({ clock_s: 109 }), triggerControl());
+  assert.equal(late.gamepad.score, false);
+  const reserve = new ShotTrigger().apply(robotAt(-1.2, 1.8), triggerInput({}), triggerControl({}, 'return_with_reserve'));
+  assert.equal(reserve.gamepad.score, false);
+});
+
+test('always_shoot holds the trigger inside a lit zone, and pre-spins only when asked', () => {
+  const lit = triggerInput({ phase: 'shift2', clock_s: 95, hub_lights: { blue: true, red: false }, inside_blue_zone: true });
+  const held = new ShotTrigger().apply(robotAt(-6.2, 1.5), { ...lit, velocity_mps: [0, 2.5] }, triggerControl({ vz: 2.5 }));
+  assert.equal(held.executed.shoot, true, 'held while driving through the zone too');
+  assert.ok(held.reasons.includes('trigger_hold'));
+  // Dark, home, 2 s before the HUB lights.
+  const soon = triggerInput({ clock_s: 107, inside_blue_zone: true });
+  assert.equal(new ShotTrigger().apply(robotAt(-6.2, 1.5), soon, triggerControl()).gamepad.score, false);
+  const prespun = new ShotTrigger({ prespin: 2.2 }).apply(robotAt(-6.2, 1.5), soon, triggerControl());
+  assert.ok(prespun.reasons.includes('trigger_prespin'));
+  // Dark, home, 10 s before: a shot would only drop through the dark HUB.
+  const early = new ShotTrigger({ prespin: 2.2 }).apply(robotAt(-6.2, 1.5), triggerInput({ clock_s: 115,
+    inside_blue_zone: true }), triggerControl());
+  assert.equal(early.gamepad.score, false);
+});
+
+test('always_shoot releases under a TRENCH arm, when leaving the zone, far out and in AUTO', () => {
+  const trigger = new ShotTrigger();
+  const trench = trigger.apply(robotAt(Field.hubCenter(BLUE).x, 3.4), triggerInput({}), triggerControl());
+  assert.equal(trench.gamepad.score, false);
+  const leaving = trigger.apply(robotAt(-4.6, 1.5), triggerInput({ phase: 'shift2', clock_s: 95,
+    hub_lights: { blue: true, red: false }, inside_blue_zone: true, velocity_mps: [3, 0] }),
+  triggerControl({ vx: 3 }));
+  assert.equal(leaving.gamepad.score, false);
+  const far = trigger.apply(robotAt(3.0, 1.5), triggerInput({}), triggerControl());
+  assert.equal(far.gamepad.score, false);
+  const auto = trigger.apply(robotAt(-6.2, 1.5), triggerInput({ phase: 'auto', clock_s: 10,
+    hub_lights: { blue: true, red: true }, inside_blue_zone: true }), triggerControl());
+  assert.equal(auto.gamepad.score, false);
+});
+
+test('always_shoot never drops a shot or pass a plan asked for', () => {
+  const asked = new ShotTrigger().apply(robotAt(3.0, 1.5), triggerInput({}), triggerControl({ pass: true }));
+  assert.equal(asked.executed.pass, true, 'the plan\'s own pass stands, even where the trigger would not add one');
+  assert.deepEqual(asked.reasons, []);
 });
 
 test('the same policy moves laterally and turns from different field starts', () => {

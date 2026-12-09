@@ -34,6 +34,103 @@ export function blueBumperEdge(yaw) {
   return Field.allianceLineX(BLUE) + reach;
 }
 
+// FRSim's 4414 only shoots once its trigger has been held about 1.2 s, and spins down within about a
+// second of release. In 8 live replays it fired in 16% of frames during a press's first second and in
+// 81-88% from 1.5 s on; 38% of the controller's presses were shorter than a second, so their FUEL never
+// left (the "brownout" look). The expert holds the trigger nearly all match: it fired in 74% of shift 1,
+// 50% of shift 3 and every keyframe of shifts 2 and 4, against our 11-26% in shift 3.
+export const SPIN_UP_S = 1.2;
+// The clock reading at which the blue HUB lights again after each dark shift.
+const DARK_SHIFT_ENDS = { shift1: 105, shift3: 55 };
+// Plans that are bringing a load home for the next lit window: passing it away would undo them.
+const KEEP_LOAD_PLANS = new Set(['return_with_reserve', 'hold_reserve', 'pack_hopper', 'finish_packing_at_home',
+  'full_return', 'play_return', 'auto_return_over_bump']);
+// Past this field x a pass flies over the middle of the red half (and near the red HUB).
+const FAR_PASS_X = 2.4;
+// The dark-shift load estimate: a TELEOP trip gains a median 6.5 FUEL per second of intake (12 replays),
+// and the live hopper holds about 110. Passing starts once the robot carries PASS_START_FUEL and stops
+// below PASS_STOP_FUEL. Passing from the first second instead sent home FUEL the robot would have carried
+// into the lit window: in the simulator it came home with half the load and scored 606 against 633.
+const TRIP_FUEL_PER_S = 6.5;
+const HOPPER_FUEL = 110;
+const PASS_START_FUEL = 45;
+const PASS_STOP_FUEL = 12;
+// Lead for the arriving pre-spin: a little under the spin-up, so no FUEL leaves before the line.
+const ARRIVING_LEAD_S = .9;
+
+/** Seconds until the blue HUB lights again during a dark shift, or Infinity. */
+export function secondsToLit(input) {
+  if (!Object.hasOwn(DARK_SHIFT_ENDS, input.phase) || input.hub_lights?.blue !== false
+      || !Number.isFinite(input.clock_s)) return Infinity;
+  return input.clock_s - DARK_SHIFT_ENDS[input.phase] - (input.clock_age_s ?? 0);
+}
+
+/**
+ * The last stage before the gamepad: keeps the score trigger held while a shot can't be wasted, so the
+ * shooter stays spun up. It only adds holds; a shot or pass a plan asked for is never dropped.
+ *   hold     inside the zone while the blue HUB is lit, driving or not
+ *   pass     outside the zone in a dark shift, once the robot carries a load (PASS_START_FUEL, by intake
+ *            time or the bounded reading) and until passUntil seconds before the HUB lights: the load
+ *            flies home and the intake keeps collecting, where live the robot carried a full hopper for
+ *            63-89% of shift 3 without shooting. A light hopper also fits under the TRENCH arm.
+ *   prespin  (prespin > 0) inside the zone in the last prespin seconds before the HUB lights, and
+ *            arriving home in a lit window, so the first FUEL leaves as the window opens. The simulator's
+ *            shooter spins up in half FRSim's time, so there these shots left early and it lost 9-20
+ *            FUEL; whether FRSim's slower spin-up makes them pay is for live matches to show.
+ * It releases under a TRENCH arm, while leaving the zone, past FAR_PASS_X and in AUTO.
+ */
+export class ShotTrigger {
+  constructor({ passUntil = 5.0, prespin = 0 } = {}) {
+    this.passUntil = passUntil;
+    this.prespin = prespin;
+    this.unloading = false;
+    this.counts = { hold: 0, pass: 0, prespin: 0 };
+  }
+
+  apply(robot, input, control) {
+    const executed = control?.executed;
+    if (!executed || !/^(transition|shift[1-4]|endgame)$/.test(input.phase ?? '')) return control;
+    const { x, z } = robot.pos;
+    if (!Number.isFinite(x) || !Number.isFinite(z)) return control;
+    const load = Math.max(Number.isFinite(input.trip_intake_s) ? input.trip_intake_s * TRIP_FUEL_PER_S : 0,
+      Number.isFinite(input.bounded_fill) ? input.bounded_fill * HOPPER_FUEL : 0);
+    this.unloading = this.unloading ? load > PASS_STOP_FUEL : load >= PASS_START_FUEL;
+    if (executed.shoot || executed.pass) return control;
+    const velocity = input.velocity_mps ?? [0, 0];
+    const inside = input.inside_blue_zone === true;
+    const lit = input.hub_lights?.blue === true;
+    const toLit = secondsToLit(input);
+    const dark = Number.isFinite(toLit);
+    const edge = blueBumperEdge(input.yaw_rad);
+    const outward = Math.max(velocity[0], executed.vx);
+    const leaving = inside && outward > .45 && x + .26 * outward > edge - .10;
+    const inward = Math.min(velocity[0], executed.vx);
+    const arriving = !inside && inward < -.5 && x + ARRIVING_LEAD_S * inward < edge - .25;
+    const turning = Math.abs(executed.omega ?? 0) > 4.0 || Math.abs(input.omega_rad_s ?? 0) > 4.5;
+    const crossingMiddle = Math.abs(z) < .35 && z * (z + .4 * velocity[1]) <= 0;
+    const keepLoad = KEEP_LOAD_PLANS.has(control.solo_plan?.kind);
+    let reason = null;
+    if (underTrench(x, z, .30) || leaving || x > FAR_PASS_X) {
+      reason = null;
+    } else if (inside && lit) {
+      reason = 'hold';
+    } else if (this.prespin > 0 && ((inside && toLit <= this.prespin) || (arriving && lit))) {
+      reason = 'prespin';
+    } else if (!inside && dark && this.unloading && toLit > this.passUntil && !keepLoad && !turning
+        && !crossingMiddle && x > edge + .15) {
+      reason = 'pass';
+    }
+    if (!reason) return control;
+    this.counts[reason]++;
+    if (inside) executed.shoot = true;
+    else executed.pass = true;
+    if (control.gamepad) control.gamepad.score = true;
+    if (Array.isArray(control.keys) && !control.keys.includes('space')) control.keys.push('space');
+    control.reasons = [...(control.reasons ?? []), `trigger_${reason}`];
+    return control;
+  }
+}
+
 export function feedLane(x, z) {
   // Short or misaligned passes near the center can drop into the HUB.
   if (Math.abs(z) < 1.12) return false;

@@ -2,11 +2,33 @@
   "about": "Challengers the trainer tries before random mutations, in order. Each is a set of frsim-params.mjs overrides on the current code. Add your own ideas here.",
   "seeds": [
     {
-      "name": "full-return-batch3",
+      "name": "field-play-always-shoot",
       "params": {
+        "always_shoot": true,
+        "field_play": true,
+        "play_chain": true,
+        "play_margin": 3,
+        "play_trip_min_fuel": 7,
+        "smooth_crossings": true
+      },
+      "why": "Leaves the route for the biggest piles it sees in lit windows (field play, with chained passes through big piles), and keeps the score trigger held: inside the zone whenever the HUB is lit, and passing a load home in dark shifts. FRSim's shooter fires only after ~1.2 s held; 38% of presses were shorter (batch 4 replays). field-play-eager-smooth scored 575, 567 and 657 in batch 4 (two weren't counted). Simulator 609 against 594 without the trigger."
+    },
+    {
+      "name": "always-shoot",
+      "params": {
+        "always_shoot": true,
         "full_return": true
       },
-      "why": "The champion's settings on the code with the third batch's fixes: the AUTO opening and full_return no longer turn home on the hopper reading's jump in the centre pile (AUTO came home with ~40 FUEL instead of ~100), and 2 s of intake on a trip keeps the TRENCH shut until a volley empties the robot (loaded robots hit the arm ~60 times in 12 replays). Simulator 633, same as before; it can't test the AUTO opening."
+      "why": "The champion's settings with the trigger held while a shot can't be wasted, and the TRENCH-lane push repeated in dark shifts. In batch 4 the robot carried a full hopper without shooting for 63-89% of shift 3, and fired 16% of the first second of each press. Simulator 650 against 638 over 16 paired seeds; it can't show the spin-up gain."
+    },
+    {
+      "name": "always-shoot-prespin",
+      "params": {
+        "always_shoot": true,
+        "full_return": true,
+        "prespin_s": 2.2
+      },
+      "why": "As always-shoot, with the trigger down 2.2 s before the HUB lights (spin-up plus most of a shot's flight), so the first FUEL arrives as the window opens. The simulator's shooter spins up in half the time and lost 20 FUEL with it; only live matches can say."
     },
     {
       "name": "field-play-eager-smooth",

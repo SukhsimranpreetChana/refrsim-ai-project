@@ -101,6 +101,14 @@ export const PARAMS = {
     help: 'After a pass through a pile, make another pass (the same pile from another side, or the next pile) while the hopper has room and there is time to get home, and weigh longer passes through big piles. Off: every trip is one pass, then home.' },
   play_chain_intake_s: { default: 11, min: 4, max: 16, kind: 'float', requires: 'play_chain',
     help: 'Seconds of intake on a trip after which the hopper counts as full whatever it reads. 12 live replays: median 70 FUEL aboard after 11 s, 90th percentile 100.' },
+
+  // The score trigger (ShotTrigger in frsim-controls.mjs).
+  always_shoot: { default: false, kind: 'bool',
+    help: 'Keep the score trigger held while a shot cannot be wasted: inside the zone whenever the HUB is lit, and passing a load home from outside the zone in dark shifts. FRSim\'s 4414 needs ~1.2 s held before it fires.' },
+  pass_until_s: { default: 5.0, min: 2.0, max: 12.0, kind: 'float', requires: 'always_shoot',
+    help: 'Seconds before the HUB lights when dark-shift passing stops, so the robot brings a load home. The expert stopped 4-5 s before.' },
+  prespin_s: { default: 0, min: 0, max: 3.0, kind: 'float', requires: 'always_shoot',
+    help: 'Seconds before the HUB lights when the trigger goes down inside the zone (also arriving home in a lit window); 0 is off. Spin-up (~1.2 s) plus most of a shot\'s flight is ~2.2 s live, but the simulator lost 9-20 FUEL with it.' },
 };
 
 export function defaultParams() {

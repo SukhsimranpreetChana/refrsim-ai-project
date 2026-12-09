@@ -85,6 +85,11 @@ export class LiveCycles {
     // Dark-shift pile thresholds; the defaults are the values the 549-point controller used.
     this.pile = { seek: params?.pile_seek ?? false, minFuel: params?.pile_min_fuel ?? 28,
       margin: params?.pile_margin ?? 17 };
+    // With always_shoot the hopper stays light in dark shifts, so the TRENCH-lane push can run again
+    // after each one ends, for smaller piles. The expert pushed most of its carpet FUEL home that way,
+    // intake first with under 20 FUEL aboard; ours pushed by accident while carrying 60 or more.
+    this.repeatPush = params?.always_shoot ?? false;
+    this.pushAgainAt = -Infinity;
     this.fuel = new FuelMap();
     this.volley = null;
     this.pickup = null;
@@ -350,13 +355,15 @@ export class LiveCycles {
     if (this.push && (now > this.push.until
         || (this.push.crossing && (x < line - .56 || Math.abs(z - this.push.home.z) > .27)))) {
       this.push = null;
+      this.pushAgainAt = now + 3.0;
     }
-    if (!this.push && this.pushedPhase !== input.phase && seconds >= 8.0 && x > fieldSide - .32 && x < .25
+    const pushAgain = this.pushedPhase !== input.phase || (this.repeatPush && now >= this.pushAgainAt);
+    if (!this.push && pushAgain && seconds >= 8.0 && x > fieldSide - .32 && x < .25
         && Number.isFinite(input.yaw_rad)) {
       let best = null;
       for (const lane of [trenchLane, -trenchLane]) {
         const pile = input.fuel.filter(([bx, bz]) => bx >= trenchEnd - .08 && bx <= trenchEnd + 1.75 && Math.abs(bz - lane) < .37);
-        if (pile.length < 16) continue;
+        if (pile.length < (this.repeatPush ? 12 : 16)) continue;
         const stage = { x: Math.max(...pile.map(([bx]) => bx)) + .62, z: lane };
         const home = { x: line - .70, z: lane };
         const run = nav.distance(x, z, stage.x, stage.z);

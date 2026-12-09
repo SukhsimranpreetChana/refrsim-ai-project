@@ -284,8 +284,10 @@ class LiveHud:
             self.job = None
         if self.job is None and timestamp - self.job_time >= .26:
             due = timestamp - self.requested_scores >= (.30 if ending else .94)
-            # Alternate: a score read never delays the next clock read by more than one job.
-            self.job_scores_only = self.last_scores_only = due and not self.last_scores_only
+            # Alternate: a score read never delays the next clock read by more than one job. Once the
+            # match has ended only the scores matter: alternating there left 12 of 20 final scores
+            # unconfirmed when the HUD went (Dec 8), and the trainer couldn't count those matches.
+            self.job_scores_only = self.last_scores_only = bool(ending) or (due and not self.last_scores_only)
             if self.job_scores_only:
                 self.requested_scores = timestamp
             self.job_time = timestamp

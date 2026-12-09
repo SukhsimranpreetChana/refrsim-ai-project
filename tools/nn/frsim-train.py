@@ -203,7 +203,8 @@ def param_periods(name):
 
 def period_gaps(rows, cid, kind):
     """Points per period the candidate falls short of the 1,000-point plan, averaged over its matches."""
-    seen = [r['fuel_by_period'] for r in rows if r['candidate']['id'] == cid and r['kind'] == kind
+    ids = as_ids(cid)
+    seen = [r['fuel_by_period'] for r in rows if r['candidate']['id'] in ids and r['kind'] == kind
             and r.get('valid') and r.get('fuel_by_period')]
     if not seen:
         return {}
@@ -264,9 +265,40 @@ def _mutate_once(params, schema, sigma, rng, changes, weights=None):
 
 # ---------------------------------------------------------------- statistics and promotion
 
+def as_ids(cid):
+    return set(cid) if isinstance(cid, (set, frozenset, list, tuple)) else {cid}
+
+
 def scores_for(rows, cid, kind, limit=None):
-    values = [r['score'] for r in rows if r['candidate']['id'] == cid and r['kind'] == kind and r.get('valid')]
+    """Counted scores of one candidate id, or of a set of ids that ran the same code."""
+    ids = as_ids(cid)
+    values = [r['score'] for r in rows if r['candidate']['id'] in ids and r['kind'] == kind and r.get('valid')]
     return values[-limit:] if limit else values
+
+
+def champion_ids(champion):
+    """The champion's id, and the id of the challenger it was promoted from when that ran the same code.
+
+    A promoted challenger's matches measured the champion's code, so they count for it: otherwise every
+    promotion restarted the champion's record at zero."""
+    ids = {champion_candidate(champion)['id']}
+    alias = (champion.get('promoted') or {}).get('candidate_id')
+    if alias:
+        ids.add(alias)
+    return ids
+
+
+def measured_commit(rows, candidate):
+    """The commit a working-tree challenger's counted matches all ran on, when they agree and were clean.
+
+    The trainer used to pin a promoted challenger to HEAD, and refused when the code had changed since. So a
+    challenger that won had to be promoted before anything new was committed."""
+    codes = [r.get('code') or {} for r in rows if r['candidate']['id'] == candidate['id'] and r.get('valid')]
+    commits = {code.get('commit') for code in codes}
+    if not codes or len(commits) != 1 or any(code.get('dirty') for code in codes):
+        return None
+    commit = commits.pop()
+    return commit if commit and commit != 'WORKTREE' else None
 
 
 def summary(values):
@@ -319,15 +351,41 @@ class Scheduler:
         return champion_candidate(self.champion)
 
     def champion_scores(self, rows):
-        return scores_for(rows, self.champ()['id'], self.kind, limit=12)
+        return scores_for(rows, champion_ids(self.champion), self.kind, limit=12)
+
+    def pending_promotion(self, rows):
+        """A challenger whose race a later champion match decided.
+
+        Races were only judged right after the challenger's own match. When the champion's next match
+        dropped its average, a challenger that now qualified was skipped as decided, and never promoted
+        (full-return-batch3: 574 over 4 matches against 522, Dec 8)."""
+        if self.kind != 'live':
+            return None
+        skip = champion_ids(self.champion) | set(self.state['rejected'])
+        latest = {}
+        for row in rows:
+            if row['kind'] == self.kind and row['candidate']['id'] not in skip:
+                latest[row['candidate']['id']] = row['candidate']
+        champion = self.champion_scores(rows)
+        best = None
+        for cid, cand in latest.items():
+            scores = scores_for(rows, cid, self.kind)
+            if cand['commit'] == 'WORKTREE' and measured_commit(rows, cand) is None:
+                continue
+            if verdict(scores, champion, confirm=self.confirm, margin=self.margin) == 'promote':
+                if best is None or statistics.fmean(scores) > best[0]:
+                    best = (statistics.fmean(scores), cand)
+        return best[1] if best else None
 
     def queue(self, rows, skip=None, race=True):
         """Curated seeds first, then mutations of the champion."""
         rejected = set(self.state['rejected'])
         champ = self.champ()
 
+        champ_ids = champion_ids(self.champion)
+
         def usable(cand):
-            return (cand['id'] not in rejected and cand['id'] != champ['id'] and not (skip and skip(cand))
+            return (cand['id'] not in rejected and cand['id'] not in champ_ids and not (skip and skip(cand))
                     and (not self.sim_filter or self.sim_filter(cand)))
 
         def open_race(cand):
@@ -364,7 +422,7 @@ class Scheduler:
         return self.queue(rows)
 
     def judge(self, rows, candidate):
-        if candidate['id'] == self.champ()['id']:
+        if candidate['id'] in champion_ids(self.champion):
             return 'champion'
         result = verdict(scores_for(rows, candidate['id'], self.kind), self.champion_scores(rows),
                          confirm=self.confirm, margin=self.margin)
@@ -379,20 +437,22 @@ class Scheduler:
 
 def promote(champion, candidate, rows, kind):
     info = worktree_info()
-    if candidate['commit'] == 'WORKTREE' and info['dirty']:
+    measured = measured_commit(rows, candidate) if candidate['commit'] == 'WORKTREE' else None
+    if candidate['commit'] == 'WORKTREE' and measured is None and info['dirty']:
         print('This challenger ran on uncommitted code. Commit js/ and tools/nn, then run '
               f'`python tools/nn/frsim-train.py promote {candidate["id"]}` to pin it.', file=sys.stderr)
         return champion, False
-    if candidate['commit'] == 'WORKTREE' and candidate_id(candidate) != candidate['id']:
+    if candidate['commit'] == 'WORKTREE' and measured is None and candidate_id(candidate) != candidate['id']:
         print(f'The controller code changed since {candidate["name"]} ({candidate["id"]}) was measured, so HEAD is '
               'not the code that won. Restore that code or test the new code as a fresh challenger.',
               file=sys.stderr)
         return champion, False
-    commit = info['commit'] if candidate['commit'] == 'WORKTREE' else candidate['commit']
+    commit = measured or (info['commit'] if candidate['commit'] == 'WORKTREE' else candidate['commit'])
     stats = summary(scores_for(rows, candidate['id'], kind))
     updated = {**champion, 'name': candidate['name'], 'commit': commit, 'params': candidate['params'],
                'params_supported': True,
                'promoted': {'at': datetime.now().isoformat(timespec='seconds'), 'by': kind, 'stats': stats,
+                            'candidate_id': candidate['id'],
                             'from': {'name': champion['name'], 'commit': champion['commit'],
                                      'params': champion.get('params', {})}},
                'history': [*champion.get('history', []), {'name': champion['name'], 'commit': champion['commit'],
@@ -667,6 +727,11 @@ def cmd_live(args):
           'Focus FRSim and hold F8 once to arm, then start the match. Later matches restart with R.\n'
           'Leave the PC alone while it plays; press F8 to stop.', file=sys.stderr, flush=True)
     window, reference, focus_retry = None, None, False
+    pending = sched.pending_promotion(read_history())
+    if pending:
+        champion, done = promote(champion, pending, read_history(), 'live')
+        if done:
+            sched.champion = champion
     played = 0
     while played < args.matches:
         rows = read_history()
@@ -702,8 +767,9 @@ def cmd_live(args):
         champ_stats = summary(sched.champion_scores(rows))
         print(f'  -> {row["score"]} ({row["score_source"]}, {row["reason"]}); champion {champ_stats}; '
               f'verdict: {result}', file=sys.stderr, flush=True)
-        if result == 'promote':
-            champion, done = promote(champion, candidate, rows, 'live')
+        promotable = candidate if result == 'promote' else sched.pending_promotion(rows)
+        if promotable:
+            champion, done = promote(champion, promotable, rows, 'live')
             if done:
                 sched.champion = champion
     print_status()
@@ -838,9 +904,10 @@ def print_status():
     champion = load_json(CHAMPION_FILE, None)
     rows = read_history()
     champ = champion_candidate(champion)
+    champ_ids = champion_ids(champion)
     print(f'Champion: {champion["name"]}  commit {champion["commit"][:10]}  params {champ["params"] or "{}"}')
     for kind in ('live', 'sim'):
-        stats = summary(scores_for(rows, champ['id'], kind))
+        stats = summary(scores_for(rows, champ_ids, kind))
         evidence = champion.get('evidence', {}).get(kind) if kind == 'live' else None
         line = f'  {kind:4s} trainer matches: {stats}'
         if evidence:
@@ -858,11 +925,11 @@ def print_status():
             print(f'  top {kind} candidates (mean, matches):')
             for mean, n, cid in ranked:
                 cand = names[cid]
-                marker = ' <- champion' if cid == champ['id'] else ''
+                marker = ' <- champion' if cid in champ_ids else ''
                 if not marker and cand.get('commit') == 'WORKTREE' and candidate_id(cand) != cid:
                     marker = ' (older code)'
                 print(f'    {mean:6.0f}  n={n}  {cid}  {cand["name"]} {cand["params"] or "{}"}{marker}')
-    gaps = period_gaps(rows, champ['id'], 'live')
+    gaps = period_gaps(rows, champ_ids, 'live')
     if gaps:
         worst = sorted(gaps.items(), key=lambda item: -item[1])[:3]
         print('  mutations aim at the champion\'s weakest periods: '
