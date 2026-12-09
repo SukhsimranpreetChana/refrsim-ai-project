@@ -91,11 +91,17 @@ async function main() {
     'expert-route': { type: 'string' },
     params: { type: 'string' },
     fps: { type: 'string', default: '6' },
+    // FUEL's speed across the carpet as it leaves the HUB (js/fuel.js hubExitScale). 0.6 matches FRSim
+    // REBUILT, whose FUEL come to rest 2.4 m past the HUB's centre (median of 1,185 in the expert replay,
+    // tools/nn/frsim_replay_fuel.py); this game's own HUB (1) rolls them to 4.1 m
+    'hub-exit-scale': { type: 'string', default: '0.6' },
   } });
   const seed = Number(args.seed), pose = args.pose?.split(',').map(Number);
   const headingBudget = Number(args['heading-budget'] ?? DEFAULT_HEADING_BUDGET);
   const idleCost = Number(args['active-idle-cost']);
   const fps = Number(args.fps);
+  const hubExitScale = Number(args['hub-exit-scale']);
+  if (!(hubExitScale > 0 && hubExitScale <= 1.5)) throw new Error('Expected --hub-exit-scale from 0 to 1.5');
   if (!Number.isInteger(seed) || (pose && (pose.length !== 3 || !pose.every(Number.isFinite)))) {
     throw new Error('Expected integer --seed and optional --pose X,Z,YAW');
   }
@@ -155,6 +161,7 @@ async function main() {
   let distance = 0, stopped = 0, loadedTrench = 0;
   let priorPose = null;
   let priorObservation = null;
+  let tracedPhase = null, tracedHalf = null;
   let coach;
   let playerPose = expert ? expertPose(0, route) : null;
   if (pose) {
@@ -168,6 +175,7 @@ async function main() {
   {
     seed,
     configure(game) {
+      game.fuel.hubExitScale = hubExitScale;
       if (args.benchmark) {
         const match = game.match;
         const entered = match.fuelEnteredHub.bind(match);
@@ -241,7 +249,24 @@ async function main() {
             plan: plan && { kind: plan.kind, x: plan.target?.x && +plan.target.x.toFixed(2),
               z: plan.target?.z && +plan.target.z.toFixed(2), fuel: plan.expected_fuel ?? null, reason: plan.reason ?? null },
             near: plan?.target ? state.fuel.filter(([fx, fz]) => Math.hypot(fx - plan.target.x, fz - plan.target.z) < 1.2)
-              .map(([fx, fz]) => [+fx.toFixed(2), +fz.toFixed(2)]).slice(0, 12) : undefined }) + '\n');
+              .map(([fx, fz]) => [+fx.toFixed(2), +fz.toFixed(2)]).slice(0, 12) : undefined,
+            // (what the camera saw, and the FUEL really on the carpet, for comparing with live logs)
+            seen: state.fuel.length, near1: state.fuel.filter(([fx, fz]) => Math.hypot(fx - robot.pos.x, fz - robot.pos.z) < 1).length,
+            true1: game.fuel.balls.filter(b => b.state === 'field' && b.pos.y < .25 && Math.hypot(b.pos.x - robot.pos.x, b.pos.z - robot.pos.z) < 1).length,
+            carpet: game.fuel.balls.filter(b => b.state === 'field' && b.pos.y < .25 && Math.abs(b.pos.x) < 4.2).length,
+            intaked: robot.stats.intaked, speed: +Math.hypot(robot.vel.x, robot.vel.z).toFixed(2),
+            shoot: Boolean(controls.executed?.shoot || controls.executed?.pass), yaw: +robot.yaw.toFixed(2),
+            // (at each phase's first step, every FUEL on the carpet, and what the camera saw)
+            balls: state.phase === tracedPhase ? undefined : game.fuel.balls.filter(b => b.state === 'field' && b.pos.y < .25)
+              .map(b => [+b.pos.x.toFixed(2), +b.pos.z.toFixed(2)]),
+            seen_balls: state.phase === tracedPhase ? undefined : state.fuel.map(([fx, fz]) => [+fx.toFixed(2), +fz.toFixed(2)]),
+            // (FRSIM_TRACE_BALLS=1: every FUEL each half second, in ball order, null when off the FIELD or held,
+            // to follow single FUEL out of the HUB as tools/nn/frsim_replay_fuel.py does for FRSim replays)
+            all: process.env.FRSIM_TRACE_BALLS && Math.floor(state.capture_s * 2) !== tracedHalf
+              ? game.fuel.balls.map(b => b.state === 'field' ? [+b.pos.x.toFixed(2), +b.pos.y.toFixed(2), +b.pos.z.toFixed(2)] : null)
+              : undefined }) + '\n');
+          tracedPhase = state.phase;
+          tracedHalf = Math.floor(state.capture_s * 2);
         }
         if (coach) {
           const robot = game.robot, command = robot.cmd, passTarget = robot.passTarget;

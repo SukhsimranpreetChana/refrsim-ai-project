@@ -189,6 +189,8 @@ LIT_PERIODS = ('shift2', 'shift4', 'endgame')
 
 def param_periods(name):
     """The match periods a setting mostly changes, so mutations can aim where points are lost."""
+    if name.startswith('play_auto'):
+        return ('auto', 'transition')
     if name in ('field_play', 'zone_sweep', 'full_return') or name.startswith(('play_', 'zone_', 'full_')):
         return LIT_PERIODS
     if name.startswith('recirc') or name == 'settle_min_fill':

@@ -58,6 +58,7 @@ The live driver replays a 1,251-FUEL expert route by match time. At 70 s it driv
 | `field_play` | The decision-led driver for lit windows. Every 0.3 s it compares what the camera sees with what the route is about to do, and takes over only when it clearly does better. It sweeps a pile holding more FUEL than the route will pass in the next 4 s, travels to the best pile between the alliance line and 2 m past the centre line when the hopper is empty and the route has nothing ahead (if it can get back and shoot before the window closes), brings a full hopper home from a trip, and empties the hopper before the route sets off. AUTO, the transition and the dark shifts stay on the route. | `play_margin` 6, `play_horizon_s` 4, `play_min_fuel` 6, `play_trip_min_fuel` 10, `play_reach_m` 4, `play_sweep_speed` 1.0, `play_trip_fill` 0.2, `play_full_fill` 0.75, `play_handback_s` 2, `play_trip_far_x` 2.0, `play_trip_sweep_m` 1.8 |
 | `zone_sweep` | During a lit window inside the alliance zone, it sweeps the biggest pile within reach if the route won't pass it in the next few seconds. It chains sweeps to clear one side of the zone and keeps shooting while it drives. It only leaves the route if it can be back before the route heads out. | `zone_min_fuel` 8, `zone_margin` 6, `zone_reach_m` 3.2, `zone_speed` 0.9, `zone_horizon_s` 4, `zone_hold` |
 | `smooth_crossings` | Whatever made the command, if it pushes into a BUMP or TRENCH without moving for 0.7 s, the robot backs off for 0.5 s, squares up and drives at it again; every second try it turns round first. Within 1.1 m of a TRENCH it slides onto the lane centre and squares up, slowing only while its front bumper is still short of the opening. | none |
+| `play_auto` (needs `field_play`) | In AUTO, a robot past the alliance line turns for home once the AUTO time left only just covers the trip back plus `play_auto_margin_s`, and comes home to where the route starts the transition. In the last 4 s of AUTO a robot at home stays and shoots rather than following the route back out. AUTO ends with a ~3 s pause in which no robot moves, so a robot still out then loses 4 to 7 s of the transition. | `play_auto_margin_s` 0.8 |
 | `full_return` | When the hopper is full during a lit window outside the zone, it comes home early, empties the hopper, then rejoins the route. It skips this if the route is already heading home or the window will close first. | `full_fill` 0.82 |
 
 Two things the first live `full_return` match (398) taught, now built into every decision:
@@ -84,7 +85,7 @@ The simulator feeds FUEL where the expert's FUEL was, so the route already sweep
 
 An earlier version of `field_play` ignored the route in lit windows entirely. It scored 423 in the simulator. The route's End Game trips to the middle of the field collect 50–75 FUEL each, and its shift 2 laps of the zone walls sweep the stockpile it built in shift 1. Field play now leaves both to the route.
 
-To see what a controller does step by step in the simulator, set `FRSIM_TRACE` to a file path. The benchmark then writes one JSON line per decision: time, phase, position, cargo, the decision and its target.
+To see what a controller does step by step in the simulator, set `FRSIM_TRACE` to a file path. The benchmark then writes one JSON line per decision: time, phase, position, cargo, the decision and its target. Add `FRSIM_TRACE_BALLS=1` to include every FUEL's position each half second, for [frsim_replay_fuel.py](frsim_replay_fuel.py).
 
 ## Where the next 450 points are
 
@@ -121,6 +122,30 @@ The logs showed where the points went, and each cause now has a fix:
 - **Missing period breakdowns.** Most matches never showed the results screen's breakdown. The trainer now falls back to the HUD score changes in the match log, and `revalidate` fills in older rows.
 
 On the simulator's 8 paired seeds, the champion's settings score 599 on today's code and 619 with `smooth_crossings` (614 for the champion's own commit). The seeds vary by about ±50, so live matches decide.
+
+## Calibrating the simulator against FRSim (2026-12-08)
+
+The second 20-match batch averaged 509 over 18 valid matches, and `full-return` was promoted. Over all 64 live matches every candidate averages 503–554. The simulator overrated End Game: a live End Game trip is followed by a median of 13 points, against 53 in the simulator.
+
+An FRSim replay stores every FUEL's position about every 1.3 s, so the expert replay is ground truth. [frsim_replay_fuel.py](frsim_replay_fuel.py) reads it. Given simulator traces written with `FRSIM_TRACE_BALLS=1`, it prints the same numbers for them.
+
+| Measured | FRSim (expert replay) | Simulator |
+|---|---|---|
+| Where FUEL out of the HUB comes to rest, past its centre (median) | 2.4 m | 4.2 m before, 2.3 m now |
+| Rolling deceleration on the carpet | about 0.24 m/s² | about 0.33 m/s² |
+| Shots that score | 87–96% at every distance | similar |
+| Hopper | holds 115 (carried up to 110) | 88 |
+
+The HUB was the one big physics difference. The simulator's HUB rolled scored FUEL twice as far, out past the centre line where the End Game route sweeps. In FRSim it piles up just past the alliance line. The benchmark now slows FUEL as it leaves the HUB: `--hub-exit-scale` in `frsim-transfer.mjs` defaults to 0.6, and 1 gives the game's own HUB. The game itself is unchanged. On the 8 paired seeds the champion's settings now score 631 (651 before): AUTO 71, transition 59, shift 2 164, shift 4 142, End Game 178.
+
+Shifts 2 and 4 are now within about 13 points of live (177 and 135). End Game is still 86 above live (92), but that gap isn't physics: the expert scores 303 in End Game in the same FRSim. The live driver loses its points in two ways the logs show but can't explain:
+
+- **Dead volleys.** In an average live match the robot spends 11.6 s (4 s of it in End Game) shooting inside the zone with FUEL aboard while the score doesn't move. Once it moves, it scores 8 or more points from the same load. These happen anywhere in the zone, at any heading, with the intake on or off.
+- **Short End Game trips.** When the route turns back on the first trip, the live robot has reached x −0.2. The route reaches +1.3 and the simulator +1.5.
+
+FRSim's 4414 holds 115 FUEL against 88 in the simulator's physical hopper, so the simulator undercounts big loads. That is left as it is.
+
+Replays of our own live matches would settle both, because a replay records the true hopper count and robot pose. They would show whether a dead volley has FUEL aboard, and how much each trip collects.
 
 ## Before the first run
 
@@ -263,5 +288,5 @@ node --import ./tools/node-env.mjs --test tools/nn/*.test.mjs
 ```
 
 ```powershell
-cd tools/nn; python -m unittest test_frsim_vision test_frsim_gamepad test_frsim_train test_frsim_hud_score test_frsim_play_again
+cd tools/nn; python -m unittest test_frsim_vision test_frsim_gamepad test_frsim_train test_frsim_hud_score test_frsim_play_again test_frsim_replay_fuel
 ```

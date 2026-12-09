@@ -12,6 +12,17 @@
       "why": "The champion's settings with smoother crossings. In the 20-match batch the robot pushed at a BUMP edge for up to 5 s and backed out of off-centre TRENCH entries 87 times; this backs off and retries square, and lines up on the TRENCH lane before the opening. Simulator 615 vs 608 over 8 paired seeds."
     },
     {
+      "name": "field-play-eager-smooth-auto",
+      "params": {
+        "field_play": true,
+        "play_margin": 3,
+        "play_trip_min_fuel": 7,
+        "smooth_crossings": true,
+        "play_auto": true
+      },
+      "why": "AUTO's second trip turns for home while the time left still covers the trip back, so the robot is at the shooting spot when the transition opens instead of frozen past the line (live, often on a BUMP) for the post-AUTO pause. Once home in AUTO's last 4 s it stays and shoots. Simulator 644 vs 619 for field-play-eager-smooth over 8 paired seeds, 7 of 8 better."
+    },
+    {
       "name": "field-play",
       "params": {
         "field_play": true

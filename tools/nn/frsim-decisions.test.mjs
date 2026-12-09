@@ -217,6 +217,33 @@ test('no End Game trip that cannot get back before the buzzer, or with a loaded 
   assert.equal(play({ play_trip_min_fuel: 7 }).update(robotAt(-5.3, 1.5), endgame(0, 18, .6), fuel, home, parked), null);
 });
 
+// AUTO: the route's second trip is still out at the centre line as AUTO runs out.
+const autoFrame = (clock, x, z, extra = {}) => frame(0, { phase: 'auto', clock_s: clock, hub_lights: { blue: true, red: true },
+  inside_blue_zone: x < -4.3, position_x_m: x, position_z_m: z, hopper_fill: .6, observed_hopper_fill: .6, ...extra });
+const outThere = routeControl({ x: 1.0, z: -.5 }, 1, 0);
+
+test('in AUTO the robot turns for home while there is still time before the post-AUTO pause', () => {
+  // Live, AUTO often ended with the robot frozen on a BUMP with a full load, 4-7 s from its first shot.
+  const auto = play({ play_auto: true });
+  assert.equal(auto.update(robotAt(.5, -.6), autoFrame(8, .5, -.6), [], outThere), null, 'plenty of time: the route keeps collecting');
+  const plan = auto.update(robotAt(.5, -.6), autoFrame(2.6, .5, -.6), [], outThere);
+  assert.equal(plan?.kind, 'play_return');
+  assert.equal(plan.reason, 'auto_deadline');
+  assert.ok(plan.command.vx < 0 && plan.target.x < -4.24);
+});
+
+test('home in the last seconds of AUTO, the robot stays and shoots instead of following the route out', () => {
+  const auto = play({ play_auto: true });
+  const plan = auto.update(robotAt(-5.2, -1.5), autoFrame(2.0, -5.2, -1.5), [], outThere);
+  assert.equal(plan?.kind, 'play_volley');
+  assert.ok(plan.command.shoot && plan.command.vx === 0);
+  assert.equal(play({ play_auto: true }).update(robotAt(-5.2, -1.5), autoFrame(9, -5.2, -1.5), [], outThere), null);
+});
+
+test('without play_auto, field play leaves AUTO to the route', () => {
+  assert.equal(play().update(robotAt(.5, -.6), autoFrame(2.6, .5, -.6), [], outThere), null);
+});
+
 test('field play stays off in AUTO, the transition and dark shifts', () => {
   for (const extra of [{ phase: 'auto', clock_s: 10 }, { phase: 'transition', clock_s: 135 },
     { phase: 'shift3', clock_s: 70, hub_lights: { blue: false, red: true } }]) {

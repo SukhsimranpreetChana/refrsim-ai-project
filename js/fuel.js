@@ -28,6 +28,7 @@ export class FuelManager {
     this.balls = [];
     this.outQueue = [];
     this.chute = { blue: [], red: [] };
+    this.hubExitScale = 1; // (FUEL's speed across the carpet as it leaves a HUB, scaled: update)
 
     const geo = new THREE.SphereGeometry(R, 16, 12);
     // (its glossy skin, and the foam under it where it's worn through: fuelSkin.js)
@@ -349,6 +350,14 @@ export class FuelManager {
           b.hubFresh = true;
           b.col.setFriction(FUEL.friction);
           const v = b.body.linvel();
+          // (a calibration can slow it across the carpet as it leaves: hubExitScale, 1 here. The
+          // FRSim benchmark, tools/nn/frsim-transfer.mjs, matches FRSim REBUILT's HUB, whose FUEL
+          // come to rest about 2.4 m past the HUB's centre rather than 4.1 m)
+          if (this.hubExitScale !== 1) {
+            v.x *= this.hubExitScale;
+            v.z *= this.hubExitScale;
+            b.body.setLinvel(v, true);
+          }
           b.prevVel = { x: v.x, y: v.y, z: v.z };
         } else {
           b.body.wakeUp(); // never parked inside: the load keeps flowing out

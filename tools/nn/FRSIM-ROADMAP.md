@@ -74,6 +74,8 @@ Each option's value is the FUEL it's expected to score before the current or nex
 - [x] Record the period breakdown in every match. When the results screen is missed, the trainer bins the HUD score changes in the log instead: 19 of 19 valid matches in the 2026-12-08 batch.
 - [x] Run 20-match batches, with about 5 matches per candidate, so a 60-point difference shows up through the noise (first batch 2026-12-08, 19 of 20 unattended).
 - [x] Turn in place to find a tag when the pose is lost, instead of standing still (one match stood for 55 s).
+- [x] Calibrate the simulator's FUEL against the FRSim expert replay (2026-12-08). Its HUB rolled scored FUEL to 4.2 m past the centre against FRSim's 2.4 m. The benchmark now uses `--hub-exit-scale 0.6`, and the rest matched already. See the trainer guide's calibration section.
+- [ ] Save FRSim replays of a few live trainer matches. Their true hopper counts show why the robot spends 11.6 s a match shooting with FUEL aboard and scoring nothing, and why End Game trips come home with about 15 FUEL when the expert's bring 90–110.
 
 **Gate:** 20 matches in a row with no manual input, and a period breakdown in at least 90% of them.
 
@@ -90,7 +92,8 @@ Each option's value is the FUEL it's expected to score before the current or nex
 ### Phase 1b: smoother driving, then AUTO and transition
 
 - [x] Back off, square up and retry when a command pushes into a BUMP or TRENCH without moving. Line up on the TRENCH lane before the opening (`smooth_crossings`, seeded as `field-play-eager-smooth`). In the batch, pushes at a BUMP edge lasted up to 5 s and off-centre TRENCH entries caused 87 turn-backs.
-- [ ] Redesign AUTO and the transition in the simulator: search start lanes, first pile and return path for the most FUEL scored by the end of the transition, then confirm the best two or three openings live. AUTO is 54 against the human's 155. The second trip comes home late, and the robot sits frozen on a BUMP during the post-AUTO scoring pause.
+- [x] Bring AUTO's second trip home before the post-AUTO pause (`play_auto`, seeded as `field-play-eager-smooth-auto`). Simulator: 644 against 619, 7 of 8 seeds better; transition 67 → 72. Live, the batch's AUTO plus transition averaged 88 against the simulator's 134.
+- [ ] Redesign AUTO and the transition in the simulator: search start lanes, first pile and return path for the most FUEL scored by the end of the transition, then confirm the best two or three openings live. AUTO is 54 against the human's 155. Live AUTO opens with `LiveCycles.openingTrip` (diagonal, midfield sweep, return over a BUMP), but the simulator replays the route's opening instead, so the simulator has to reproduce the live opening before it can search openings. Two leads from the live logs: after the first return the route rejoins at x = −6.7 and drives back to x = −5.8 before shooting, and in the transition it overshoots to x = −6.1 and first scores 7 s in.
 
 **Gate:** no stall longer than 2 s in a 20-match batch, and AUTO plus transition at 120 or more.
 

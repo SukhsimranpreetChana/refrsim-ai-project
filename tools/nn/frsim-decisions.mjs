@@ -43,6 +43,9 @@ const FILL_WINDOW_S = .55;
 const TRIP_SWEEP_SPEED = 1.9;
 // Speeding up, slowing down and crossing a BUMP each way: in the simulator a 4 m trip leg took 2.2 s, not 1.3 s.
 const TRIP_CROSSING_S = .45;
+// In the last seconds of AUTO there is no time to go out and back before the post-AUTO pause.
+const AUTO_HOLD_S = 4.0;
+const AUTO_PAUSE_S = 3.2;
 const SHOT_RATE = 12;
 
 function steer(robot, target, speed, input, nav) {
@@ -123,7 +126,9 @@ export class FieldPlay {
   update(robot, input, fuel, left, route = null, timeline = null) {
     const p = this.params;
     const now = input.capture_s;
-    if (!p.field_play || left == null || !playPhases.has(input.phase)) return this.drop();
+    if (!p.field_play || left == null) return this.drop();
+    if (input.phase === 'auto') return p.play_auto ? this.autoDeadline(robot, input, left, route, timeline) : this.drop();
+    if (!playPhases.has(input.phase)) return this.drop();
     // Shift 4 runs straight into the lit End Game; every other lit window is followed by a dark one,
     // and the route needs the robot back in time to start its collection run.
     const darkNext = input.phase !== 'shift4' && input.phase !== 'endgame';
@@ -167,6 +172,41 @@ export class FieldPlay {
   drop() {
     this.task = null;
     return null;
+  }
+
+  /**
+   * AUTO ends with a ~3 s pause in which no robot moves. A robot still past the line then starts
+   * the transition 4-7 s from its first shot: live it was often frozen on a BUMP with a full load.
+   * Turn for home while the AUTO time left still covers the trip back, and once home in the last
+   * seconds, stay and shoot instead of following the route back out.
+   */
+  autoDeadline(robot, input, left, route, timeline) {
+    const { x, z } = robot.pos;
+    const inside = input.inside_blue_zone === true && x < line - .25;
+    const state = { left, inside };
+    if (this.task?.kind === 'return') {
+      const arrived = distance(robot.pos, this.task.target) < .45 || (inside && left <= AUTO_HOLD_S);
+      if (!(inside && x < line - .55 && arrived)) return this.drive(this.task, robot, input, state);
+      this.task = null;
+      this.autoReturned = true;
+    }
+    const routeOut = (route?.solo_plan?.target?.x ?? -Infinity) > line - .20;
+    if (inside) {
+      // Home for the end of AUTO: shoot from here rather than follow the route around the zone.
+      if (left > AUTO_HOLD_S || (!routeOut && !this.autoReturned)) return null;
+      this.task ??= { kind: 'volley', target: { ...robot.pos }, until: Infinity, reason: 'auto_deadline' };
+      return this.drive(this.task, robot, input, state);
+    }
+    if (this.task?.kind === 'volley') this.task = null;
+    if (x < line) return null;
+    // Come home to where the route starts the transition, so it shoots there instead of crossing the zone.
+    const after = Number.isFinite(timeline?.t) ? timeline.poseAt(timeline.t + left + AUTO_PAUSE_S) : null;
+    const spot = after && after.x < line - .55 ? { x: after.x, z: after.z } : homeSpot(robot);
+    const back = fieldNavigation(false).distance(x, z, spot.x, spot.z) / (.75 * this.speed) + TRIP_CROSSING_S;
+    if (!Number.isFinite(back) || left > back + this.params.play_auto_margin_s) return null;
+    this.task = { kind: 'return', target: spot, reason: 'auto_deadline' };
+    this.counts.return++;
+    return this.drive(this.task, robot, input, state);
   }
 
   finished(task, robot, input, state) {
