@@ -255,6 +255,50 @@ class LiveRouteTest(TestCase):
             self.assertEqual((late['phase'], late['clock_source'], late['clock_s']), ('endgame', 'tracked', 21))
             self.assertIsNone(between(114.6)['phase'], 'no fresh read for 5.6 s: the carry lapses')
 
+    def test_a_new_period_starts_with_the_clock_before_its_label_reads(self):
+        # Live, the label of a new period read a median 0.7 s late, the carried clock only ~0.2 s.
+        match = load_match()
+        pixels = bytes(3 * match.WIDTH * match.HEIGHT)
+        hud = match.LiveHud(Mock())
+
+        def capture(phase, clock, stamp):
+            hud.job = Future()
+            hud.job.set_result((phase, clock, {}))
+            hud.job_time = stamp
+            return hud.observe(pixels, stamp, False)
+
+        def between(stamp, ending=False):
+            hud.job = Future()
+            return hud.observe(pixels, stamp, ending)
+
+        with patch.object(match, 'badge_light', return_value=True):
+            capture('shift1', 106, 50.)
+            self.assertEqual(between(50.9)['phase'], 'shift1')
+            crossed = between(51.1)
+            self.assertEqual((crossed['phase'], crossed['clock_s'], crossed['clock_source']), ('shift2', 105, 'predicted'))
+            self.assertAlmostEqual(crossed['clock_age_s'], .1)
+            self.assertEqual(between(51.1, ending=True)['phase'], 'shift1', 'nothing is predicted once the match ends')
+            self.assertEqual(capture('shift2', 105, 51.3)['clock_source'], 'hud')
+
+        # The transition starts 3 s after AUTO's clock reaches 0, before its label reads.
+        hud = match.LiveHud(Mock())
+        with patch.object(match, 'badge_light', return_value=True):
+            capture('auto', 2, 100.)
+            capture('auto_scoring', None, 102.4)
+            self.assertEqual(between(103.5)['phase'], 'auto_scoring')
+            started = between(105.2)
+            self.assertEqual((started['phase'], started['clock_s'], started['clock_source']),
+                             ('transition', 140, 'predicted'))
+            self.assertAlmostEqual(started['clock_age_s'], .2)
+            self.assertEqual(between(106.4)['clock_s'], 139)
+            confirmed = capture('transition', 139, 106.6)
+            self.assertEqual((confirmed['phase'], confirmed['clock_source']), ('transition', 'hud'))
+        with patch.object(match, 'badge_light', return_value=None):
+            hud = match.LiveHud(Mock())
+            capture('auto', 2, 100.)
+            capture('auto_scoring', None, 102.4)
+            self.assertNotEqual(between(105.2)['phase'], 'transition', 'no lit badge: the HUD may be gone')
+
     def test_score_reads_alternate_with_clock_reads(self):
         match = load_match()
         pool = Mock()

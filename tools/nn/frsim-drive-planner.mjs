@@ -132,6 +132,41 @@ class HopperMemory {
   }
 }
 
+// Live, a nearly empty hopper reads 0.35-1.0 in 40% of the neutral zone's frames, mostly one frame at a time,
+// and HopperMemory counts one reading of 0.6 as a load until the robot has shot. A real load rises at most
+// 0.1 a frame (0.35 a second in the replays), so a reading far above everything seen in the last seconds is
+// held back, the last believable reading standing in, until it has lasted SPIKE_HOLD_S.
+const SPIKE_WINDOW_S = 2.5, SPIKE_RISE = .6, SPIKE_MARGIN = .15, SPIKE_HOLD_S = .30;
+
+export class HopperSpikes {
+  constructor() {
+    this.seen = [];
+    this.since = null;
+    this.last = null;
+    this.held = 0;
+  }
+
+  filter(input, time) {
+    const raw = input.hopper_fill;
+    if (!Number.isFinite(raw)) return input;
+    this.seen = this.seen.filter(([at]) => time - at <= SPIKE_WINDOW_S);
+    const newest = this.seen.at(-1);
+    const ceiling = newest ? Math.max(...this.seen.map(([, value]) => value))
+      + SPIKE_RISE * (time - newest[0]) + SPIKE_MARGIN : Infinity;
+    if (raw > ceiling) {
+      this.since ??= time;
+      if (time - this.since < SPIKE_HOLD_S - 1e-9) {
+        this.held++;
+        return { ...input, hopper_fill: this.last, hopper_spike: raw };
+      }
+    }
+    this.since = null;
+    this.seen.push([time, raw]);
+    this.last = raw;
+    return input;
+  }
+}
+
 function nearTrench(x, z, margin) {
   return TRENCH_OPENINGS.find(o => Math.abs(x - o.x) < o.hx + margin && Math.abs(z - o.z) < o.hz + .14);
 }
@@ -214,8 +249,9 @@ function clearOfBlockage(x, z, proposal, input, nav) {
 export class DrivePlanner {
   constructor({ analog = false, solo = false, feed = false, soloPlanner = null,
     headingBudget = DEFAULT_HEADING_BUDGET, headingTurnRate = FRSIM_HEADING_TURN_RATE,
-    analogTurnRate, crossings = false } = {}) {
+    analogTurnRate, crossings = false, hopperSpikes = false } = {}) {
     this.analog = analog;
+    this.spikes = hopperSpikes ? new HopperSpikes() : null;
     this.crossings = crossings;
     this.solo = soloPlanner ?? (solo || feed ? new SoloPlanner({ feed }) : null);
     this.load = new HopperMemory();
@@ -274,6 +310,7 @@ export class DrivePlanner {
       this.crossing = this.progress = this.unstick = this.previous = this.recovery = null;
       if (gap > 1.5) this.bumpRetry = null;
     }
+    if (this.spikes) input = this.spikes.filter(input, time);
     input = this.estimateHeading(input, time);
     const load = this.load.update({ ...input, capture_s: time }, this.previous, dt);
     return { ...input, capture_s: time,

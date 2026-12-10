@@ -463,6 +463,232 @@ FRSim runs a 3 s countdown before AUTO, and the HUD reads `starting` during it. 
 
 Holding the first command through the countdown's last second would win that back: about 17 FUEL of AUTO shooting, and a second trip that's home before the post-AUTO pause. It isn't built. The live policy only runs in playing phases, and the AUTO start check (`startedOnRoute`) would need to accept a robot that's already 2–3 m out of the TRENCH. It also needs a live check that FRSim really ignores input during the countdown.
 
+## A simulator that plays like live (2026-12-09, night)
+
+Two 20-match batches averaged 607 and 604. The matched simulator scored the same code at 792 and 834, and it said dropping `always_shoot` would gain 42; live it changed nothing. A simulator that can't predict live results can't stand in for live batches, so every idea cost an hour in FRSim.
+
+### What live play adds
+
+Measured from the 9 replay-log pairs of the `always_shoot` batch. Each log's frame times were refit to its replay every 10 s by matching the live pose to the true one: FRSim's clock slips up to about 1 s against the capture clock within a match, so one offset per match put the first frame 0.9 s too early.
+
+| | Live |
+|---|---|
+| First frame the trainer acts on | 0.93 s into AUTO (0.33–1.17). The robot first moves 1.39 s in; the expert's moves 0.1 s in |
+| Frames | every 0.167 s, 0.14 s old when the controller sees them. FRSim's own input lag is 0.17 s more |
+| HUD phase and clock | read 0.70 s late (median; shift 1 1.25 s). The light badge is on time |
+| Position | within 0.12 m (median), 0.21 m (90%). Missing in 2.1% of frames (6.5% in AUTO), 11.7 gaps a match, up to 2.5 s; the trainer releases every input until it's back |
+| Hopper reading missing | 1% of frames |
+| Hopper, loaded | reads 0 in 22% of frames over 40% full |
+| Hopper, nearly empty | reads over 0.3 in 40% of frames in the neutral zone (median 0.65, a quarter 0.9 or more), 6% in the alliance zone and 4% on the BUMPs and under the TRENCHES (median 0.37); mostly 1 frame at a time |
+| Robot stuck | under 0.25 m/s in 9.2% of the frames whose stick asked for more than 0.6 |
+
+FRSim's HUD score doesn't change during a dark shift. Points credited after the light goes off show up when the next lit shift starts, so the trainer's HUD-based periods move them there: one match's transition showed 36 on the HUD and 73 by credit time. The live periods below come from the replays' credit times, which is how the simulator counts too.
+
+### Live mode
+
+`frsim-transfer.mjs --live` ([frsim-live-flaws.mjs](frsim-live-flaws.mjs)) plays with those flaws:
+- no frame before 0.93 s into AUTO;
+- commands act 0.17 s after they're sent;
+- the HUD's phase and clock come 0.7 s late, and the trainer waits while the HUD still shows AUTO;
+- position gaps release every input;
+- the hopper reading goes missing, and reads falsely high, by place and with the values measured.
+
+`--live-flaws '{"hud_lag_s":0}'` changes one. Every number is measured; none was fitted to the scores. `focus --sim` plays the focus model this way on 16 seeds (about 10 minutes at 4 workers).
+
+| | Live | Live mode | Matched simulator |
+|---|---|---|---|
+| `full_return` | 604 (20 matches) | 595 | 834 |
+| `always_shoot` added | +3 | −42 | −42 |
+| `edge_shots`, `steady_trench` and `home_by_light` added | +1 (9 matches) | +14 | +17 |
+| Spread between matches (sd) | 54–58 | 65–80 | 33 |
+
+Live mode gets the level and the spread right, and it forecast the late-2026-12-09 settings at 609 against 605 live. It's still wrong about `always_shoot`'s dark-shift passing, so a change there needs live matches.
+
+By period, `full_return`, by credit time (live: the batch's 3 saved replays, average 574):
+
+| | AUTO | Transition | Shift 1 | Shift 2 | Shift 3 | Shift 4 | End Game |
+|---|---|---|---|---|---|---|---|
+| Live | 87 | 54 | 11 | 188 | 8 | 99 | 126 |
+| Live mode | 56 | 73 | 10 | 183 | 5 | 143 | 125 |
+
+One live match scored nothing in shift 4, which pulls its average down. AUTO is the one period live mode still misses.
+
+### What each flaw costs
+
+Live mode with one flaw turned off, `full_return`, on the same 8 seeds (591 with every flaw on). At 8 seeds a difference under about 35 isn't settled.
+
+| Turned off | Average | Change |
+|---|---|---|
+| HUD read 0.7 s late | 645 | +54 |
+| False "loaded" hopper readings | 640 | +49 |
+| FRSim's 0.17 s input lag | 638 | +47 |
+| Late first frame in AUTO | 586 | −5 (AUTO +24) |
+| Position gaps | 568 | −23 |
+| All of them (the matched simulator, 16 seeds) | 834 | +239 |
+
+Together they cost more than one at a time. The three worth about 50 each are the trainer's own: the late HUD, false "loaded" readings (HopperMemory marked the hopper loaded on a single reading of 0.6 or more, and in the neutral zone half the false readings are that high), and the input lag.
+
+### Fixing them
+
+Tested in live mode on 48 paired seeds, the focus model of late 2026-12-09 (607 there):
+
+| Fix | Live mode | Change |
+|---|---|---|
+| `hopper_spikes`: hold back a reading far above the last 2.5 s until it has lasted 0.3 s | 625 | +18 (±8), better on 29 of 48 |
+| Phase from the clock (the live HUD reader, always on; simulated as the HUD 0.2 s late) | 615 | +9 (±11) |
+| Both | **650** | **+44** (±10), better on 38 of 48 |
+| Leading FRSim's 0.17 s input lag in the route follower | 563 | −43 (±10), dropped |
+
+- **False "loaded" readings.** A real load rises at most 0.1 a frame in the replays (0.35 a second); the false readings jump 0.3–0.9 in one frame. `hopper_spikes` ([HopperSpikes](frsim-drive-planner.mjs)) holds back a reading above the highest of the last 2.5 s plus that rise and 0.15, with the last believable reading standing in, until it has lasted 0.3 s. Most of the gain is in End Game (149 against 126). It's on in the focus model.
+- **The late HUD.** The live HUD reader carried the clock between OCR reads, but changed the phase only when a read showed the new label: 0.7 s late. TELEOP's clock runs across every period, so the reader now takes the period from the carried clock as soon as it crosses a boundary, and starts the transition 3 s after AUTO's clock reaches 0 (FRSim's pause was exactly 3.00 s in all 9 replays). Either needs a lit HUB badge, so a vanished HUD isn't carried. The log's `clock_source` reads `predicted` until the label confirms.
+- **The input lag, tried and dropped.** Adding FRSim's 0.17 s to the route follower's frame-age compensation lost 43: worse on 36 of 48 seeds. The follower's gain was tuned with the compensation it has.
+
+### The settings re-tested
+
+Every on/off setting was kept or dropped on the matched simulator, which ran 230 too high. Re-tested in live mode against the focus model with `hopper_spikes` (650), one change at a time, on 24 paired seeds:
+
+| Change | Live mode | Change |
+|---|---|---|
+| `steady_trench` off | 666 | +19 (±13) |
+| `pile_seek` on | 663 | +16 (±16) |
+| `full_return` off, `recirc` on (never triggered) | 647–648 | 0 |
+| `always_shoot`, `play_endgame`, `adaptive_handoff` on; `edge_shots`, `home_by_light` off | 642–644 | −2 to −4 |
+| `zone_sweep` on | 637 | −10 |
+| `smooth_crossings` on | 626 | −21 |
+| `field_play` on (alone, with `play_auto`, with `play_chain`) | 597–619 | −28 to −50 |
+| `zone_sweep` with `zone_hold` | 586 | −60 |
+
+On 48 seeds the two leaders came to +1 (`steady_trench` off) and +5 (`pile_seek`), ±9–11, and +5 together: noise, so the focus model stays. These switches are near their best.
+
+### Where the lit windows' time goes
+
+The simulator's summary now has `phase_start[...].zone_fuel` (FUEL on the carpet in the blue zone) and `time_use` (seconds firing with a load, carrying one, empty, and away from home). Over 8 live-mode matches:
+
+| | Points | Zone FUEL at start | Load at start | Firing | Empty |
+|---|---|---|---|---|---|
+| Shift 2 | 181 | 180 | 84 | 14.2 s | 9.0 s |
+| Shift 4 | 157 | 150 | 102 | 13.8 s | 6.6 s |
+| End Game | 134 | 70 | 0 | 10.3 s | 11.3 s, and 9.5 s away |
+
+The robot scores 12–13 points a firing second, and runs dry with 150–180 FUEL in the zone: the zone isn't short of FUEL, so staging more in shift 3 wouldn't help. Almost all of it lies in the metre against the alliance wall (157 of 170 at shift 2's start in one match), a third touching the wall, where the HUB's outflow rolls. The route sweeps about 0.4 m off the wall and took in about 3 FUEL a second there.
+
+### Wall sweeps: tried and dropped
+
+The 4414 has a turret, so it can collect facing the wall and fire at once. On 24 seeds:
+- Driving head-on into the wall where the most FUEL lay, backing out and going again: −55 (±17). A run took about 8 FUEL in 1.5 s, half the lane.
+- Sweeping along the wall, turned 0.3 rad toward it: −65 (±18); starting only after the hopper had read low 1.5 s, −45 (±16). It took 6–17 FUEL a second on dense stretches, but lost in every lit period: in one match End Game fell from 190 to 24, the robot empty 25 of its 30 s.
+
+Watching live, the robot driving through piles sends FUEL off in all directions and off the field, and cleaning up is slow. The simulator's camera also saw far more than live: every FUEL in view with a 74% chance a frame and nothing hidden, even behind the HUB. Both are measured in the next section: live mode now sees as live does, and the simulator already scattered FUEL as FRSim does.
+
+### What live vision sees, and what the robot knocks away
+
+Measured against the replays' keyframes, which hold every FUEL's position every 1.33 s (scratch scripts `vision_gap.py` and `scatter.py`; 9 replay-log pairs, 1013 keyframes matched to a log frame).
+
+**Vision.** Of the FUEL on the carpet at a keyframe:
+
+| | Share of FUEL | Live detected | The simulator's camera |
+|---|---|---|---|
+| In the image, clear line of sight | 55% | 46% | 74% |
+| Out of the image | 27% | 2% | 0 |
+| Behind a HUB | 15% | 1% | 74% (nothing blocked its view) |
+| Behind a TRENCH or its arm | 2% | 4–21% | 74% |
+
+In view, live detection falls with distance from the camera: 99% within 2 m, 91% at 2–4 m, 71% at 4–6, 53% at 6–8, 40% at 8–10, 32% at 10–12, 25% at 12–14 and under 15% past 14 m. Our corners and alliance wall are mostly out of the image (65% and 57% of their FUEL): in 64% of the keyframes with a pile (8+ FUEL in a 1 m cell) in our corner, live detected none of it, and in 47% of those with a pile along our wall. Of the detections, 8% had no FUEL within 0.4 m.
+
+Live mode now detects FUEL that way (`detectChance` in [frsim-live-flaws.mjs](frsim-live-flaws.mjs), `live_vision`; `viewBlocker` in [frsim-fuel-map.mjs](frsim-fuel-map.mjs)). The simulator detected a median 248–256 FUEL a frame before, and 110–116 now; live detects 87–120 by match (113 over the 9), with the top tenth of frames at 174–177 against live's 168–197.
+
+| Model, 48 seeds | Played live | Live mode before | With live vision |
+|---|---|---|---|
+| `full_return` (old HUD reader) | 604 | 595 | 587 |
+| Late 12-09 focus (old HUD reader) | 608 | 609 | 603 |
+| Focus now (`hopper_spikes`, fixed HUD) | not yet | 650 | 650 |
+
+Seeing less costs the current models 0–8. Their route is laid out by time and sweeps where the FUEL lies whether or not the camera sees it. It matters for anything that hunts for FUEL by sight (`pile_seek`, `field_play`, `zone_sweep`): those now see only what live would.
+
+**FUEL the robot drives near.** Of the FUEL its centre passed within 0.75 m of between two keyframes:
+
+| | Taken in | Pushed (moved over 0.25 m) | Off the field | Left |
+|---|---|---|---|---|
+| Live, 9 matches | 44% | 45% | under 1 a match | 11% |
+| Simulator, 5 matches | 36% | 53% | about 1 a match | 11% |
+
+Pushed FUEL moved a median 0.9 m (90%: 2.0–2.3 m). The faster the robot drove, the more it pushed and the less it took: live, 26% pushed and 49% taken below 0.5 m/s, 37% and 48% at 0.5–1.5 m/s, 50% and 42% faster. FUEL leaving the field is rare; scattering is not. The simulator already scatters FUEL like FRSim, a little more at every speed, so the wall sweeps' losses were real. A stronger grab in its intake (`--frsim-intake '{"squeeze":1.5}'`, inches) raised the score 40–60 over 4 seeds without changing the split (37–38% taken), so the intake is left as it is.
+
+### Hunting FUEL with live vision, and the blind spots: tried and dropped
+
+With live vision, the settings that go after the FUEL they see lose as they did before (24 seeds, against the focus model's 650):
+
+| Change | Result |
+|---|---|
+| `pile_seek` on | −5 (±13) |
+| `zone_sweep` on | −34 |
+| `field_play` on | −32 |
+| `field_play` with `play_auto` | −21 |
+
+**Where FUEL is left, live** (replay keyframes, scratch scripts `zone_left.py`, `big_piles.py`, `pile_spots.py`). Each lit shift takes our zone from about 160 FUEL to about 55. The wall strip is cleared (70 to 9); what is left is scattered: 12–15 in the corners, 14 along the sides and 16–20 in the open. End Game takes nothing from our zone (56 FUEL at its start, 58 at its end). The big piles left alone (1.5 m cells with 10 or more FUEL at both the start and the end of a period) are in the neutral zone: about 150 FUEL in each dark shift and 215 in End Game, against at most 14 in our corners. By the End Game about 100 FUEL lie against the +z side wall of the neutral zone (x −2 to +3) in every match, and End Game's refill only sweeps |z| < 1.7. The simulator piles its FUEL differently: up to 30 a 1 m cell in the middle (x 0–1, z −1–0) against live's 13, and its side-wall pile sits at x +1 to +3.
+
+Tried and dropped (24 seeds, against 650):
+
+| Change | Result |
+|---|---|
+| Remember piles out of view 15 s (the map's 4.8 s) | +1 (3 matches changed) |
+| … 30 s | +1 |
+| … 15 s with `pile_seek` | −2 (±12) |
+| End Game sweeps at 1.9 m/s (the route's 2.65) | −3 (±5) |
+| … at 2.2 m/s | −3 (±4) |
+| End Game sweeps along a side wall toward home | −3 (±3; 2 matches changed) |
+
+Memory barely matters because the focus model's route is set by time and seldom steers by what it sees. In a traced match the side-wall sweep took 2 FUEL along the wall and the match fell from 716 to 692: with the robot 3.52 m off the centre line its intake reaches z 3.90, and FUEL against the wall lies at 3.96, the same problem as the alliance-wall sweeps.
+
+### Dark shifts: why less FUEL comes home, and FRSim's HUB spread (2026-12-09)
+
+Following every FUEL that ends a dark shift on our zone's carpet back through the shift's keyframes (scratch scripts `dark_paths.py`, `dark_flow.py`, `dark_supply.py`):
+
+| Dark shift | Our zone, start → end | Came through the robot | Through the air | Along the carpet | Mean load |
+|---|---|---|---|---|---|
+| Expert, shift 1 | 52 → 295 | 170 | 36 | 37 | 34 |
+| Expert, shift 3 | 24 → 313 | 151 | 119 | 19 | 32 |
+| Ours live, shift 1 | 43 → 160 | 103 | 9 | 5 | 40 |
+| Ours live, shift 3 | 50 → 155 | 87 | 11 | 8 | 44 |
+
+("Through the air" is mostly FUEL that passed through the robot between two keyframes.) The expert passes nearly everything home and then sweeps a stocked zone in the lit shift: its zone goes from about 300 to about 30 in shifts 2 and 4, about 10 FUEL a second. Ours carries 70–90 home and its zone goes from about 160 to 55.
+
+**Intake is the limit, not hopper room.** With `always_shoot` passing from 15 FUEL aboard down to 4 instead of 45 down to 12, the robot took in no more (156 and 98 against 164 and 124 in shifts 1 and 3) and came home lighter (74 and 19 against 82 and 47); our zone ended the same. Along its dark-shift path the expert met about 28 FUEL a second and took in 45% (12.5 a second); ours met 19 and took 41% (7.9 a second), on the same route at about the same speed.
+
+**Less FUEL lies on the route because FRSim's HUB spreads it.** The neutral zone holds as much FUEL at each dark shift's start as in the expert's match (343 against 302 at shift 1, 363 against 334 at shift 3), but the expert's shift-2 volley left about 150 in four 1 m cells right behind our HUB (x −2 to 0, z −1 to 0), where the route sweeps, and ours about 70. Where FUEL out of our HUB comes to rest (`hub_spread.py`):
+
+| | Past the HUB centre (median) | To its side (median) |
+|---|---|---|
+| Expert's FRSim match | 2.4 m | 0.8 m |
+| Our live FRSim matches | 2.9 m | 1.2 m |
+| The simulator, exit speed 0.75 (until now) | 2.6 m | 0.5 m |
+| The simulator, exit speed 0.85, turned up to 80° | 2.8 m | 1.1 m |
+
+So the simulator built the expert's dense pile even with our robot: 184 FUEL in the 3 m square behind our HUB at the end of shift 2 against live's 119. `--hub-exit-spread` (degrees, default now 80; `hubExitSpread` in [js/fuel.js](../../js/fuel.js), 0 in the game) turns each FUEL's direction as it leaves the HUB, and `--hub-exit-scale` is now 0.85. Shift 2's outflow now adds 90 to that square against live's 80; the rest of the gap is shift 1, where the live robot clears more of it (52 left at 45 s against 92–106).
+
+Live mode with the HUB spread, 48 seeds (old HUD reader for the models played under it):
+
+| Model | Live | Live mode |
+|---|---|---|
+| `full_return` | 604 | 595 |
+| `always_shoot` with `full_return` | 607 | 566 |
+| Late 12-09 focus | 608 | 613 |
+| Focus now | not yet | 646 (650 before) |
+
+**Live mode still scores `always_shoot` about 35 low, in the lit shifts.** By period groups that don't depend on when the HUD shows a dark shift's credits (the trainer's logs, `live_periods.py`), `always_shoot` against `full_return` live was +9 from AUTO to shift 2, +13 in shifts 3–4 and −18 in End Game; live mode has it −12, −9 and −7. It holds the trigger in lit shifts to keep FRSim's shooter spun up, and the simulator's shooter keeps spinning 1.5 s after a release, so it can't show that gain. Separately, the simulator scores about 90% of the FUEL it fires in lit shifts, against nearly all of it live.
+
+Tried on the calibrated simulator (24 seeds, against the focus model's 646):
+
+| Change | Result |
+|---|---|
+| `always_shoot` (passing from about 45 aboard down to 12) | −38 (live mode scores it about 40 low) |
+| `always_shoot`, passing from 15 down to 4 | −56 |
+| `pile_seek` | +8 (±17) |
+| `pile_seek` for piles of 18 (margin 8) | −1 |
+| `pile_seek` with passing from 15 down to 4 | −30 |
+
+Lighter passing loses 18 even against `always_shoot` itself: it sends FUEL home earlier without taking in more. `pile_seek` has come out between −5 and +16 in four tests. The pass band (`pass_start_fuel`, `pass_stop_fuel`) was tried as settings and removed.
+
 ## Before the first run
 
 Set up FRSim, ViGEmBus, `vgamepad` and Tesseract as described in [frsim-4414-checkpoint.md](frsim-4414-checkpoint.md). Then find the capture rectangle of the FRSim window. The examples use `0,0,2560,1384`.
@@ -488,9 +714,14 @@ python tools/nn/frsim-train.py play --screen '0,0,2560,1384' --record
 **Train one model.** Plays the model in [frsim-focus.json](frsim-focus.json) on the current code in every match, with the same arming, F8 stop and Play again handling as `live`. Code changes don't need a commit: each version gets its own line in the report. On Windows, use `py` where `python` isn't found.
 
 ```powershell
+py tools/nn/frsim-train.py focus --sim
 py tools/nn/frsim-train.py focus --screen 0,0,2560,1384 --matches 20
 py tools/nn/frsim-train.py focus --report
 ```
+
+`focus --sim` forecasts the focus model in the simulator's live mode in about 10 minutes, without FRSim: run it before a batch. It came within 10 of live for the models tried so far (see [the live-mode section](#a-simulator-that-plays-like-live-2026-12-09-night)). `--params '{"full_return": true}'` tries other settings without editing frsim-focus.json. Nothing it does counts toward the record.
+
+A batch stops early once its matches settle which side of the target the model is on (`--target`, 700 by default; `--target 0` plays every match). Matches vary by about ±55, so after each one the trainer works out the range the model's true average lies in (95%). It stops once that whole range is below the target, or above it, after at least 4 matches. Both 20-match batches of 2026-12-09 would have stopped after 4 matches, below 700. `--report` shows the range too, and the difference from the version before with its own range. A gain of 40 takes about 12 matches to settle, so when that comparison matters more than the target, play the whole batch with `--target 0`.
 
 **Train unattended.** This plays champion and challenger matches back to back. Start the first match yourself after arming with F8. Leave the PC alone while it plays. Press **F8** to stop; progress is saved after every match and the next run continues from there.
 

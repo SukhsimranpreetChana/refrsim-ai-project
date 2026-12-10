@@ -62,6 +62,9 @@ PHASE_CLOCKS = {
     'shift2': (80, 105), 'shift3': (55, 80), 'shift4': (30, 55), 'endgame': (0, 30),
 }
 SCORE_CEILING_BASE, SCORE_CEILING_RATE = 60, 14
+TELEOP_ORDER = ('transition', 'shift1', 'shift2', 'shift3', 'shift4', 'endgame')
+# FRSim pauses exactly 3 s between AUTO's end and the transition (all 9 replays of 2026-12-09).
+AUTO_GAP_SECONDS = 3.
 PREVIOUS_PHASE = {
     'auto': 'starting', 'transition': 'auto_scoring', 'shift1': 'transition', 'shift2': 'shift1',
     'shift3': 'shift2', 'shift4': 'shift3', 'endgame': 'shift4',
@@ -241,6 +244,8 @@ class LiveHud:
         self.score_time = {}
         # Capture time of the latest HUD read showing a countdown or a match in progress.
         self.match_seen_at = -math.inf
+        # When AUTO's clock reaches 0, by the latest AUTO clock read.
+        self.auto_end = None
 
     def update_clock(self, phase, clock):
         limits = PHASE_CLOCKS.get(phase)
@@ -294,6 +299,8 @@ class LiveHud:
             self.job = (self.pool.submit(read_scores_only, hud) if self.job_scores_only
                         else self.pool.submit(read_board, hud, False))
 
+        if self.phase == 'auto' and self.clock is not None:
+            self.auto_end = self.clock_at + self.clock
         fresh = timestamp - self.updated <= HUD_MAX_AGE
         estimated = (self.clock - (timestamp - self.clock_at)) if self.clock is not None else None
         # When OCR falls behind, carry the clock from its last change while the HUD is still on screen
@@ -314,17 +321,41 @@ class LiveHud:
         phase = self.phase if fresh else tracked
         clock = self.clock if phase is not None else None
         age = timestamp - self.clock_at if clock is not None else None
+        predicted = None if ending else self.predict(timestamp, estimated, fresh, lights)
+        if predicted is not None:
+            phase, clock, age = predicted
         if clock is not None and phase in PHASE_CLOCKS:
             seconds = math.floor(age)
             clock = max(PHASE_CLOCKS[phase][0], clock - seconds)
             age -= seconds
         return {'phase': phase, 'clock_s': clock,
                 'clock_age_s': round(age, 3) if age is not None else None,
-                'clock_source': 'tracked' if tracked is not None else 'hud' if clock is not None else None,
+                'clock_source': ('predicted' if predicted is not None else 'tracked' if tracked is not None
+                                 else 'hud' if clock is not None else None),
                 'end_confirmed': fresh and (self.phase == 'final_scoring' or self.zero_end_reads >= 2),
                 'hub_lights': lights, 'blue_hub_lit': lights['blue'],
                 'score_age_s': round(timestamp - self.score_time['blue'], 3) if 'blue' in self.score_time else None,
                 'scores': {side: self.confirmed.get(side) for side in SIDES}}
+
+    def predict(self, timestamp, estimated, fresh, lights):
+        """A new period the clock says has started before its label reads: (phase, clock, age) or None.
+
+        Live, a new period's label read a median 0.7 s late (shift 1 1.25 s), and the trainer idled for the
+        first of those seconds of the transition. The clock carried from its last change is late only by the
+        time between reads. TELEOP's clock runs across every period, and the transition starts exactly 3 s
+        after AUTO's clock reaches 0.
+        """
+        if not any(light is True for light in lights.values()):
+            return None
+        if fresh and self.teleop and self.phase in TELEOP_ORDER and estimated is not None:
+            ahead = teleop_phase(estimated)
+            if ahead is not None and TELEOP_ORDER.index(ahead) > TELEOP_ORDER.index(self.phase):
+                return ahead, self.clock, timestamp - self.clock_at
+        elif not self.teleop and self.auto_end is not None and self.phase in ('auto', 'auto_scoring'):
+            elapsed = timestamp - (self.auto_end + AUTO_GAP_SECONDS)
+            if 0 <= elapsed <= HUD_CLOCK_GRACE:
+                return 'transition', PHASE_CLOCKS['transition'][1], elapsed
+        return None
 
     def read_scores(self, scores, ending):
         ceiling = score_ceiling(self.phase, self.clock, self.teleop)

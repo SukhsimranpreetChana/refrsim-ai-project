@@ -109,6 +109,7 @@ export class ExpertCycles {
     this.route = route;
     this.poseAt = time => expertPose(time, this.route);
     this.guard = new DrivePlanner({ feed: true, analog: true, crossings: this.params.smooth_crossings,
+      hopperSpikes: this.params.hopper_spikes,
       ...(route.live_cycles ? { headingBudget: .52, headingTurnRate: gamepadTurnRate } : {}) });
     this.clock = null;
     this.startedOnRoute = null;
@@ -406,6 +407,7 @@ export class ExpertCycles {
       }
     }
 
+    // Leading by FRSim's 0.17 s input lag as well lost 43 in live mode (2026-12-09): compensate the frame only.
     const delay = this.live ? clamp((input.frame_age_ms ?? 0) / 1000, 0, this.params.delay_comp_max_s) : 0;
     const shift = delay + this.params.route_lead_s;
     const followAt = shift !== 0 ? clamp(t + shift, 0, phaseEnds[input.phase]) : t;

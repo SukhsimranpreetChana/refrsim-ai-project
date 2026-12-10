@@ -14,14 +14,16 @@ import { DEFAULT_HEADING_BUDGET, DrivePlanner, FRSIM_HEADING_TURN_RATE } from '.
 import { ExpertCycles, expertPose, loadExpertRoute } from './frsim-expert-cycles.mjs';
 import { AdaptiveCycles } from './frsim-adaptive-cycles.mjs';
 import { loadParams } from './frsim-params.mjs';
-import { frsim4414 } from './frsim-4414-model.mjs';
+import { FRSIM_4414, frsim4414 } from './frsim-4414-model.mjs';
+import { detectChance, LiveFlaws, liveFlawSettings } from './frsim-live-flaws.mjs';
 
 const shiftNames = ['transition', 'shift1', 'shift2', 'shift3', 'shift4', 'endgame'];
 const defaultPolicy = 'js/nn/shared/all-robot-model.json';
 const tick = Math.round(DECISION_DT / PHYSICS_DT);
 const blueHubX = +Field.hubCenter(BLUE).x.toFixed(3);
 
-function observedState(game, rnd, occlusion) {
+// vision: the chance a FUEL in the image is detected, (x, z, camera) => p; the simulator's own camera detects 74%.
+function observedState(game, rnd, occlusion, vision = null) {
   const { robot, match, fuel } = game;
   const noise = scale => (rnd() - .5) * 2 * scale;
   const x = robot.pos.x, z = robot.pos.z;
@@ -33,7 +35,8 @@ function observedState(game, rnd, occlusion) {
   const balls = [];
   for (const ball of fuel.balls) {
     const p = ball.pos;
-    if (ball.state === 'field' && !ball.held && p.y < .25 && seen(p.x, p.z, camera) && rnd() < .74) {
+    if (ball.state === 'field' && !ball.held && p.y < .25 && seen(p.x, p.z, camera)
+        && rnd() < (vision ? vision(p.x, p.z, camera) : .74)) {
       balls.push([p.x + noise(.10), p.z + noise(.10)]);
     }
   }
@@ -92,14 +95,25 @@ async function main() {
     'expert-route': { type: 'string' },
     params: { type: 'string' },
     fps: { type: 'string', default: '6' },
-    // FUEL's speed across the carpet as it leaves the HUB (js/fuel.js hubExitScale). 0.75 matches FRSim
-    // REBUILT as this driver plays it: in six replays of live trainer matches its FUEL come to rest 2.9-3.2 m
-    // past the HUB's centre, and 2.9 m here (tools/nn/frsim_replay_fuel.py). The expert's dense pile
-    // stopped them at 2.4 m. This game's own HUB (1) rolls them to 4.2 m
-    'hub-exit-scale': { type: 'string', default: '0.75' },
+    // FUEL's speed across the carpet as it leaves the HUB (js/fuel.js hubExitScale), and the largest turn of
+    // its direction. FRSim REBUILT's HUB, as this driver plays it, rests them a median 2.9 m past its centre
+    // and 1.2 m to either side (9 replays of the 2026-12-09 batch; tools/nn/frsim_replay_fuel.py). This
+    // game's own HUB (1, no turn) rolls them to 4.2 m in a strip 0.5 m to either side. 0.75 with no turn
+    // (until 2026-12-09) got the distance but not the spread, so the dark-shift routes found a pile behind
+    // the HUB half as big again as live's. 0.85 with turns of up to 80 degrees rests them 2.8 m past and
+    // 1.1 m out. The expert's dense pile stopped them at 2.4 m.
+    'hub-exit-scale': { type: 'string', default: '0.85' },
+    // The largest turn, in degrees either way, of a FUEL's direction as it leaves the HUB (js/fuel.js hubExitSpread).
+    'hub-exit-spread': { type: 'string', default: '80' },
     // The 4414: 'frsim' plays as FRSim's (14 FUEL a second, 115 aboard: frsim-4414-model.mjs); 'physical'
     // is this game's own, whose Dye Rotor feeds 9 a second over a full load and holds 88
     shooter: { type: 'string', default: 'frsim' },
+    // Intake overrides for the FRSim 4414, as JSON: '{"squeeze":1.5}' (inches the roller grabs FUEL within).
+    'frsim-intake': { type: 'string' },
+    // Play with the live system's measured flaws (frsim-live-flaws.mjs): a late AUTO start, FRSim's input
+    // lag, a late HUD, lost poses and false hopper readings. --live-flaws '{"hud_lag_s":0}' changes one.
+    live: { type: 'boolean' },
+    'live-flaws': { type: 'string' },
   } });
   const seed = Number(args.seed), pose = args.pose?.split(',').map(Number);
   const headingBudget = Number(args['heading-budget'] ?? DEFAULT_HEADING_BUDGET);
@@ -107,10 +121,15 @@ async function main() {
   const fps = Number(args.fps);
   const hubExitScale = Number(args['hub-exit-scale']);
   if (!(hubExitScale > 0 && hubExitScale <= 1.5)) throw new Error('Expected --hub-exit-scale from 0 to 1.5');
+  const hubExitSpread = Number(args['hub-exit-spread']);
+  if (!(hubExitSpread >= 0 && hubExitSpread <= 90)) throw new Error('Expected --hub-exit-spread from 0 to 90 degrees');
   if (!['frsim', 'physical'].includes(args.shooter)) throw new Error('--shooter must be frsim or physical');
   // The game looks the robot up when the match starts (js/game.js cfgOf). Planners that read robot.cfg then
   // see 115 FUEL where the live controller assumes 88.
-  if (args.shooter === 'frsim') ROBOTS['4414'] = frsim4414(ROBOTS['4414']);
+  if (args.shooter === 'frsim') {
+    const intake = args['frsim-intake'] ? JSON.parse(args['frsim-intake']) : FRSIM_4414.intake;
+    ROBOTS['4414'] = frsim4414(ROBOTS['4414'], { ...FRSIM_4414, intake });
+  }
   if (!Number.isInteger(seed) || (pose && (pose.length !== 3 || !pose.every(Number.isFinite)))) {
     throw new Error('Expected integer --seed and optional --pose X,Z,YAW');
   }
@@ -131,6 +150,8 @@ async function main() {
   const delayedFrame = Boolean(args['delay-frame']);
   if (keyboard && !adaptive) throw new Error('--keyboard-controls needs --adaptive-cycles');
   if (delayedFrame && !args.benchmark) throw new Error('--delay-frame needs --benchmark');
+  const liveFlaws = liveFlawSettings(args['live-flaws'] ?? (args.live ? '' : null));
+  if (liveFlaws && (!args.benchmark || !delayedFrame)) throw new Error('--live needs --benchmark and --delay-frame');
   if (adaptive && (expert || !args.benchmark || !feed || args.drive !== 'analog')) {
     throw new Error('Adaptive cycles use --benchmark --solo-feed --drive analog without --expert-cycles');
   }
@@ -150,6 +171,7 @@ async function main() {
   }
   const { policy, metadata } = await loadLivePolicy(args.policy, args.adapter);
   const rnd = mulberry32(seed ^ 0x7ab32f4c);
+  const flaws = liveFlaws ? new LiveFlaws(liveFlaws, seed) : null;
   const rows = [];
   const interval = args.benchmark ? Math.round(1 / (fps * PHYSICS_DT)) : tick;
   const sampleSeconds = interval * PHYSICS_DT;
@@ -161,6 +183,9 @@ async function main() {
   });
   const fuelByPhase = Object.fromEntries(['auto', ...shiftNames].map(shift => [shift, 0]));
   const phaseStart = {};
+  // Seconds of each period spent firing with a load, carrying a load without firing, empty, and away from home.
+  const timeUse = {};
+  const blueLineX = Field.allianceLineX(BLUE);
   let teleopFuel = 0;
   const robotFuel = Object.fromEntries(['auto', ...shiftNames].map(phase => [phase, 0]));
   let personalFuel = 0, priorFuel = 0, priorIntake = 0;
@@ -170,6 +195,7 @@ async function main() {
   let distance = 0, stopped = 0, loadedTrench = 0;
   let priorPose = null;
   let priorObservation = null;
+  let pushed = false;
   let tracedPhase = null, tracedHalf = null;
   let coach;
   let playerPose = expert ? expertPose(0, route) : null;
@@ -185,6 +211,7 @@ async function main() {
     seed,
     configure(game) {
       game.fuel.hubExitScale = hubExitScale;
+      game.fuel.hubExitSpread = hubExitSpread * Math.PI / 180;
       if (args.benchmark) {
         const match = game.match;
         const entered = match.fuelEnteredHub.bind(match);
@@ -217,11 +244,17 @@ async function main() {
           teleopFuel = score.teleFuel;
         }
       }
+      if (flaws) {
+        const arrived = flaws.due(game.match.t);
+        if (arrived) Object.assign(game.robot.cmd, arrived);
+      }
       if (step % interval || !(game.match.isAuto || game.match.isTeleop)) return;
-      const current = observedState(game, rnd, args['hopper-occlusion']);
-      const state = delayedFrame && priorObservation?.phase === current.phase ? priorObservation : current;
+      const current = observedState(game, rnd, args['hopper-occlusion'], liveFlaws?.live_vision ? detectChance : null);
+      let state = delayedFrame && priorObservation?.phase === current.phase ? priorObservation : current;
       if (delayedFrame) state.frame_age_ms = Math.round(1_000 * (current.capture_s - state.capture_s));
       priorObservation = current;
+      // The live flaws change what the controller sees, not the true state the next frame is delayed from.
+      if (flaws) state = { ...state };
       if (args.benchmark) {
         const robot = game.robot, match = game.match;
         const inZone = robot.inAllianceZone();
@@ -247,7 +280,17 @@ async function main() {
           state.hopper_fill = .833;
           state.high_hopper_fuel = true;
         }
-        phaseStart[state.phase] ??= { cargo: robot.stored.length, home: inZone, x: +robot.pos.x.toFixed(2) };
+        const truePhase = state.phase;
+        phaseStart[truePhase] ??= { cargo: robot.stored.length, home: inZone, x: +robot.pos.x.toFixed(2),
+          zone_fuel: game.fuel.balls.filter(b => b.state === 'field' && b.pos.x < blueLineX).length };
+        // As measured live: of the frames whose stick asked for over 0.6 of full speed, how many found the
+        // robot (one frame later) still under 0.25 m/s. Live: 9.2%.
+        if (pushed) {
+          counts.pushes = (counts.pushes ?? 0) + 1;
+          if (Math.hypot(robot.vel.x, robot.vel.z) < .25) counts.stalls = (counts.stalls ?? 0) + 1;
+        }
+        pushed = false;
+        if (flaws?.frame(match, state, current, robot.stored.length / robot.cfg.storage.capacity)) return;
         const { controls, heading } = decide(state, policy, planner);
         if (process.env.FRSIM_TRACE) {
           // Opt-in per-step trace for debugging a controller: FRSIM_TRACE=path/to/trace.jsonl
@@ -312,7 +355,14 @@ async function main() {
           longestEmptyVolley = Math.max(longestEmptyVolley, emptyVolley);
         } else emptyVolley = 0;
         // The live key is Space in both cases. The game selects its target from the zone.
-        Object.assign(game.robot.cmd, command, { shoot: command.shoot || pass, pass: false });
+        const sent = { ...command, shoot: command.shoot || pass, pass: false };
+        if (flaws) flaws.send(match.t, sent);
+        else Object.assign(game.robot.cmd, sent);
+        pushed = Math.hypot(command.vx, command.vz) > .6 * robot.cfg.drive.maxSpeed;
+        const use = timeUse[truePhase] ??= { firing: 0, carrying: 0, empty: 0, away: 0 };
+        const loaded = robot.stored.length > 3;
+        use[loaded ? (command.shoot && inZone ? 'firing' : 'carrying') : 'empty'] += sampleSeconds;
+        if (!inZone) use.away += sampleSeconds;
         for (const reason of controls.reasons) guards[reason] = (guards[reason] ?? 0) + 1;
         const { x, z } = game.robot.pos;
         if (game.robot.stored.length >= .65 * game.robot.cfg.storage.capacity && underTrench(x, z, .12)) loadedTrench++;
@@ -338,11 +388,14 @@ async function main() {
       solo_plan: solo, solo_feed: feed, adaptive_cycles: adaptive, expert_cycles: expert, expert_route: args['expert-route'],
       params: expert ? params : null, recirc_trips: planner?.recirc?.trips ?? 0,
       hopper_false_full: Boolean(args['hopper-false-full']), keyboard_controls: keyboard, delay_frame: delayedFrame,
+      live_flaws: liveFlaws, live_flaw_frames: flaws?.counts ?? null,
       endgame_heading_dropout: headingDropout, heading_budget_s: headingBudget,
       reward: { robot_fuel: personalFuel, fuel_by_phase: robotFuel, active_drought_s: +activeDrought.toFixed(2),
         idle_cost_per_second: idleCost, foul_points_given: result.blue.foulPtsGiven,
         total: +(personalFuel - idleCost * activeDrought - result.blue.foulPtsGiven).toFixed(3) },
       phase_start: phaseStart, sample_hz: 1 / sampleSeconds,
+      time_use: Object.fromEntries(Object.entries(timeUse).map(([phase, use]) => [phase,
+        Object.fromEntries(Object.entries(use).map(([k, v]) => [k, +v.toFixed(1)]))])),
       longest_empty_volley_s: +(longestEmptyVolley * sampleSeconds).toFixed(2),
       fuel_by_phase: fuelByPhase, controls: counts, guards,
       traveled_m: +distance.toFixed(1), commanded_still_s: +(stopped * sampleSeconds).toFixed(1),

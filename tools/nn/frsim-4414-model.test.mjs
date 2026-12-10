@@ -17,6 +17,11 @@ test('the FRSim 4414 swaps the physical mechanisms for FRSim rate and capacity, 
   assert.equal(cfg.drive, real.drive);
   assert.equal(real.physical, '4414');
   assert.equal(real.storage.capacity, 88);
+  assert.deepEqual(cfg.intake, real.intake, 'the intake is the game\'s unless overridden');
+  const squeezed = frsim4414(real, { ...FRSIM_4414, intake: { squeeze: 1.5 } });
+  assert.equal(squeezed.intake.squeeze, 1.5);
+  assert.equal(squeezed.intake.width, real.intake.width);
+  assert.equal(real.intake.squeeze, undefined);
 });
 
 test('the FRSim 4414 holds 115 FUEL with its hopper out', async () => {

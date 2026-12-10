@@ -5,6 +5,7 @@
     "full_return": true,
     "edge_shots": true,
     "steady_trench": true,
-    "home_by_light": true
+    "home_by_light": true,
+    "hopper_spikes": true
   }
 }

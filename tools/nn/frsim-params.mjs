@@ -118,6 +118,8 @@ export const PARAMS = {
     help: 'Field play (trips to the best pile the camera sees) in the End Game only. Live the robot emptied its last load by 155-160 s and stood empty for the rest of the match.' },
 
   // Hopper sensing.
+  hopper_spikes: { default: false, kind: 'bool',
+    help: 'Hold back a hopper reading far above everything seen in the last 2.5 s until it has lasted 0.3 s. Live, a nearly empty hopper reads 0.35-1.0 in 40% of the neutral zone\'s frames, mostly one at a time, and one reading of 0.6 counted as a load until the robot shot. A real load rises at most 0.1 a frame.' },
   steady_trench: { default: false, kind: 'bool',
     help: 'Keep the TRENCH open once it is, until a trip\'s intake loads the robot or the hopper reading stays high 0.45 s. Live, single 0.28-0.34 readings of a nearly empty hopper shut it and the robot backed away from the opening for 1-2 s.' },
 

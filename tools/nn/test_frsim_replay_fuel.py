@@ -27,9 +27,12 @@ class ExpertReplayFuel(TestCase):
         self.assertEqual(layout(self.frames)['auto'], [24, 0, 200, 200, 0, 24])
 
     def test_fuel_comes_to_rest_close_to_the_hub(self):
-        past = sorted(r[0] for r in hub_rests(self.frames))
+        rests = hub_rests(self.frames)
+        past = sorted(r[0] for r in rests)
+        side = sorted(abs(r[1]) for r in rests)
         self.assertGreater(len(past), 1000)
         self.assertAlmostEqual(past[len(past) // 2], 2.41, delta=.1)
+        self.assertAlmostEqual(side[len(side) // 2], .8, delta=.1)
 
 
 class SimulatorTrace(TestCase):

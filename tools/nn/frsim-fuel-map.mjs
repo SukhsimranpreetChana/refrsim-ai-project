@@ -38,6 +38,15 @@ function blockedView(camera, point, [low, high]) {
   return true;
 }
 
+const occluderKinds = [...TRENCH_ARMS.map(() => 'arm'),
+  ...OBSTACLES.filter(box => box.kind === 'hub' || box.kind === 'trench').map(box => box.kind)];
+
+/** What stands between the camera and a FUEL at (x, z): 'hub', 'trench' or 'arm' (a TRENCH arm), or null. */
+export function viewBlocker(camera, x, z, height = .075) {
+  const index = occluders.findIndex(box => blockedView(camera, [x, height, z], box));
+  return index < 0 ? null : occluderKinds[index];
+}
+
 function visiblePatch(x, z, camera) {
   const hubDistance = Math.abs(Math.abs(x) - (HALF_L - HUB.fx));
   const bump = Math.abs(z) >= HUB.size / 2 && Math.abs(z) <= HUB.size / 2 + BUMP.width;

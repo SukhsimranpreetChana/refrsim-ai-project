@@ -6,8 +6,37 @@ import { Field } from '../../js/field.js';
 import { towerRect } from '../../js/nav.js';
 import { BUMPER_T, ROBOTS } from '../../js/robotConfigs.js';
 import { fieldNavigation, keyboardCommand, ShotTrigger } from './frsim-controls.mjs';
-import { DrivePlanner } from './frsim-drive-planner.mjs';
+import { DrivePlanner, HopperSpikes } from './frsim-drive-planner.mjs';
 import { ExpertCycles, expertPose, loadExpertRoute } from './frsim-expert-cycles.mjs';
+
+test('a hopper reading far above the last seconds is held until it lasts 0.3 s', () => {
+  const spikes = new HopperSpikes();
+  const at = (time, fill) => spikes.filter({ hopper_fill: fill }, time);
+  assert.equal(at(0, .05).hopper_fill, .05);
+  assert.equal(at(1 / 6, .06).hopper_fill, .06);
+  // One false 0.7 among low readings: the last believable reading stands in.
+  const spike = at(2 / 6, .7);
+  assert.equal(spike.hopper_fill, .06);
+  assert.equal(spike.hopper_spike, .7);
+  assert.equal(at(3 / 6, .04).hopper_fill, .04);
+  // A real load rises a little each frame and is never held.
+  let time = 3 / 6;
+  for (let fill = .1; fill <= .6; fill += .09) assert.equal(at(time += 1 / 6, fill).hopper_fill, fill);
+  // A loaded hopper that read 0 for a while is believed when its load shows again.
+  at(time += 1 / 6, 0);
+  at(time += 1 / 6, 0);
+  assert.equal(at(time += 1 / 6, .6).hopper_fill, .6);
+  // A high reading that lasts is a load after all.
+  const lasting = new HopperSpikes();
+  lasting.filter({ hopper_fill: .05 }, 0);
+  assert.equal(lasting.filter({ hopper_fill: .8 }, .17).hopper_fill, .05);
+  assert.equal(lasting.filter({ hopper_fill: .8 }, .33).hopper_fill, .05);
+  assert.equal(lasting.filter({ hopper_fill: .8 }, .50).hopper_fill, .8);
+  assert.equal(lasting.held, 2);
+  assert.equal(lasting.filter({ hopper_fill: null }, .67).hopper_fill, null);
+  assert.ok(new ExpertCycles({ params: { hopper_spikes: true } }).guard.spikes instanceof HopperSpikes);
+  assert.equal(new ExpertCycles().guard.spikes, null);
+});
 import { SoloPlanner, scoringWindow } from './frsim-solo-planner.mjs';
 
 const cfg = ROBOTS['4414'];

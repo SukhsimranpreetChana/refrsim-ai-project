@@ -4,8 +4,9 @@ An RBRP v2 replay stores every FUEL's position in its keyframes (about every 1.3
 between them carry only the robot). This reads those keyframes and reports what the simulator has to
 match:
 
-* where FUEL comes to rest after leaving the blue HUB, past the HUB's centre (the simulator's
-  ``--hub-exit-scale`` sets this: tools/nn/frsim-transfer.mjs, js/fuel.js hubExitScale);
+* where FUEL comes to rest after leaving the blue HUB, past the HUB's centre and to its side (the
+  simulator's ``--hub-exit-scale`` and ``--hub-exit-spread`` set these: tools/nn/frsim-transfer.mjs,
+  js/fuel.js hubExitScale and hubExitSpread);
 * how much FUEL lies on the carpet in each band of the field at every phase's start;
 * the robot's hopper count and capacity.
 
@@ -117,7 +118,8 @@ def summary(name, frames):
         past = [r[0] for r in rests]
         near = sum(1 <= d < 4 for d in past) / len(past)
         print(f'  FUEL out of the blue HUB: {len(rests)}  at rest {statistics.median(past):.2f} m past its centre '
-              f'(median; {100 * near:.0f}% within 1-4 m)')
+              f'and {statistics.median(abs(r[1]) for r in rests):.2f} m to the side (medians; '
+              f'{100 * near:.0f}% within 1-4 m past)')
     print('  carpet FUEL by band ' + ' '.join(f'[{lo:+.1f},{hi:+.1f})' for lo, hi in BANDS))
     for phase, bands in layout(frames).items():
         print(f'    {phase:10} {bands}')

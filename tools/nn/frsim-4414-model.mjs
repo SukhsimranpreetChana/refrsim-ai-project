@@ -24,5 +24,5 @@ export const FRSIM_4414 = { bps: 14, capacity: 115 };
 
 export function frsim4414(cfg, model = FRSIM_4414) {
   return { ...cfg, physical: undefined, storage: { ...cfg.storage, capacity: model.capacity },
-    shooter: { ...cfg.shooter, bps: model.bps } };
+    shooter: { ...cfg.shooter, bps: model.bps }, intake: { ...cfg.intake, ...model.intake } };
 }

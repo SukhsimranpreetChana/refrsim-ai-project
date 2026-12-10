@@ -13,8 +13,9 @@ It also trains one model on its own: `focus` plays the current code with the set
 frsim-focus.json in every match, with no champion and no challengers, and reports its record.
 
     python tools/nn/frsim-train.py status
-    python tools/nn/frsim-train.py focus --screen 0,0,2560,1384 --matches 20
-    python tools/nn/frsim-train.py focus --report
+    python tools/nn/frsim-train.py focus --screen 0,0,2560,1384 --matches 20 --target 700
+    python tools/nn/frsim-train.py focus --report --target 700
+    python tools/nn/frsim-train.py focus --sim
     python tools/nn/frsim-train.py play --screen 0,0,2560,1384
     python tools/nn/frsim-train.py live --screen 0,0,2560,1384 --matches 20
     python tools/nn/frsim-train.py sim --rounds 3 --workers 8
@@ -47,6 +48,12 @@ HISTORY_FILE = TRAINER_DIR / 'history.jsonl'
 STATE_FILE = TRAINER_DIR / 'state.json'
 CHECKPOINT = Path('js/nn/shared/all-robot-model.json')
 TARGET_FUEL = 1000
+# `focus --target`: a batch stops once its matches put the model clearly above or below the target.
+# Matches vary by about 55 FUEL (the two 20-match batches of 2026-12-09: 58 and 54), so the spread used
+# is never below FOCUS_SPREAD_FLOOR, and a verdict needs FOCUS_LEAST matches. One-sided 95%.
+FOCUS_SPREAD_FLOOR = 45.
+FOCUS_LEAST = 4
+FOCUS_Z = 1.645
 # One robot's FUEL in a 160 s match; the 1,251-point expert replay is half of this.
 PLAUSIBLE_MAX = 2400
 # A real HUD alliance total changes dozens of times; a frozen misread does not change at all.
@@ -55,6 +62,8 @@ CODE_PATHS = ['js', 'tools/nn', 'tools/node-env.mjs', 'tools/resolve-hook.mjs', 
 # Live left-trench start used by the 549-point match; the simulator benchmark starts there too.
 SIM_POSE = '-3.7415,-3.414,-.2803'
 SIM_SEEDS = (72601, 72602, 72603, 72604, 72605, 72606, 72607, 72608)
+# `focus --sim`: the focus model in the simulator's live mode (frsim-transfer.mjs --live), on these seeds.
+FOCUS_SIM_SEEDS = tuple(range(72601, 72617))
 
 # Approximate personal FUEL by period in the 1,242-point official 4414 solo replay, and a 1,000 plan.
 EXPERT_BY_PERIOD = {'auto': 155, 'transition': 53, 'shift1': 60, 'shift2': 309, 'shift3': 56, 'shift4': 306,
@@ -314,6 +323,39 @@ def summary(values):
     return {'n': len(values), 'mean': round(statistics.fmean(values), 1), 'sd': round(sd, 1) if sd else None}
 
 
+def target_check(scores, target, *, floor=FOCUS_SPREAD_FLOOR, least=FOCUS_LEAST, z=FOCUS_Z):
+    """Whether one version's matches put it above or below a target.
+
+    Returns (verdict, low, high), low-high being the range its true average lies in (95%, one-sided
+    at each end). 'above' once even the low end clears the target, 'below' once even the high end
+    misses it, otherwise 'evaluate'. The median must agree, so one outlier can't settle it."""
+    if not scores:
+        return 'evaluate', None, None
+    mean = statistics.fmean(scores)
+    spread = max(statistics.stdev(scores) if len(scores) > 2 else floor, floor)
+    half = z * spread / math.sqrt(len(scores))
+    low, high = mean - half, mean + half
+    if not target or len(scores) < least:
+        return 'evaluate', low, high
+    median = statistics.median(scores)
+    if low >= target and median >= target:
+        return 'above', low, high
+    if high < target and median < target:
+        return 'below', low, high
+    return 'evaluate', low, high
+
+
+def versus(scores, previous, *, floor=FOCUS_SPREAD_FLOOR, z=1.96):
+    """How far one version's average is from another's: (difference, low, high), low-high at 95%."""
+    if not scores or not previous:
+        return None
+    def variance(values):
+        return max(statistics.variance(values) if len(values) > 2 else floor ** 2, floor ** 2)
+    gap = statistics.fmean(scores) - statistics.fmean(previous)
+    half = z * math.sqrt(variance(scores) / len(scores) + variance(previous) / len(previous))
+    return gap, gap - half, gap + half
+
+
 def verdict(challenger, champion, *, confirm=3, margin=25., noise=60.):
     """Racing rule: drop clear losers after one match, promote only a confirmed improvement."""
     if not challenger:
@@ -479,6 +521,8 @@ def sim_command(root, candidate, champion, seed, args):
         cmd.append('--delay-frame')
     if args.hopper_occlusion:
         cmd.append('--hopper-occlusion')
+    if getattr(args, 'live_flaws', False):
+        cmd.append('--live')
     if candidate['params']:
         cmd.extend(['--params', json.dumps(candidate['params'], separators=(',', ':'))])
     return cmd
@@ -835,8 +879,10 @@ def cmd_focus(args):
     match plays today's code with one set of settings. Each code version keeps its own record, so a
     change shows up as a new row in the report."""
     if args.report:
-        print_focus()
+        print_focus(target=args.target)
         return 0
+    if args.sim:
+        return focus_sim(args)
     if sys.platform != 'win32':
         sys.exit('Live FRSim training needs Windows and the FRSim window.')
     fm = load_match_module()
@@ -877,14 +923,54 @@ def cmd_focus(args):
             reference = outcome['start_pose']
         row = record_live(model, outcome, log_path, reference, focus=True)
         played += 1
-        mine = summary(scores_for(read_history(), model['id'], 'live'))
-        print(f'  -> {row["score"]} ({row["score_source"]}, {row["reason"]}); this version so far {mine}',
+        scores = scores_for(read_history(), model['id'], 'live')
+        print(f'  -> {row["score"]} ({row["score_source"]}, {row["reason"]}); this version so far {summary(scores)}',
               file=sys.stderr, flush=True)
-    print_focus()
+        result, low, high = target_check(scores, args.target)
+        if result != 'evaluate':
+            print(f'  Stopping early: this version is {result} {args.target:.0f}. Over {len(scores)} matches its '
+                  f'average is {low:.0f}-{high:.0f} (95%).', file=sys.stderr, flush=True)
+            break
+    print_focus(target=args.target)
     return 0
 
 
-def print_focus(rows=None):
+def focus_sim(args):
+    """The focus model in the simulator's live mode: a forecast of its next batch, in a few minutes.
+
+    The live mode plays with the flaws measured in the live logs (frsim-live-flaws.mjs), live vision and
+    FRSim's HUB spread. It scored the 2026-12-09 models at 595 against 604 live (full_return) and 613
+    against 608 (the late focus), with the same spread between matches. It scores always_shoot about 40
+    lower where live had it level, in the lit shifts: the simulator's shooter can't show the spin-up a
+    held trigger saves, so a change to the trigger still needs live matches. Nothing is written to the
+    history."""
+    champion = load_json(CHAMPION_FILE, None)
+    model = focus_model()
+    params = json.loads(args.params) if args.params else model['params']
+    candidate = {**model, 'params': params}
+    seeds = FOCUS_SIM_SEEDS[:args.seeds]
+    options = argparse.Namespace(pose=SIM_POSE, delay_frame=True, hopper_occlusion=True, live_flaws=True)
+    print(f'Simulating {model["name"]} {params or "{}"} in live mode on {len(seeds)} seed{"s" if len(seeds) != 1 else ""}, {args.workers} at a time.',
+          file=sys.stderr, flush=True)
+    with ThreadPoolExecutor(max_workers=args.workers) as pool:
+        results = list(pool.map(lambda seed: run_sim(ROOT, candidate, champion, seed, options), seeds))
+    scores = [r['score'] for r in results if r['valid']]
+    if not scores:
+        sys.exit(f'The simulator failed: {results[0].get("detail")}')
+    print(f'Simulator, live mode: mean {statistics.fmean(scores):.0f} over {len(scores)} seed{"s" if len(scores) != 1 else ""} '
+          f'({min(scores)}-{max(scores)})')
+    periods = [r['fuel_by_period'] for r in results if r['valid']]
+    print('  by period ' + '  '.join(f'{p} {statistics.fmean(x.get(p, 0) for x in periods):.0f}'
+                                     for p in ('auto', 'transition', 'shift1', 'shift2', 'shift3', 'shift4', 'endgame')))
+    result, low, high = target_check(scores, args.target)
+    against = f'{result} {args.target:.0f}' if args.target and result != 'evaluate' else (
+        f'not settled against {args.target:.0f}' if args.target else 'no target set')
+    print(f'  true average {low:.0f}-{high:.0f} (95%): {against}. When calibrated, live ran within 10 of it '
+          '(604 against 595, 608 against 613).')
+    return 0
+
+
+def print_focus(rows=None, target=None):
     """The focus model's record: one line per code version, then its periods against the expert."""
     rows = read_history() if rows is None else rows
     mine = [r for r in rows if r.get('focus') and r['kind'] == 'live']
@@ -915,6 +1001,23 @@ def print_focus(rows=None):
         mean = statistics.fmean(scores)
         filled = int(30 * min(1, mean / TARGET_FUEL))
         print(f'  progress to {TARGET_FUEL}: [{"#" * filled}{"." * (30 - filled)}] mean {mean:.0f}, best {max(scores)}')
+        result, low, high = target_check(scores, target)
+        if not target:
+            verdict_text = 'no target set'
+        elif result == 'evaluate':
+            verdict_text = f'not settled against {target:.0f} yet'
+        else:
+            verdict_text = f'{result} {target:.0f}'
+        print(f'  true average {low:.0f}-{high:.0f} (95%, {len(scores)} matches): {verdict_text}')
+        order = list(versions)
+        at = order.index(current) if current in versions else len(order) - 1
+        if at > 0:
+            before = [r['score'] for r in versions[order[at - 1]] if r.get('valid')]
+            compared = versus(scores, before)
+            if compared:
+                gap, lo, hi = compared
+                settled = 'better' if lo > 0 else 'worse' if hi < 0 else 'not settled yet'
+                print(f'  against the version before ({order[at - 1]}): {gap:+.0f} ({lo:+.0f} to {hi:+.0f}, 95%): {settled}')
 
 
 # ---------------------------------------------------------------- analysis
@@ -1176,6 +1279,13 @@ def main():
     focus.add_argument('--keyboard-controls', action='store_true', help='drive with keys instead of a virtual Xbox pad')
     focus.add_argument('--matches', type=int, default=20)
     focus.add_argument('--report', action='store_true', help='print the focus model\'s record and stop')
+    focus.add_argument('--sim', action='store_true',
+                       help='forecast the focus model in the simulator\'s live mode instead of playing FRSim')
+    focus.add_argument('--params', help='with --sim: JSON settings to try instead of frsim-focus.json\'s')
+    focus.add_argument('--seeds', type=int, default=len(FOCUS_SIM_SEEDS), choices=range(1, len(FOCUS_SIM_SEEDS) + 1))
+    focus.add_argument('--workers', type=int, default=4)
+    focus.add_argument('--target', type=float, default=700.,
+                       help='stop once the matches show this version clearly above or below this average (0: never)')
 
     play = sub.add_parser('play', help='run the champion for one live match')
     live_options(play)
@@ -1217,7 +1327,7 @@ def main():
     pa.add_argument('--limit', type=int, default=0)
 
     args = parser.parse_args()
-    if args.command == 'focus' and not args.report and not args.screen:
+    if args.command == 'focus' and not args.report and not args.sim and not args.screen:
         parser.error('focus needs --screen (or --report)')
     if args.command == 'status':
         print_status()

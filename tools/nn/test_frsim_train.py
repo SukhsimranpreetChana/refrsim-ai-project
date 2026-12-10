@@ -390,5 +390,72 @@ class FocusTraining(TestCase):
         self.assertIn('mean 620, best 640', out.getvalue())
         self.assertNotIn('900', out.getvalue())
 
+    def test_the_simulator_forecast_plays_live_mode_and_judges_the_target(self):
+        import argparse
+        seen = []
+
+        def fake_run(root, candidate, champion, seed, options):
+            seen.append((candidate['params'], options.live_flaws, options.delay_frame))
+            return {'valid': True, 'score': 560 + seed % 7, 'fuel_by_period': {'auto': 50, 'endgame': 130}}
+        args = argparse.Namespace(params='{"full_return": true}', seeds=8, workers=2, target=700.)
+        out = io.StringIO()
+        with patch.object(train, 'run_sim', fake_run), patch.object(train, 'load_json', return_value={}), \
+                patch.object(train, 'focus_model', return_value={'id': 'f', 'name': 'focus', 'params': {}}), \
+                redirect_stdout(out):
+            self.assertEqual(train.focus_sim(args), 0)
+        self.assertEqual(len(seen), 8)
+        self.assertEqual(seen[0], ({'full_return': True}, True, True))
+        self.assertIn('Simulator, live mode: mean', out.getvalue())
+        self.assertIn('below 700', out.getvalue())
+        options = argparse.Namespace(pose='0,0,0', delay_frame=True, hopper_occlusion=True, live_flaws=True)
+        command = train.sim_command(Path(__file__).resolve().parent, {'params': {}}, {'route': 'r.json', 'adapter': 'a.json'}, 1, options)
+        self.assertIn('--live', command)
+
+
+class TargetCheck(TestCase):
+    """`focus --target` stops a batch once its matches settle which side of the target the model is on."""
+
+    def test_the_first_604_batch_is_below_700_after_four_matches(self):
+        batch = [645, 616, 657, 632, 513, 613, 641, 639, 593, 638]
+        self.assertEqual(train.target_check(batch[:3], 700)[0], 'evaluate')
+        result, low, high = train.target_check(batch[:4], 700)
+        self.assertEqual(result, 'below')
+        self.assertLess(high, 700)
+
+    def test_a_model_well_above_the_target_is_confirmed(self):
+        self.assertEqual(train.target_check([760, 745, 770, 755], 700)[0], 'above')
+
+    def test_a_model_near_the_target_keeps_playing(self):
+        self.assertEqual(train.target_check([690, 710, 700, 705, 695, 715], 700)[0], 'evaluate')
+
+    def test_a_wide_spread_or_one_outlier_cannot_settle_it(self):
+        self.assertEqual(train.target_check([560, 580, 590, 1000], 700)[0], 'evaluate')
+        self.assertEqual(train.target_check([760, 770, 780, 300], 700)[0], 'evaluate')
+
+    def test_no_target_never_stops(self):
+        result, low, high = train.target_check([500, 510, 505, 495, 500], 0)
+        self.assertEqual(result, 'evaluate')
+        self.assertLess(low, 502)
+        self.assertGreater(high, 502)
+
+    def test_against_the_version_before(self):
+        before = [645, 616, 657, 632, 513, 613, 641, 639, 593, 638, 671, 640, 592, 590, 584, 574, 542, 660, 595, 454]
+        gap, low, high = train.versus([660, 640, 687, 585], before)
+        self.assertAlmostEqual(gap, 39, delta=1)
+        self.assertLess(low, 0)
+        self.assertGreater(high, 0)
+        gap, low, high = train.versus([720, 735, 700, 745, 710, 730], before)
+        self.assertGreater(low, 0)
+        self.assertIsNone(train.versus([], before))
+
+    def test_the_report_shows_the_range_and_the_verdict(self):
+        rows = [{'time': '2026-12-09T12:00:00', 'kind': 'live', 'focus': True, 'valid': True, 'score': score,
+                 'candidate': {'id': 'new', 'params': {}}, 'fuel_by_period': None} for score in (600, 610, 590, 620)]
+        out = io.StringIO()
+        with patch.object(train, 'FOCUS_FILE', Path(__file__)), patch.object(train, 'focus_model', return_value={'id': 'new'}), \
+                redirect_stdout(out):
+            train.print_focus(rows, target=700)
+        self.assertIn('true average 568-642 (95%, 4 matches): below 700', out.getvalue())
+
 if __name__ == '__main__':
     main()

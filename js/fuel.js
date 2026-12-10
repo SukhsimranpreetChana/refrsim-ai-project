@@ -29,6 +29,7 @@ export class FuelManager {
     this.outQueue = [];
     this.chute = { blue: [], red: [] };
     this.hubExitScale = 1; // (FUEL's speed across the carpet as it leaves a HUB, scaled: update)
+    this.hubExitSpread = 0; // (and its direction turned by up to this many radians either way: update)
 
     const geo = new THREE.SphereGeometry(R, 16, 12);
     // (its glossy skin, and the foam under it where it's worn through: fuelSkin.js)
@@ -356,6 +357,14 @@ export class FuelManager {
           if (this.hubExitScale !== 1) {
             v.x *= this.hubExitScale;
             v.z *= this.hubExitScale;
+            b.body.setLinvel(v, true);
+          }
+          // (and can turn it either way, as FRSim's HUB spreads FUEL wider: hubExitSpread, 0 here)
+          if (this.hubExitSpread > 0) {
+            const turn = rand(-this.hubExitSpread, this.hubExitSpread), c = Math.cos(turn), sn = Math.sin(turn);
+            const vx = v.x * c - v.z * sn, vz = v.x * sn + v.z * c;
+            v.x = vx;
+            v.z = vz;
             b.body.setLinvel(v, true);
           }
           b.prevVel = { x: v.x, y: v.y, z: v.z };
