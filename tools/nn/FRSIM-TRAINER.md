@@ -477,6 +477,27 @@ Live mode now starts at 0.45 s (`start_delay_s`; `{"start_delay_s":0.93}` plays 
 
 **The dark-shift route, checked (2026-12-10).** In six traced live-mode matches the route crosses the pile behind our HUB three times between 91 and 97 s, and meets 21 FUEL a second along its dark-shift path (live: 19), taking in 33% (live: 41%). So the calibrated simulator's supply now matches live, and moving the sweep has little to find: the pile is smaller than the expert's because less FUEL goes through our HUB in shift 2, not because the route misses it.
 
+**Acting before AUTO trips the stall check.** The drive planner counts a robot as stalled once it has been told to move and hasn't covered 0.27 m in 0.72 s, and a stall at a TRENCH backs off and tries again. At AUTO's start that already takes about 0.57 s (a 0.14 s old frame, FRSim's 0.17 s input lag, and accelerating). Commanding 0.2 s or more before AUTO, while FRSim ignores the stick, would trip it inside the TRENCH. That needs the stall check to start from AUTO's real start first.
+
+### The route follower, re-tuned for live lag (2026-12-10)
+
+The numeric settings were tuned on the matched simulator, which had no lag. In live mode (AUTO from the countdown, 666), one change at a time, 24 paired seeds:
+
+| Change | Live mode | Change |
+|---|---|---|
+| `track_gain` 2.8 (3.35) | 699 | +40 (±15), better on 17 of 24 |
+| `track_gain` 2.4 | 692 | +34 (±11), 17 of 24 |
+| `track_gain` 2.8 with `route_lead_s` 0.15 | 691 | +33 (±15): the lead adds nothing |
+| `route_lead_s` 0.15 (0) | 681 | +22 (±14) |
+| `route_lead_s` −0.15 | 656 | −3 |
+| `track_gain` 4.0 | 608 | −51 |
+
+On all 48 seeds `track_gain` 2.8 scores **695 against 666** (+29, ±10), better on 33 of 48: AUTO 75 (72), transition 91 (85), shift 2 185 (181), shift 4 176 (157), End Game 154 (152). The gain pulls the robot back toward the route's pose; a frame is 0.14 s old when the controller sees it and FRSim acts 0.17 s after that, so at 3.35 a second the follower over-corrects and weaves. It's in the focus model.
+
+Live mode follows the route about as live does: the median distance from the robot to the route's target while following it is 0.35 m in AUTO (live 0.38), 0.19 m in shift 2 (0.22), 0.57 m in shift 3 (0.66) and 0.28 m in End Game (0.30), with live's tails longer (pose gaps and BUMPs). So the follower's lag is modelled closely enough for the gain to carry over, but it's still a forecast until the batch confirms it.
+
+**End Game's idle seconds.** In the traced matches the robot sits empty at home for about the last 5 s, with about 70 FUEL in our zone. But 31 of them lie within half a metre of the alliance wall and only about 25 anywhere a sweep can reach, so zone sweeps in End Game's last 8 s found no target worth driving to. Not kept.
+
 ## A simulator that plays like live (2026-12-09, night)
 
 Two 20-match batches averaged 607 and 604. The matched simulator scored the same code at 792 and 834, and it said dropping `always_shoot` would gain 42; live it changed nothing. A simulator that can't predict live results can't stand in for live batches, so every idea cost an hour in FRSim.

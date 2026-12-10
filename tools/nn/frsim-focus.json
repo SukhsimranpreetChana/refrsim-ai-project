@@ -6,6 +6,7 @@
     "edge_shots": true,
     "steady_trench": true,
     "home_by_light": true,
-    "hopper_spikes": true
+    "hopper_spikes": true,
+    "track_gain": 2.8
   }
 }
