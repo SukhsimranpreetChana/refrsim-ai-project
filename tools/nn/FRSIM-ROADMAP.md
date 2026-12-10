@@ -72,6 +72,27 @@ The options the decision layer compares:
 
 Each option's value is the FUEL it's expected to score before the current or next lit window ends, per second spent. The route's value comes from `routeOutlook`, the FUEL it will pass, discounted when the camera shows that FUEL is missing. On the recorded field the route keeps winning; on a changed field it loses on its own merits, with no special case needed. Every option's value is logged each tick, so a bad decision can be traced to the estimate that caused it.
 
+## Next: an AI that plays from what it sees (2026-12-10)
+
+The route can't react to another robot, a different FUEL layout or a lost second, and it tops out at the match it was recorded from. Phases 3 and 5 come forward: a decision layer that drives from what the robot sees, with weights learned from its best matches. Live mode now forecasts live scores within about 10, at about 8 matches a minute on this PC, so the AI can be built and trained in simulation and only confirmed live.
+
+Where it starts, live mode, 24 seeds:
+
+| | Score | AUTO | Transition | Shift 2 | Shift 4 | End Game |
+|---|---|---|---|---|---|---|
+| Route (focus model) | 699 | 75 | 92 | 189 | 176 | 152 |
+| Adaptive planner (`--adaptive-cycles`) | 344 | 59 | 6 | 123 | 100 | 49 |
+| Solo planner (`--solo-feed`) | 323 | 53 | 14 | 114 | 106 | 34 |
+| The network alone, 1 seed | 140 | | | | | |
+
+**How it learns from its best matches.** A single match's score swings about 55 by luck, and every live match so far played the same route, so copying the best of them only teaches the route. Instead, each generation plays 48-96 live-mode matches with its weights varied around the current ones, keeps the top fifth by score, and moves the weights toward what those matches used (the cross-entropy method). Seeds are paired across generations to cut the luck. Live matches do the same with small variations: the trainer logs each match's weights and score, the best live matches pull the weights between batches, and a change is kept only if live mode confirms it on paired seeds, so the model doesn't regress. Later, the best matches' observations and actions can train the network itself.
+
+- [ ] A decision layer that drives with no route: every ~0.3 s, value each option (collect a pile the map knows, go home and shoot, keep shooting, pass home in a dark shift) from pile size, travel time, hopper load and lit time left, with hysteresis. Navigation, crossings, aiming and the shot trigger stay as they are. Start with hand-set weights; beat the adaptive planner's 344.
+- [ ] The learning loop in live mode (cross-entropy method on the decision weights): beat 500, then the route's 695. Built 2026-12-10: the adaptive planner's 27 decision constants are weights (`--brain-weights`), and `frsim-learn.py` learns them from each generation's best fifth, saving to `frsim-brain.json` only what beats the best 24-seed check.
+- [ ] Let the live trainer play learned weights (`frsim-live-policy.mjs` builds the adaptive planner with the hand-set ones), each live match varied a little, the best live matches feeding the same learning.
+- [ ] A FUEL map learned across matches: where piles lie, by period, from every match's detections, so the robot goes for piles the camera can't see from where it is.
+- [ ] Play it live once it beats the route in live mode on paired seeds, with small variations each match and the best live matches steering the next batch.
+
 ## Roadmap
 
 ### Phase 0: reliable data

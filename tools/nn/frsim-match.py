@@ -109,9 +109,10 @@ class MatchLog:
 
 class LivePolicy:
     def __init__(self, path, adapter=None, *, solo_plan=False, solo_feed=False, code_root=ROOT, gamepad=None,
-                 expert_route=None, adaptive_cycles=False, params=None):
+                 expert_route=None, adaptive_cycles=False, params=None, brain_weights=None):
         self.path = path
         self.params = params
+        self.brain_weights = brain_weights
         self.code_root = code_root
         self.adapter = adapter
         self.solo_plan = solo_plan
@@ -153,6 +154,8 @@ class LivePolicy:
             command.extend(['--expert-route', str(self.expert_route.resolve())])
         if self.params:
             command.extend(['--params', json.dumps(self.params, separators=(',', ':'))])
+        if self.brain_weights:
+            command.extend(['--brain-weights', json.dumps(self.brain_weights, separators=(',', ':'))])
         self.process = subprocess.Popen(
             command,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding='utf-8', bufsize=1,
@@ -962,7 +965,8 @@ def run_batch(args, adapter, keyboard, log, baseline_root, gamepad=None, *, base
             heads = source / baseline_heads.relative_to(ROOT) if baseline else adapter
             route = None if baseline else args.expert_route
             with LivePolicy(checkpoint, heads, solo_feed=True, code_root=source, gamepad=gamepad,
-                            expert_route=route, adaptive_cycles=args.adaptive_cycles) as policy:
+                            expert_route=route, adaptive_cycles=args.adaptive_cycles,
+                            brain_weights=None if baseline else args.brain_weights_loaded) as policy:
                 revision = baseline_revision if baseline else saved
                 log_policy(args, policy, log, group=kind, commit=revision, field_markings=True)
                 if window:
@@ -1070,6 +1074,8 @@ def main():
     parser.add_argument('--keyboard-controls', action='store_true', help='start adaptive cycles with keyboard input')
     parser.add_argument('--expert-route', type=Path, help='select an expert route JSON file')
     parser.add_argument('--params', type=Path, help='expert-cycles controller parameters (see frsim-params.mjs)')
+    parser.add_argument('--brain-weights', type=Path,
+                        help='with --adaptive-cycles: the seeing AI\'s decision weights, such as tools/nn/frsim-brain.json')
     parser.add_argument('--game-build', default=None, help='FRSim build shown in the game menu, for the log')
     parser.add_argument('--drive-frame', choices=('camera', 'robot'), default='camera')
     parser.add_argument('--log', type=Path, default=Path('runs/frsim-4414-full-match.jsonl'),
@@ -1099,6 +1105,10 @@ def main():
     if args.params is not None and not (args.expert_cycles and args.params.is_file()):
         parser.error('--params needs --expert-cycles and an existing JSON file')
     params = json.loads(args.params.read_text(encoding='utf-8-sig')) if args.params else None
+    if args.brain_weights is not None and not (args.adaptive_cycles and args.brain_weights.is_file()):
+        parser.error('--brain-weights needs --adaptive-cycles and an existing JSON file')
+    brain = json.loads(args.brain_weights.read_text(encoding='utf-8-sig')) if args.brain_weights else None
+    args.brain_weights_loaded = brain.get('weights', brain) if brain else None
     if args.expert_route is not None:
         if not args.expert_cycles:
             parser.error('--expert-route requires --expert-cycles')
@@ -1134,7 +1144,7 @@ def main():
                     return run_batch(args, adapter, keyboard, log, baseline_root, gamepad, baseline_revision=revision)
             with LivePolicy(args.policy, adapter, solo_plan=args.solo_plan, solo_feed=args.solo_feed, gamepad=gamepad,
                             expert_route=args.expert_route, adaptive_cycles=args.adaptive_cycles,
-                            params=params) as policy:
+                            params=params, brain_weights=args.brain_weights_loaded) as policy:
                 log_policy(args, policy, log)
                 result, _ = run_match(args, keyboard, policy, log)
                 return result['reason']

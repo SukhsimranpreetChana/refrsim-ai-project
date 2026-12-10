@@ -1,5 +1,5 @@
 // Collect partial-observation demonstrations or play a transfer benchmark in the project simulator.
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, readFileSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import { parseArgs } from 'node:util';
 import { mulberry32, runGame } from '../headless.mjs';
@@ -92,6 +92,8 @@ async function main() {
     'solo-feed': { type: 'boolean' },
     'adaptive-cycles': { type: 'boolean' },
     'expert-cycles': { type: 'boolean' },
+    // The seeing AI's decision weights (frsim-adaptive-cycles.mjs BRAIN_WEIGHTS): JSON, or a file holding it.
+    'brain-weights': { type: 'string' },
     'expert-route': { type: 'string' },
     params: { type: 'string' },
     fps: { type: 'string', default: '6' },
@@ -161,6 +163,9 @@ async function main() {
   if (args['expert-route'] && !expert) throw new Error('--expert-route needs --expert-cycles');
   const route = args['expert-route'] ? loadExpertRoute(args['expert-route']) : undefined;
   if (args.params !== undefined && !expert) throw new Error('--params tunes the --expert-cycles controller');
+  if (args['brain-weights'] !== undefined && !adaptive) throw new Error('--brain-weights tunes the --adaptive-cycles controller');
+  const brain = args['brain-weights'] === undefined ? {} : JSON.parse(args['brain-weights'].trim().startsWith('{')
+    ? args['brain-weights'] : readFileSync(args['brain-weights'], 'utf8'));
   const params = loadParams(args.params);
   if (solo && (!args.benchmark || args.drive === 'legacy')) {
     throw new Error('Solo planning needs --benchmark with the pace or analog controller');
@@ -177,7 +182,8 @@ async function main() {
   const sampleSeconds = interval * PHYSICS_DT;
   const turnKeys = { j: 0, l: 0 };
   const counts = { lateral: 0, turns: 0, shoot: 0, feed: 0, frames: 0 };
-  const planner = adaptive ? new AdaptiveCycles(ROBOTS['4414'].drive.maxSpeed, { teacher: metadata.transfer?.replay_teacher })
+  const planner = adaptive ? new AdaptiveCycles(ROBOTS['4414'].drive.maxSpeed,
+      { teacher: metadata.transfer?.replay_teacher, weights: brain.weights ?? brain })
     : expert ? new ExpertCycles({ speed: ROBOTS['4414'].drive.maxSpeed, route, params }) : args.drive === 'legacy' ? null : new DrivePlanner({
     analog: args.drive === 'analog', solo, feed, headingBudget,
   });

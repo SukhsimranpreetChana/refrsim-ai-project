@@ -152,6 +152,7 @@ async function main() {
     'adaptive-cycles': { type: 'boolean' },
     'expert-route': { type: 'string' },
     params: { type: 'string' },
+    'brain-weights': { type: 'string' },
   } });
   if (files.length < 1 || files.length > 2) throw new Error('Pass a policy and optional transfer heads');
   const expert = Boolean(values['expert-cycles']);
@@ -162,16 +163,20 @@ async function main() {
   if (adaptive && (expert || !feed)) throw new Error('--adaptive-cycles requires --solo-feed and its own controller mode');
   if (routePath !== undefined && !expert) throw new Error('--expert-route requires --expert-cycles');
   if (values.params !== undefined && !expert) throw new Error('--params tunes the --expert-cycles controller');
+  if (values['brain-weights'] !== undefined && !adaptive) throw new Error('--brain-weights tunes the --adaptive-cycles controller');
+  const brain = values['brain-weights'] === undefined ? {} : JSON.parse(values['brain-weights']);
   const params = loadParams(values.params);
   const route = routePath === undefined ? undefined : loadExpertRoute(routePath);
   const { policy, metadata } = await loadLivePolicy(files[0], files[1]);
-  const planner = adaptive ? new AdaptiveCycles(robotCfg.drive.maxSpeed, { teacher: metadata.transfer?.replay_teacher })
+  const planner = adaptive ? new AdaptiveCycles(robotCfg.drive.maxSpeed,
+      { teacher: metadata.transfer?.replay_teacher, weights: brain.weights ?? brain })
     : expert ? new ExpertCycles({ route, params }) : new DrivePlanner({ solo, feed });
   const routeMetadata = route ? { path: resolve(routePath) } : expertRouteSource;
   console.log(JSON.stringify({ ...metadata, solo_plan: solo, solo_feed: feed, adaptive_cycles: adaptive,
     expert_route: expert ? routeMetadata : null,
     expert_route_either_trench: expert && !!route?.opposite_trench_opening,
-    expert_route_start: expert ? expertPose(0, route) : null, params: expert ? params : null }));
+    expert_route_start: expert ? expertPose(0, route) : null, params: expert ? params : null,
+    brain_weights: adaptive ? planner.weights : null }));
   const lines = createInterface({ input: process.stdin });
   for await (const line of lines) {
     if (line.trim()) console.log(JSON.stringify(decide(JSON.parse(line), policy, planner)));

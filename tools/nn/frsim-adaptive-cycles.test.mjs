@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { BLUE } from '../../js/constants.js';
 import { ROBOTS } from '../../js/robotConfigs.js';
-import { AdaptiveCycles } from './frsim-adaptive-cycles.mjs';
+import { AdaptiveCycles, BRAIN_WEIGHTS, brainWeights } from './frsim-adaptive-cycles.mjs';
 
 const cfg = ROBOTS['4414'];
 const movement = { vx: -.85, vz: 0, omega: 0, intake: true, shoot: true, pass: false, outtake: false };
@@ -199,4 +199,16 @@ test('the student can save a full load earlier when it predicts the passing wind
   assert.equal(reserve.solo_plan.kind, 'return_with_load');
   assert.equal(reserve.executed.pass, false);
   assert.equal(ordinary.executed.pass, true);
+});
+
+test('the seeing AI starts from its hand-set weights and takes learned ones within range', () => {
+  const defaults = brainWeights();
+  assert.equal(Object.keys(defaults).length, Object.keys(BRAIN_WEIGHTS).length);
+  assert.equal(defaults.travel_cost_field, 2.05);
+  assert.equal(brainWeights({ field_pace: 3.4 }).field_pace, 3.4);
+  for (const [name, [value, low, high]] of Object.entries(BRAIN_WEIGHTS)) {
+    assert.ok(low <= value && value <= high, `${name}'s default lies in its range`);
+  }
+  assert.throws(() => brainWeights({ field_pace: 9 }), /field_pace in 1\.\.4\.3/);
+  assert.throws(() => brainWeights({ fieldPace: 3 }), /Unknown brain weight fieldPace/);
 });

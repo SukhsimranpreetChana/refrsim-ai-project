@@ -1,0 +1,43 @@
+{
+  "about": "The seeing AI's decision weights, as frsim-learn.py last improved them: the best mean score on its 24 check seeds in live mode. --brain-weights tools/nn/frsim-brain.json plays them.",
+  "generation": 2,
+  "check_score": 414.3,
+  "check_periods": {
+    "auto": 117,
+    "transition": 6,
+    "shift1": 7,
+    "shift2": 123,
+    "shift3": 5,
+    "shift4": 91,
+    "endgame": 65
+  },
+  "weights": {
+    "shot_rate": 0.8534,
+    "take_share": 0.9305,
+    "min_gain_field": 6.7014,
+    "min_gain_home": 0.734,
+    "travel_slack": 0.0055,
+    "travel_cost_field": 1.9739,
+    "travel_cost_home": 1.0843,
+    "score_delay": 0.772,
+    "reserve_min_s": 3.9059,
+    "reserve_light_s": 2.9108,
+    "reserve_heavy_s": 0.6016,
+    "return_margin_s": 1.2208,
+    "volley_start_fill": 0.2881,
+    "volley_keep_fill": 0.1542,
+    "home_fuel_base": 7.9135,
+    "home_fuel_weight": 0.2778,
+    "leave_bias": 2.369,
+    "local_fill_max": 0.7176,
+    "leave_fill_max": 0.3791,
+    "leave_left_min": 3.0386,
+    "return_load": 17.0632,
+    "return_left_s": 1.7881,
+    "feed_fill": 0.7016,
+    "field_pace": 2.9995,
+    "home_pace": 2.3153,
+    "align_pace": 3.1632,
+    "hopper_spikes": 0.5365
+  }
+}

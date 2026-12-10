@@ -736,6 +736,31 @@ Tried on the calibrated simulator (24 seeds, against the focus model's 646):
 
 Lighter passing loses 18 even against `always_shoot` itself: it sends FUEL home earlier without taking in more. `pile_seek` has come out between −5 and +16 in four tests. The pass band (`pass_start_fuel`, `pass_stop_fuel`) was tried as settings and removed.
 
+## The seeing AI, and learning from its best matches (2026-12-10)
+
+The route replays one recorded match by the clock, so it can't react to another robot, a different FUEL layout or a lost second. The seeing AI is the adaptive planner (`--adaptive-cycles`, [frsim-adaptive-cycles.mjs](frsim-adaptive-cycles.mjs)): no route. Every frame it values the sweeps it can see or remembers (FUEL it would score before the window ends, minus what the trip costs), crosses BUMPs and TRENCHES, passes home in dark shifts, and decides when to head home and when to shoot.
+
+What it trades off is now a set of 27 weights, `BRAIN_WEIGHTS` (default, lowest, highest): how much a trip must gain, what a second of travel costs, how fast it sweeps, when it heads home before the light, which hopper reading starts a volley, and whether it filters false hopper readings. The defaults are the hand-set values it always had and play exactly as before. `--brain-weights '{"field_pace":3.2}'` (or a file such as `tools/nn/frsim-brain.json`) plays others.
+
+[frsim-learn.py](frsim-learn.py) learns them from the best matches (the cross-entropy method):
+
+1. A generation plays 24 weight sets, drawn around the current ones, each on the same 4 seeds in live mode. On/off switches start half on, half off, so both get tried.
+2. It keeps the best fifth by score and drops the rest, low outliers included.
+3. The weights, and how widely the next generation varies them, move toward what that fifth used.
+4. Every 2 generations the current weights play the 24 check seeds (the ones the route scores 699 on). They're saved to `frsim-brain.json` only when they beat the best check so far, so what's saved can't regress.
+
+One match swings by 55-70, so no single match moves the weights; a generation of 96 does. A generation takes about 3.5 minutes at 16 workers, and only 4 matches run at a time while a live batch (`frsim-train.py`) is running.
+
+```powershell
+py tools/nn/frsim-learn.py --generations 8
+```
+
+```powershell
+py tools/nn/frsim-learn.py --report
+```
+
+Where it started, live mode, 24 check seeds: 344 (route 699). It's weakest in End Game, where it spends 15 of 30 s sweeping our zone for FUEL against the walls with an empty hopper, and in the transition (6). On one seed, filtering false hopper readings alone took it from 293 to 418. After 2 generations of learning it scored **414** on the check seeds (AUTO 117 against 59): it had switched the false-reading filter on by itself, and was planning volleys at a higher shot rate and leaving home with fuller hoppers. The live trainer (`frsim-live-policy.mjs`) plays the adaptive planner with the hand-set weights; it can't play learned ones yet.
+
 ## Before the first run
 
 Set up FRSim, ViGEmBus, `vgamepad` and Tesseract as described in [frsim-4414-checkpoint.md](frsim-4414-checkpoint.md). Then find the capture rectangle of the FRSim window. The examples use `0,0,2560,1384`.
