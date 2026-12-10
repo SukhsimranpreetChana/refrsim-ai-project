@@ -89,7 +89,9 @@ Where it starts, live mode, 24 seeds:
 
 - [ ] A decision layer that drives with no route: every ~0.3 s, value each option (collect a pile the map knows, go home and shoot, keep shooting, pass home in a dark shift) from pile size, travel time, hopper load and lit time left, with hysteresis. Navigation, crossings, aiming and the shot trigger stay as they are. Start with hand-set weights; beat the adaptive planner's 344.
 - [ ] The learning loop in live mode (cross-entropy method on the decision weights): beat 500, then the route's 695. Built 2026-12-10: the adaptive planner's 27 decision constants are weights (`--brain-weights`), and `frsim-learn.py` learns them from each generation's best fifth, saving to `frsim-brain.json` only what beats the best 24-seed check.
-- [ ] Let the live trainer play learned weights (`frsim-live-policy.mjs` builds the adaptive planner with the hand-set ones), each live match varied a little, the best live matches feeding the same learning.
+- [x] Let the live trainer play learned weights: `frsim-match.py --adaptive-cycles --brain-weights tools/nn/frsim-brain.json`.
+- [ ] Vary each live match's weights a little and feed the best live matches into the same learning.
+- [ ] Clear our zone as fast as the route (AI 1.8-2.6 FUEL a second in lit shifts after the 2026-12-10 fixes, route 4.2-4.8): the route drives straight to the alliance wall firing, then runs along it facing it. 511 on the check seeds; route 699.
 - [ ] A FUEL map learned across matches: where piles lie, by period, from every match's detections, so the robot goes for piles the camera can't see from where it is.
 - [ ] Play it live once it beats the route in live mode on paired seeds, with small variations each match and the best live matches steering the next batch.
 

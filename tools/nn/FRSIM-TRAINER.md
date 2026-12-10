@@ -740,7 +740,7 @@ Lighter passing loses 18 even against `always_shoot` itself: it sends FUEL home 
 
 The route replays one recorded match by the clock, so it can't react to another robot, a different FUEL layout or a lost second. The seeing AI is the adaptive planner (`--adaptive-cycles`, [frsim-adaptive-cycles.mjs](frsim-adaptive-cycles.mjs)): no route. Every frame it values the sweeps it can see or remembers (FUEL it would score before the window ends, minus what the trip costs), crosses BUMPs and TRENCHES, passes home in dark shifts, and decides when to head home and when to shoot.
 
-What it trades off is now a set of 27 weights, `BRAIN_WEIGHTS` (default, lowest, highest): how much a trip must gain, what a second of travel costs, how fast it sweeps, when it heads home before the light, which hopper reading starts a volley, and whether it filters false hopper readings. The defaults are the hand-set values it always had and play exactly as before. `--brain-weights '{"field_pace":3.2}'` (or a file such as `tools/nn/frsim-brain.json`) plays others.
+What it trades off is now a set of 33 weights, `BRAIN_WEIGHTS` (default, lowest, highest): how much a trip must gain, what a second of travel costs, how fast it sweeps, when it heads home before the light, which hopper reading starts a volley, and whether it filters false hopper readings. The defaults are the hand-set values it always had and play exactly as before. `--brain-weights '{"field_pace":3.2}'` (or a file such as `tools/nn/frsim-brain.json`) plays others.
 
 [frsim-learn.py](frsim-learn.py) learns them from the best matches (the cross-entropy method):
 
@@ -759,7 +759,21 @@ py tools/nn/frsim-learn.py --generations 8
 py tools/nn/frsim-learn.py --report
 ```
 
-Where it started, live mode, 24 check seeds: 344 (route 699). It's weakest in End Game, where it spends 15 of 30 s sweeping our zone for FUEL against the walls with an empty hopper, and in the transition (6). On one seed, filtering false hopper readings alone took it from 293 to 418. After 2 generations of learning it scored **414** on the check seeds (AUTO 117 against 59): it had switched the false-reading filter on by itself, and was planning volleys at a higher shot rate and leaving home with fuller hoppers. The live trainer (`frsim-live-policy.mjs`) plays the adaptive planner with the hand-set weights; it can't play learned ones yet.
+Where it started, live mode, 24 check seeds: 344 (route 699). It's weakest in End Game, where it spends 15 of 30 s sweeping our zone for FUEL against the walls with an empty hopper, and in the transition (6). On one seed, filtering false hopper readings alone took it from 293 to 418. After 2 generations of learning it scored **414** on the check seeds (AUTO 117 against 59): it had switched the false-reading filter on by itself, and was planning volleys at a higher shot rate and leaving home with fuller hoppers. `frsim-match.py --adaptive-cycles --brain-weights tools/nn/frsim-brain.json` plays learned weights live, and the match log records them.
+
+### Three fixes from watching it play (2026-12-10)
+
+Traced on the check seeds against the route, the AI stocked our zone as well as the route did (173 FUEL there at shift 2's start, route 176) but cleared it at under half the rate: 1.8-2.0 FUEL a second in our zone in lit shifts, against the route's 4.2-4.8. Three rules, each a learnable weight:
+
+| Weight (default) | What it fixes | 24 check seeds, gen-2 weights |
+|---|---|---|
+| `auto_window_s` (10) | AUTO's scoring window stopped at AUTO's end, so a second trip never fitted; a solo robot wins AUTO and the transition is lit too. Transition 6 -> 23. | 414 -> 443 (+28 ±16) |
+| `home_dry_s` (3), `home_dry_rate` (1.5) | It swept our zone for FUEL against the walls with an empty hopper, scoring a FUEL every 2 s. Now, home and lit, scoring under 1.5 a second for 3 s sends it out. End Game 69 -> 107. | -> 461 (+18) |
+| `align_extra_s` (1.5), `align_intake` (1) | Lining up a wall sweep around the HUB timed out on arrival, so it took the wall the other way, intake up. Now line-ups get 1.5 s more and keep the intake down. | -> 506 (+45 ±15, better on 17/24) |
+
+Together +92 (±15), better on 21 of 24 seeds. `fire_sweeping` (firing the load while sweeping instead of standing still, as the route does) lost 25, so it's off; the learner can still try it. The route's End Game pilot (`frsim-expert-cycles.mjs`) plays `LEGACY_BRAIN`, the old values, so the route plays exactly as before.
+
+The learner's best weights on the old code (462, generation 10) score 511 on the new code, and the learning restarted from them. `--restart` keeps the old history as `runs/brain/learn-history-<time>.jsonl`.
 
 ## Before the first run
 

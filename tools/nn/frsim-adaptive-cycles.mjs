@@ -19,7 +19,8 @@ const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 /**
  * The decision weights of the seeing AI (`--brain-weights`): what this planner trades off when it chooses
  * where to collect, when to go home, when to shoot and when to pass. The defaults are the hand-set values it
- * has always used; frsim-learn.py tunes them from the best-scoring matches. [default, min, max] each.
+ * has always used, and since 2026-12-10 the AUTO window, dry-zone and line-up rules (FRSIM-TRAINER.md);
+ * frsim-learn.py tunes them from the best-scoring matches. [default, min, max] each.
  */
 export const BRAIN_WEIGHTS = Object.freeze({
   shot_rate: [.76, .4, 1.0],          // share of the shooter's rate a volley is planned at
@@ -49,6 +50,17 @@ export const BRAIN_WEIGHTS = Object.freeze({
   home_pace: [2.26, 1, 4.3],          // m/s sweeping our zone
   align_pace: [3.12, 1.5, 4.3],       // m/s lining up a neutral-zone sweep
   hopper_spikes: [0, 0, 1],           // > 0.5: hold back one-frame false hopper readings (frsim-drive-planner)
+  auto_window_s: [10, 0, 10],         // seconds of the lit transition counted in AUTO's scoring window
+  home_dry_s: [3, 1, 30],             // lit, in our zone this long scoring slower than home_dry_rate: go out
+  home_dry_rate: [1.5, 0, 6],         // ... FUEL a second (0: only when nothing scored at all)
+  fire_sweeping: [0, 0, 1],           // > 0.5: at home, fire the load while sweeping instead of standing still
+  align_extra_s: [1.5, 0, 4],         // extra seconds a sweep may take lining up before it counts as failed
+  align_intake: [1, 0, 1],            // > 0.5: keep the intake down while lining up a sweep in our zone
+});
+
+/** The 2026-12-09 planner's values for the rules added since, for controllers that must play as before. */
+export const LEGACY_BRAIN = Object.freeze({
+  auto_window_s: 0, home_dry_s: 30, home_dry_rate: 0, fire_sweeping: 0, align_extra_s: 0, align_intake: 0,
 });
 
 export function brainWeights(overrides = {}) {
@@ -217,6 +229,8 @@ class FuelDecision extends SoloPlanner {
     this.fullReads = 0;
     this.lastScore = null;
     this.lastGainAt = -Infinity;
+    this.outsideAt = -Infinity;
+    this.scoreLog = [];
     this.volleyAt = null;
     this.returnedAt = -Infinity;
     this.lastLook = -Infinity;
@@ -256,7 +270,9 @@ class FuelDecision extends SoloPlanner {
         : home({ ...robot, pos: target }, false).distance / (.81 * speed);
       const aimTime = Number.isFinite(input.yaw_rad) ? .16 + .25 * Math.abs(angle(target.face, robot.yaw)) : .36;
       const travel = pickupTime + returnTime + aimTime;
-      const visibleFuel = Math.min(capacity - load, w.take_share * target.fuel);
+      // Firing on the way to a home sweep makes room in the hopper before the first pickup.
+      const room = capacity - load + (local && w.fire_sweeping > .5 ? Math.min(load, rate * pickupTime) : 0);
+      const visibleFuel = Math.min(room, w.take_share * target.fuel);
       const carried = local ? 0 : load;
       const firstScore = local ? .38 + staging / (.81 * speed) + .46 * sweep / (.56 * speed) + aimTime : travel + w.score_delay;
       const withinWindow = Math.min(carried + visibleFuel, Math.max(0, left - firstScore) * rate);
@@ -300,7 +316,7 @@ class FuelDecision extends SoloPlanner {
     const sweep = distance(choice.target.entry ?? robot.pos, choice.target);
     this.job = { ...choice, stage: choice.exit ? 'depart' : choice.target.entry ? 'align' : 'sweep',
       until: input.capture_s + (choice.exit ? choice.exit.distance / 2.5 + 1.65
-        : Math.max(1.12, staging / 2.35 + sweep / 1.85 + .85)),
+        : Math.max(1.12, staging / 2.35 + sweep / 1.85 + .85) + (choice.target.entry ? this.w.align_extra_s : 0)),
       anchor: robot.pos, advanced: input.capture_s, review: input.capture_s + .67 };
     this.search = null;
     this.volleyAt = null;
@@ -427,7 +443,9 @@ class FuelDecision extends SoloPlanner {
         const collect = this.teacher && load < .68 * robot.cfg.storage.capacity && Number.isFinite(input.yaw_rad)
           && Math.abs(travel.omega) < 1.35 && this.fuelInReach(robot, input.fuel, travel);
         return this.plan(pass ? 'feed_stockpile' : job.local ? 'line_up_home_sweep' : 'line_up_midfield_sweep',
-          robot, job.target.entry, travel, { intake: pass || collect, pass, shoot: job.local && !off },
+          robot, job.target.entry, travel, {
+            intake: pass || collect || (job.local && this.w.align_intake > .5 && load < .9 * robot.cfg.storage.capacity),
+            pass, shoot: job.local && !off },
           { pickup: job.target, expected_fuel: job.target.fuel, predicted_fuel_scored: job.shots });
       }
     }
@@ -501,7 +519,9 @@ class FuelDecision extends SoloPlanner {
       return this.plan('clear_starting_trench', robot, target,
         { vx: 3.72, vz: clamp(3.6 * (target.z - robot.pos.z), -.68, .68) }, {}, { drive_crossing: true });
     }
-    const window = scoringWindow(input);
+    const lit = scoringWindow(input);
+    // A solo robot wins AUTO, so the transition after it is lit too: a load collected late in AUTO still scores.
+    const window = lit && phase === 'auto' && w.auto_window_s > 0 ? { ...lit, close: lit.close + w.auto_window_s } : lit;
     if (!window) {
       if (phase === 'auto' && input.inside_blue_zone === true) {
         const search = this.look(robot, input, 0, false, false);
@@ -534,6 +554,10 @@ class FuelDecision extends SoloPlanner {
       this.lastScore = input.scores.blue;
       this.lastGainAt = now;
     }
+    if (input.scores.blue != null) {
+      this.scoreLog.push([now, input.scores.blue]);
+      while (this.scoreLog.length > 2 && this.scoreLog[1][0] <= now - 31) this.scoreLog.shift();
+    }
     const raw = input.observed_hopper_fill;
     this.hopperLowAt = raw != null && raw < .15 && !input.high_hopper_fuel ? this.hopperLowAt ?? now : null;
     const packed = raw >= .77 || (input.high_hopper_fuel && raw >= .45);
@@ -545,6 +569,14 @@ class FuelDecision extends SoloPlanner {
     const visible = { ...input, fuel: this.motion.fuel.points };
     const nav = fieldNavigation(input.trench_open);
     const eta = home(robot, false).distance / (.81 * robot.cfg.drive.maxSpeed);
+    if (!inside) this.outsideAt = now;
+    // Our zone is dry when a lit HUB hasn't scored for a while with the robot home: what it can see there
+    // (FUEL pressed against the walls, mostly) isn't reaching the HUB, so the neutral zone is worth the trip.
+    const before = this.scoreLog.filter(([at]) => at <= now - w.home_dry_s).pop();
+    const gained = before && input.scores.blue != null ? input.scores.blue - before[1] : Infinity;
+    const dry = active && inside && phase !== 'auto' && now - this.outsideAt > w.home_dry_s
+      && gained <= w.home_dry_s * w.home_dry_rate;
+    if (dry && this.job?.local) this.job = null;
 
     const midfieldSight = input.opening_side && phase === 'auto' && active && visible.fuel.filter(([bx, bz]) =>
       bx > fieldX + .15 && bx <= .21 && bz * input.opening_side <= 3.05).length;
@@ -598,22 +630,30 @@ class FuelDecision extends SoloPlanner {
     }
     if (inside && active && this.job?.stage !== 'return' && (unloading
         || (volleyReady && (fill >= w.volley_start_fill || (this.volleyAt != null && !empty && fill >= w.volley_keep_fill))))) {
+      if (w.fire_sweeping > .5 && !unloading && !dry && fill < w.local_fill_max && this.job?.stage !== 'depart') {
+        const sweep = this.job?.local ? this.job : this.bestSweep(robot, model, visible, left, load, { local: true });
+        if (sweep && sweep.value >= -.7) {
+          if (this.job !== sweep) this.setJob(sweep, robot, input);
+          const plan = this.pursue(robot, model, visible, left, load, off);
+          if (plan) return plan;
+        }
+      }
       if (this.job?.stage !== 'depart') this.job = null;
       return this.score(robot, input);
     }
     const underway = this.pursue(robot, model, visible, left, load, off);
     if (underway) return underway;
     if (inside && active && now - this.returnedAt < 1.5) return this.score(robot, input);
-    const local = inside && (active || this.reserving) && fill < w.local_fill_max
+    const local = inside && (active || this.reserving) && fill < w.local_fill_max && !dry
       ? this.bestSweep(robot, model, visible, left, load, { local: true }) : null;
     let best = local;
-    if (inside && !this.reserving && (off || (fill < w.leave_fill_max && left > w.leave_left_min))) {
+    if (inside && !this.reserving && (off || dry || (fill < w.leave_fill_max && left > w.leave_left_min))) {
       const homeFuel = visible.fuel.filter(([x, z]) => x < homeX + .35 && Math.abs(z) < HALF_W).length;
-      const homeValue = off ? 0 : Math.max(local?.value ?? 0, (homeFuel - w.home_fuel_base) * w.home_fuel_weight);
+      const homeValue = off || dry ? 0 : Math.max(local?.value ?? 0, (homeFuel - w.home_fuel_base) * w.home_fuel_weight);
       for (const exit of exits(robot, input.trench_open)) {
         if (exit.distance / (.78 * robot.cfg.drive.maxSpeed) >= left - 1.1) continue;
         const choice = this.bestSweep(robot, model, visible, left, load, { local: false, feed: off, exit });
-        if (choice && choice.value > Math.max(homeValue + (off ? 0 : w.leave_bias), best?.value ?? 0)) {
+        if (choice && choice.value > Math.max(homeValue + (off || dry ? 0 : w.leave_bias), best?.value ?? 0)) {
           best = { ...choice, alternate: local?.shots ?? 0 };
         }
       }

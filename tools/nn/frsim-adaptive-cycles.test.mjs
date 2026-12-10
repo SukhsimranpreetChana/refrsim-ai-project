@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { BLUE } from '../../js/constants.js';
 import { ROBOTS } from '../../js/robotConfigs.js';
-import { AdaptiveCycles, BRAIN_WEIGHTS, brainWeights } from './frsim-adaptive-cycles.mjs';
+import { AdaptiveCycles, BRAIN_WEIGHTS, LEGACY_BRAIN, brainWeights } from './frsim-adaptive-cycles.mjs';
 
 const cfg = ROBOTS['4414'];
 const movement = { vx: -.85, vz: 0, omega: 0, intake: true, shoot: true, pass: false, outtake: false };
@@ -211,4 +211,13 @@ test('the seeing AI starts from its hand-set weights and takes learned ones with
   }
   assert.throws(() => brainWeights({ field_pace: 9 }), /field_pace in 1\.\.4\.3/);
   assert.throws(() => brainWeights({ fieldPace: 3 }), /Unknown brain weight fieldPace/);
+});
+
+test('the route\'s pilot can still play the 2026-12-09 planner', () => {
+  const legacy = brainWeights(LEGACY_BRAIN);
+  assert.equal(legacy.auto_window_s, 0);
+  assert.equal(legacy.align_intake, 0);
+  const current = brainWeights();
+  assert.equal(current.auto_window_s, 10, 'AUTO counts the lit transition by default');
+  assert.ok(current.home_dry_s < 30 && current.align_extra_s > 0);
 });

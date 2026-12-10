@@ -8,7 +8,7 @@ import { blueBumperEdge, feedLane, fieldNavigation, gamepadControl, GAMEPAD_TURN
 import { DrivePlanner } from './frsim-drive-planner.mjs';
 import { AdaptiveRefill } from './frsim-adaptive-refill.mjs';
 import { LiveCycles } from './frsim-live-cycles.mjs';
-import { AdaptiveCycles } from './frsim-adaptive-cycles.mjs';
+import { AdaptiveCycles, LEGACY_BRAIN } from './frsim-adaptive-cycles.mjs';
 import { defaultParams, validateParams } from './frsim-params.mjs';
 import { Recirculation } from './frsim-recirc.mjs';
 import { FieldDecisions } from './frsim-decisions.mjs';
@@ -321,7 +321,7 @@ export class ExpertCycles {
       && Math.hypot(control.executed.vx, control.executed.vz) <= 1.05;
     if (!atFinish && !canRefill) return null;
     this.nextPickupCheck = now + .72;
-    const pilot = new AdaptiveCycles(robot.cfg.drive.maxSpeed);
+    const pilot = new AdaptiveCycles(robot.cfg.drive.maxSpeed, { weights: LEGACY_BRAIN });
     pilot.motion.fuel = this.live.fuel;
     const decision = pilot.command(robot, model, input);
     const plan = decision.solo_plan;

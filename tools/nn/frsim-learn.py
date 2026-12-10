@@ -142,6 +142,8 @@ def learn(args):
     state = json.loads(STATE.read_text()) if STATE.exists() and not args.restart else fresh_state(
         schema, json.loads(args.start) if args.start else None)
     STATE.parent.mkdir(parents=True, exist_ok=True)
+    if args.restart and HISTORY.exists():
+        HISTORY.rename(HISTORY.with_name(f'learn-history-{time.strftime("%Y%m%d-%H%M%S")}.jsonl'))
     rnd = random.Random(args.seed + state['generation'])
     if state['best_check'] is None:
         workers = LIVE_BATCH_WORKERS if live_batch_running() else args.workers
