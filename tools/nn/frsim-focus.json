@@ -7,7 +7,6 @@
     "steady_trench": true,
     "home_by_light": true,
     "hopper_spikes": true,
-    "track_gain": 2.8,
     "endgame_trips": true
   }
 }

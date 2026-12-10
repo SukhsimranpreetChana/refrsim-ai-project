@@ -775,6 +775,20 @@ Together +92 (±15), better on 21 of 24 seeds. `fire_sweeping` (firing the load 
 
 The learner's best weights on the old code (462, generation 10) score 511 on the new code, and the learning restarted from them. `--restart` keeps the old history as `runs/brain/learn-history-<time>.jsonl`.
 
+### The 80-match batch of 2026-12-10, and track_gain back to 3.35
+
+The focus model with `track_gain` 2.8, `hopper_spikes` and `endgame_trips` (version `2eb1732c67`) averaged **659** over 80 live matches (640-679, 95%), +51 on the 608 before it. The simulator had forecast about 695. HUD score gained per period, against the three earlier batches (50 matches):
+
+| | AUTO | transition | shift 2 | shift 4 | End Game | after the buzzer |
+|---|---|---|---|---|---|---|
+| Earlier batches | 58-64 | 24-29 | 244 | 161 | 111 | 11 |
+| 2026-12-10 | **43** | 20 | 236 | 163 | 126 | **68** |
+
+- **End Game trips work.** The extra trip leaves the robot firing at the buzzer, and the FUEL still in flight then counts: 68 after the buzzer against 11, plus 15 more in End Game itself.
+- **AUTO lost 15.** The first AUTO volley scored 12 while the robot was home, against 22-29: it reached home 0.6 s later (7.0 s against 6.4) and fired while still creeping (0.13 m/s against 0.02). The robot was full 2.5-3.9 s into AUTO with the route already turned for home, so `full_return`, which only takes over while the route is still heading out, rarely did; the route's slower way home and a moving volley replaced it. The robot lagged the route: that's the softer follower. The simulator doesn't show it (AUTO 78 with 2.8, 73 with 3.35), likely because FRSim's robot answers the stick more slowly than the simulated one; live, 2.8 gained nothing in the shifts either (shift 2 236 against 244, shift 4 163 against 161). So `frsim-focus.json` drops `track_gain` (back to 3.35); the next batch confirms or rules it out.
+- **The countdown start rarely fired**: 13 of 80 matches started AUTO from the countdown (AUTO 55 in those), 67 from the HUD's label. The trainer usually first reads the countdown about a second into it. The Play again click is no anchor: AUTO starts 3.2-5.0 s after it.
+- Ruled out with the logs: the hopper filter (holds back 1% of true high readings in AUTO), the AUTO clock (within 0.1 s of elapsed time in both versions), and the inputs `full_return` reads (the same shares in both).
+
 ## Before the first run
 
 Set up FRSim, ViGEmBus, `vgamepad` and Tesseract as described in [frsim-4414-checkpoint.md](frsim-4414-checkpoint.md). Then find the capture rectangle of the FRSim window. The examples use `0,0,2560,1384`.
