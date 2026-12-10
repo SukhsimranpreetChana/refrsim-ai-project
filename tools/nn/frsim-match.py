@@ -63,8 +63,10 @@ PHASE_CLOCKS = {
 }
 SCORE_CEILING_BASE, SCORE_CEILING_RATE = 60, 14
 TELEOP_ORDER = ('transition', 'shift1', 'shift2', 'shift3', 'shift4', 'endgame')
-# FRSim pauses exactly 3 s between AUTO's end and the transition (all 9 replays of 2026-12-09).
+# FRSim pauses exactly 3 s between AUTO's end and the transition, and its countdown before AUTO lasts
+# exactly 3 s (all 9 replays of 2026-12-09).
 AUTO_GAP_SECONDS = 3.
+COUNTDOWN_SECONDS = 3.
 PREVIOUS_PHASE = {
     'auto': 'starting', 'transition': 'auto_scoring', 'shift1': 'transition', 'shift2': 'shift1',
     'shift3': 'shift2', 'shift4': 'shift3', 'endgame': 'shift4',
@@ -246,6 +248,8 @@ class LiveHud:
         self.match_seen_at = -math.inf
         # When AUTO's clock reaches 0, by the latest AUTO clock read.
         self.auto_end = None
+        # Capture time of the first read in the current run of countdown ('starting') reads.
+        self.countdown_at = None
 
     def update_clock(self, phase, clock):
         limits = PHASE_CLOCKS.get(phase)
@@ -279,6 +283,8 @@ class LiveHud:
                     phase = 'auto'
             if phase is not None:
                 self.update_clock(phase, clock)
+                if phase == 'starting' and self.phase != 'starting':
+                    self.countdown_at = self.job_time
                 self.phase = phase
                 self.updated = self.job_time
                 if phase in MATCH_PHASES:
@@ -344,8 +350,19 @@ class LiveHud:
         first of those seconds of the transition. The clock carried from its last change is late only by the
         time between reads. TELEOP's clock runs across every period, and the transition starts exactly 3 s
         after AUTO's clock reaches 0.
+
+        AUTO starts exactly 3 s after the countdown does. Its clock stays at 20 and both HUB badges are lit
+        through the countdown, so the countdown's first read is the only mark: AUTO has started by 3 s after
+        it, never later. The trainer acted a mean 0.93 s into AUTO waiting for the label; from that read it
+        acts at most one read interval in. The countdown must still have been read close to that start.
         """
         if not any(light is True for light in lights.values()):
+            return None
+        if not self.teleop and self.phase == 'starting' and self.countdown_at is not None:
+            start = self.countdown_at + COUNTDOWN_SECONDS
+            elapsed = timestamp - start
+            if 0 <= elapsed <= HUD_CLOCK_GRACE and self.updated >= start - HUD_MAX_AGE:
+                return 'auto', PHASE_CLOCKS['auto'][1], elapsed
             return None
         if fresh and self.teleop and self.phase in TELEOP_ORDER and estimated is not None:
             ahead = teleop_phase(estimated)

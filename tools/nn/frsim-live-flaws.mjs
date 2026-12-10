@@ -24,9 +24,12 @@ export function detectChance(x, z, camera) {
 }
 
 export const LIVE_FLAWS = Object.freeze({
-  // The trainer's first frame comes 0.33-1.17 s into AUTO (mean 0.93): it acts once the HUD reads AUTO
-  // and the robot has a pose. The robot first moves 1.39 s in; the expert's moves 0.1 s in.
-  start_delay_s: .93,
+  // The trainer's first frame came 0.33-1.17 s into AUTO (mean 0.93): it acted once the HUD read AUTO
+  // and the robot had a pose. The robot first moved 1.39 s in; the expert's moves 0.1 s in. Since
+  // 2026-12-10 the HUD reader starts AUTO 3 s after its first countdown read, at most one read interval
+  // (about 0.7-0.9 s) late, so about 0.45 s on average; re-measure after the next batch.
+  // {"start_delay_s":0.93} plays the reader as it was.
+  start_delay_s: .45,
   // FRSim's own input lag. The frame's age when the controller sees it (0.14 s) is --delay-frame.
   act_delay_s: .17,
   // The HUD's label was read a median 0.70 s late (shift 1 1.25 s), its clock about 0.2 s late (the reader

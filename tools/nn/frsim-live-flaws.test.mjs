@@ -39,8 +39,8 @@ test('a command acts after FRSim\'s input lag, and only the newest one that arri
 test('the trainer is blind at the start of AUTO and while the HUD still shows AUTO', () => {
   const flaws = new LiveFlaws({ ...LIVE_FLAWS, pose_gap_rate: 0, hopper_false_high_neutral: 0, hopper_false_high_zone: 0, hopper_false_high_lines: 0, act_delay_s: 0 }, 1);
   const auto = t => ({ isAuto: true, phaseTime: t, t });
-  assert.equal(flaws.frame(auto(.5), frame(.5, 'auto', 20), frame(.5, 'auto', 20), .5), true);
-  assert.deepEqual(flaws.due(.5), { vx: 0, vz: 0, omega: 0, intake: false, shoot: false, outtake: false, pass: false });
+  assert.equal(flaws.frame(auto(.3), frame(.3, 'auto', 20), frame(.3, 'auto', 20), .5), true);
+  assert.deepEqual(flaws.due(.3), { vx: 0, vz: 0, omega: 0, intake: false, shoot: false, outtake: false, pass: false });
   assert.equal(flaws.frame(auto(1.0), frame(1.0, 'auto', 19), frame(1.0, 'auto', 19), .5), false);
   for (let t = 1.2; t < 20; t += .5) flaws.frame(auto(t), frame(t, 'auto', 20 - Math.floor(t)), frame(t, 'auto', 20 - Math.floor(t)), .5);
   const teleop = t => ({ isAuto: false, phaseTime: t - 23, t });

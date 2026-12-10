@@ -299,6 +299,45 @@ class LiveRouteTest(TestCase):
             capture('auto_scoring', None, 102.4)
             self.assertNotEqual(between(105.2)['phase'], 'transition', 'no lit badge: the HUD may be gone')
 
+    def test_auto_starts_three_seconds_after_the_countdown_is_first_read(self):
+        # Live, the trainer acted a mean 0.93 s into AUTO, waiting for its label. The countdown's clock reads
+        # 20 throughout and both badges are lit, so its first read is the mark: AUTO has started 3 s after it.
+        match = load_match()
+        pixels = bytes(3 * match.WIDTH * match.HEIGHT)
+        hud = match.LiveHud(Mock())
+
+        def capture(phase, clock, stamp):
+            hud.job = Future()
+            hud.job.set_result((phase, clock, {}))
+            hud.job_time = stamp
+            return hud.observe(pixels, stamp, False)
+
+        def between(stamp):
+            hud.job = Future()
+            return hud.observe(pixels, stamp, False)
+
+        with patch.object(match, 'badge_light', return_value=True):
+            capture('starting', 20, 10.)
+            capture('starting', 20, 11.)
+            capture('starting', 20, 12.6)
+            self.assertEqual(between(12.9)['phase'], 'starting', 'not before 3 s after the first countdown read')
+            started = between(13.2)
+            self.assertEqual((started['phase'], started['clock_s'], started['clock_source']), ('auto', 20, 'predicted'))
+            self.assertAlmostEqual(started['clock_age_s'], .2)
+            self.assertEqual(between(14.3)['clock_s'], 19)
+            confirmed = capture('auto', 19, 14.4)
+            self.assertEqual((confirmed['phase'], confirmed['clock_source']), ('auto', 'hud'))
+
+            # A HUD that stops reading isn't carried into AUTO.
+            hud = match.LiveHud(Mock())
+            capture('starting', 20, 10.)
+            self.assertNotEqual(between(13.2)['phase'], 'auto', 'no fresh countdown read')
+        with patch.object(match, 'badge_light', return_value=None):
+            hud = match.LiveHud(Mock())
+            capture('starting', 20, 10.)
+            capture('starting', 20, 12.6)
+            self.assertEqual(between(13.2)['phase'], 'starting', 'no lit badge: the HUD may be gone')
+
     def test_score_reads_alternate_with_clock_reads(self):
         match = load_match()
         pool = Mock()

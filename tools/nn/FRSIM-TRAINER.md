@@ -463,6 +463,20 @@ FRSim runs a 3 s countdown before AUTO, and the HUD reads `starting` during it. 
 
 Holding the first command through the countdown's last second would win that back: about 17 FUEL of AUTO shooting, and a second trip that's home before the post-AUTO pause. It isn't built. The live policy only runs in playing phases, and the AUTO start check (`startedOnRoute`) would need to accept a robot that's already 2–3 m out of the TRENCH. It also needs a live check that FRSim really ignores input during the countdown.
 
+**Starting AUTO from the countdown (2026-12-10).** The countdown lasts exactly 3.0 s in all 9 replays. Through it the HUD's clock reads 20 and both HUB badges are lit (an old log with countdown frames), so nothing on screen marks the moment AUTO starts, and the trainer waited for the AUTO label: its first frame came a mean 0.93 s in. The HUD reader now notes when it first reads `starting` and starts AUTO 3 s later (`LiveHud.predict`, `clock_source` `predicted` until the label reads). The countdown began before that read, so this is never early and is late by at most one read interval (about 0.7–0.9 s), about 0.45 s on average. The countdown must still have been read within 1.45 s of that start. The start check already accepts a robot driven out of the TRENCH (`earlyReach`).
+
+Live mode, focus model, 48 paired seeds:
+
+| First frame | Live mode | Change | AUTO |
+|---|---|---|---|
+| 0.93 s (until now) | 646 | | 52 |
+| 0.45 s (the countdown read) | **666** | **+20** (±12) | 72 |
+| 0.10 s | 678 | +32 (±13) | 81 |
+
+Live mode now starts at 0.45 s (`start_delay_s`; `{"start_delay_s":0.93}` plays the old reader). Acting a little before the predicted start would be worth about 12 more, but only if FRSim ignores input during the countdown. Our logs never held input then; the expert's replay, moving from rest 0.1 s into AUTO, suggests it does. That's for a later batch, once this one has measured when the first frame really comes.
+
+**The dark-shift route, checked (2026-12-10).** In six traced live-mode matches the route crosses the pile behind our HUB three times between 91 and 97 s, and meets 21 FUEL a second along its dark-shift path (live: 19), taking in 33% (live: 41%). So the calibrated simulator's supply now matches live, and moving the sweep has little to find: the pile is smaller than the expert's because less FUEL goes through our HUB in shift 2, not because the route misses it.
+
 ## A simulator that plays like live (2026-12-09, night)
 
 Two 20-match batches averaged 607 and 604. The matched simulator scored the same code at 792 and 834, and it said dropping `always_shoot` would gain 42; live it changed nothing. A simulator that can't predict live results can't stand in for live batches, so every idea cost an hour in FRSim.
@@ -487,7 +501,7 @@ FRSim's HUD score doesn't change during a dark shift. Points credited after the 
 ### Live mode
 
 `frsim-transfer.mjs --live` ([frsim-live-flaws.mjs](frsim-live-flaws.mjs)) plays with those flaws:
-- no frame before 0.93 s into AUTO;
+- no frame before 0.93 s into AUTO (0.45 s since the HUD reader starts AUTO from the countdown, 2026-12-10);
 - commands act 0.17 s after they're sent;
 - the HUD's phase and clock come 0.7 s late, and the trainer waits while the HUD still shows AUTO;
 - position gaps release every input;
