@@ -496,6 +496,18 @@ On all 48 seeds `track_gain` 2.8 scores **695 against 666** (+29, ±10), better 
 
 Live mode follows the route about as live does: the median distance from the robot to the route's target while following it is 0.35 m in AUTO (live 0.38), 0.19 m in shift 2 (0.22), 0.57 m in shift 3 (0.66) and 0.28 m in End Game (0.30), with live's tails longer (pose gaps and BUMPs). So the follower's lag is modelled closely enough for the gain to carry over, but it's still a forecast until the batch confirms it.
 
+### End Game's last seconds (2026-12-10)
+
+Watching live, the robot seemed to stop 3–10 s before the match ended. The trainer doesn't stop: in every match of the last batch it sent input until the HUD's clock read 0 and only then saw the end. The robot was parked at home with an empty hopper, still holding the trigger, because End Game's refill makes exactly two trips and the route ends with a parked volley. Over the 50 live matches of 2026-12-09 it sat home and empty for the last 5.7 s (median; 0–9.4 s), more than 6.5 s in 14 of them.
+
+`endgame_trips` (in the focus model) goes out again once the second load is out and the hopper reads low, if a trip still has 6.5 s to come home and shoot (`endgame_trip_s`). It waits until the trip's estimated load has had time to be fired (12 a second), because a loaded hopper can read 0 for seconds while the camera can't see into it; the first version left with 52–67 FUEL aboard. An extra trip that finds no sweep comes home. In live mode the second load lasts until about 3 s before the end, so it never fires there: the same 699 on 24 seeds, at 6.5 s or 5.5 s. It's for the live matches where the robot comes home lighter. A trip takes at least 4.8 s, so the shorter idle ends stay.
+
+| Tried, 24 seeds (base 699, `track_gain` 2.8) | Live mode | Change |
+|---|---|---|
+| `endgame_trips` | 699 | 0 (never fires in the simulator) |
+| `play_endgame` (field-play trips in End Game) | 680 | −18 (±6), End Game 134 against 152 |
+| No false zeros from the hopper (`--hopper-occlusion` off) | 689 | −10 (±13): the remaining hopper noise costs nothing |
+
 **End Game's idle seconds.** In the traced matches the robot sits empty at home for about the last 5 s, with about 70 FUEL in our zone. But 31 of them lie within half a metre of the alliance wall and only about 25 anywhere a sweep can reach, so zone sweeps in End Game's last 8 s found no target worth driving to. Not kept.
 
 ## A simulator that plays like live (2026-12-09, night)

@@ -119,7 +119,8 @@ export class ExpertCycles {
     this.lastSeen = null;
     this.heading = null;
     this.refillOffsets = new Map();
-    this.adaptiveRefill = route.adaptive_refill ? new AdaptiveRefill(route.adaptive_refill) : null;
+    this.adaptiveRefill = route.adaptive_refill ? new AdaptiveRefill({ ...route.adaptive_refill,
+      moreTrips: Boolean(this.params.endgame_trips), lastTripS: this.params.endgame_trip_s }) : null;
     this.live = route.live_cycles ? new LiveCycles(this.speed, this.params) : null;
     this.recirc = this.params.recirc ? new Recirculation(this.params, this.speed) : null;
     const decisions = new FieldDecisions(this.params, this.speed);

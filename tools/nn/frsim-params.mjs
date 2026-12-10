@@ -116,6 +116,10 @@ export const PARAMS = {
     help: 'Seconds the robot aims to be home before the HUB lights.' },
   play_endgame: { default: false, kind: 'bool',
     help: 'Field play (trips to the best pile the camera sees) in the End Game only. Live the robot emptied its last load by 155-160 s and stood empty for the rest of the match.' },
+  endgame_trips: { default: false, kind: 'bool',
+    help: 'After End Game\'s second refill trip, go out again whenever the hopper reads low and a trip still has time to come home and shoot. Live the robot sat empty at home for the last 5.7 s (median of 50 matches, up to 9.4 s).' },
+  endgame_trip_s: { default: 6.5, min: 4.0, max: 10.0, kind: 'float', requires: 'endgame_trips',
+    help: 'Seconds left in the match below which no new End Game trip starts.' },
 
   // Hopper sensing.
   hopper_spikes: { default: false, kind: 'bool',

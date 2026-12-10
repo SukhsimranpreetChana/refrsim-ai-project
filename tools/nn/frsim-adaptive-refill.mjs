@@ -64,7 +64,7 @@ function selectRefill(input, first, time, config) {
       const available = raw * 106 + intakeScore(route, visible) * (config.visibilityFactor ?? 1.54);
       const potential = Math.min(110, available, Math.max(0, canShootUntil - home - .48) * 12.3);
       const value = potential - (config.travelCost ?? 1.45) * (home - time);
-      if (!best || value > best.value) best = { route, value, arrival: home };
+      if (!best || value > best.value) best = { route, value, arrival: home, load: potential };
     }
   }
   return best;
@@ -91,18 +91,30 @@ export class AdaptiveRefill {
         this.arrival = chosen.arrival;
       }
     }
-    if (this.mode === "first" && input.inside_blue_zone && x < -5.05 && time > this.arrival - .24) {
+    // endgame_trips: once the second load is out, go again while a trip still has time to come home and
+    // shoot. Live, the robot sat empty at home for the last 5.7 s (median of 50 matches) after its second.
+    // The trip's own load estimate sets how long it takes to fire (about 12 a second): a loaded hopper
+    // can read 0 for seconds while the camera can't see into it.
+    const again = this.mode === "second" && this.settings.moreTrips && input.inside_blue_zone && x < -5.05
+      && time > this.arrival + Math.max(.5, (this.load ?? 0) / 12);
+    if ((this.mode === "first" && input.inside_blue_zone && x < -5.05 && time > this.arrival - .24) || again) {
       const fill = input.observed_hopper_fill ?? input.remembered_fill;
       if (Number.isFinite(fill) && fill < (this.settings.leaveFill ?? .18)) this.lowSince ??= time;
       else this.lowSince = null;
-      const ready = time > this.arrival + 4.4 && this.lowSince !== null && time - this.lowSince >= .44;
-      if ((ready && time >= 145.30) || time >= (this.settings.repeatAt ?? 147.0)) {
+      const low = this.lowSince !== null && time - this.lowSince >= .44;
+      const ready = time > this.arrival + 4.4 && low;
+      const go = again ? low && time <= 163 - (this.settings.lastTripS ?? 6.5)
+        : (ready && time >= 145.30) || time >= (this.settings.repeatAt ?? 147.0);
+      if (go) {
+        this.lowSince = null;
         const lane = Math.sign(z) * 1.54;
         this.mode = "outbound";
         this.path = [
           row(time, x, z, input.yaw_rad ?? Math.PI),
           row(time + .45, -5.16, lane, 0),
           row(time + 1.81, -2.10, lane, 0),
+          // An extra trip that finds no sweep worth taking comes back instead of waiting out the match.
+          ...(again ? [row(time + 2.4, -2.10, lane, Math.PI), row(time + 3.8, -5.28, lane, Math.PI)] : []),
         ];
       }
     }
@@ -111,6 +123,7 @@ export class AdaptiveRefill {
       if (chosen) {
         this.path = chosen.route;
         this.arrival = chosen.arrival;
+        this.load = chosen.load;
         this.mode = "second";
       }
     }
