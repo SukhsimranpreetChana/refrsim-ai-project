@@ -789,6 +789,28 @@ The focus model with `track_gain` 2.8, `hopper_spikes` and `endgame_trips` (vers
 - **The countdown start rarely fired**: 13 of 80 matches started AUTO from the countdown (AUTO 55 in those), 67 from the HUD's label. The trainer usually first reads the countdown about a second into it. The Play again click is no anchor: AUTO starts 3.2-5.0 s after it.
 - Ruled out with the logs: the hopper filter (holds back 1% of true high readings in AUTO), the AUTO clock (within 0.1 s of elapsed time in both versions), and the inputs `full_return` reads (the same shares in both).
 
+## Training like Nexto: PPO over the seeing AI's behaviours (2026-12-13)
+
+Rocket League's best bots (Necto, Nexto, and the rlgym-ppo family) learn by reinforcement learning in RLGym: PPO, a fast simulator run in many copies, an observation builder, a lookup table of actions each held for a few ticks, and rewards from game events. [frsim-ppo.py](frsim-ppo.py) does the same for FRSim:
+
+| RLGym | Here |
+|---|---|
+| RocketSim, many instances | `frsim-transfer.mjs` in live mode, 20 matches at a time |
+| Observation builder | `optionObservation` in [frsim-option-policy.mjs](frsim-option-policy.mjs): 36 numbers from what the live robot has (pose, hopper reading, HUD, FUEL it has seen, the AI's best sweep and trip) |
+| Lookup-table actions, repeated | every 0.5 s one of 7 behaviours: `ai` (the hand-written AI's own choice), `fire`, `home_sweep`, `field_trip`, `go_home`, `pass_home`, `wall_run`; ones that can't apply are masked |
+| Rewards | points scored after each choice |
+| PPO learner | PyTorch on the GPU (`.venv`), GAE over 50 s, clip 0.2 |
+
+Because `ai` starts out the likely choice, training starts at the AI's 547 and learns when overriding it pays. Every 5 rounds the greedy policy plays the 24 check seeds; `frsim-option-policy.json` is rewritten only when it beats the best check, so it can't regress. Matches play it with `--option-policy tools/nn/frsim-option-policy.json`.
+
+```powershell
+C:\Users\sukhs\Documents\GitHub\refrsim-ai-project\.venv\Scripts\python.exe tools/nn/frsim-ppo.py --rounds 150
+```
+
+`--report` shows the rounds; a round is 60 exploring matches, about 2 minutes. State is in `runs/ppo/` and a run continues where it stopped.
+
+`wall_run` is the route's way of clearing our zone: run the alliance wall's stretch holding the most seen FUEL, facing the wall, intake down, firing when lit. Forced whenever the wall held 6 or more FUEL it scored 510, below the AI's 547, so it's left to PPO to find when it pays. With 6 options the first 5 rounds learned to avoid harmful overrides (entropy 0.37 -> 0.24) but the greedy policy still matched the AI (547).
+
 ## Before the first run
 
 Set up FRSim, ViGEmBus, `vgamepad` and Tesseract as described in [frsim-4414-checkpoint.md](frsim-4414-checkpoint.md). Then find the capture rectangle of the FRSim window. The examples use `0,0,2560,1384`.

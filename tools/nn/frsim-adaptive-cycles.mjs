@@ -6,6 +6,7 @@ import { feedLane, fieldNavigation, gamepadControl, GAMEPAD_TURN_RATE, keyboardC
 import { DrivePlanner } from './frsim-drive-planner.mjs';
 import { LiveCycles } from './frsim-live-cycles.mjs';
 import { railSweep, scoringWindow, SoloPlanner, sweepCandidates } from './frsim-solo-planner.mjs';
+import { DECIDE_S, OPTIONS, optionObservation } from './frsim-option-policy.mjs';
 
 const hub = Field.hubCenter(BLUE).x;
 const homeX = Field.allianceLineX(BLUE) - .62;
@@ -128,6 +129,22 @@ function freeSegments(nav, point, low, high) {
   return segments;
 }
 
+/**
+ * The route's way of clearing our zone (4-5 FUEL a second against the AI's 2): run the alliance wall's longest clear
+ * stretch facing the wall, intake down, firing when lit. Passes and HUB outflow pile up there, often out of sight.
+ */
+function wallRun(robot, nav, fuel) {
+  const path = -HALF_L + .64;
+  const point = at => ({ x: path, z: at });
+  const along = ([lo, hi]) => fuel.filter(([x, z]) => x < -HALF_L + 1.05 && z >= lo - .3 && z <= hi + .3).length;
+  const [lo, hi] = freeSegments(nav, point, -3.43, 3.43).filter(([a, b]) => b - a >= 1.2)
+    .sort((a, b) => along(b) - along(a))[0] ?? [];
+  if (lo == null || along([lo, hi]) < 6) return null;
+  const direction = Math.abs(robot.pos.z - lo) <= Math.abs(robot.pos.z - hi) ? 1 : -1;
+  const entry = point(direction > 0 ? lo : hi);
+  return { ...point(direction > 0 ? hi : lo), entry, face: Math.atan2(-.28 * direction, -1), fuel: 0, rail: true, wall: true };
+}
+
 function homeSweeps(robot, input, nav) {
   const candidates = sweepCandidates(robot, input, nav, true, -HALF_L + .55, homeX, true, { maxRun: 4.85 });
   const rail = railSweep(robot, input, nav);
@@ -235,6 +252,89 @@ class FuelDecision extends SoloPlanner {
     this.returnedAt = -Infinity;
     this.lastLook = -Infinity;
     this.lane = null;
+    this.selector = null;
+    this.nextDecision = -Infinity;
+    this.option = null;
+  }
+
+  /** Every DECIDE_S, ask the learned policy (frsim-option-policy.mjs) which behaviour to run, then run it. */
+  policyStep(robot, model, input, visible, s) {
+    const { now, inside, off, active, left, load } = s;
+    if (now >= this.nextDecision) {
+      this.nextDecision = now + DECIDE_S;
+      const local = inside && (active || this.reserving)
+        ? this.bestSweep(robot, model, visible, left, load, { local: true }) : null;
+      let field = null;
+      if (inside) {
+        for (const exit of exits(robot, input.trench_open)) {
+          if (exit.distance / (.78 * robot.cfg.drive.maxSpeed) >= left - 1.1 && !off) continue;
+          const choice = this.bestSweep(robot, model, visible, left, load, { local: false, feed: off, exit });
+          if (choice && (!field || choice.value > field.value)) field = choice;
+        }
+      } else {
+        field = this.bestSweep(robot, model, visible, left, load, { local: false, feed: off, reserve: this.reserving });
+      }
+      const fuel = visible.fuel;
+      const recent = this.scoreLog.filter(([at]) => at <= now - 3).pop();
+      const rate = recent && input.scores.blue != null ? (input.scores.blue - recent[1]) / 3 : 0;
+      const obs = optionObservation({ ...s, phase: input.phase, reserving: this.reserving, clock: input.clock_s,
+        x: robot.pos.x, z: robot.pos.z, yaw: input.yaw_rad, full: this.fullReads >= 2,
+        homeFuel: fuel.filter(([x, z]) => x < homeX + .35 && Math.abs(z) < HALF_W).length,
+        fieldFuel: fuel.filter(([x]) => x > fieldX).length, wallFuel: fuel.filter(([x]) => x < -HALF_L + .9).length,
+        local, field, rate, sinceScore: now - this.lastGainAt,
+        job: this.job ? (this.job.local ? 'local' : 'field') : null });
+      const wall = inside && (active || this.reserving) ? wallRun(robot, fieldNavigation(false), fuel) : null;
+      const valid = [true, inside && active && !s.empty, Boolean(local), Boolean(field), !inside, off && !this.reserving,
+        Boolean(wall)];
+      const { action, logp, value } = this.selector.choose(obs, valid);
+      this.selector.steps.push({ t: +now.toFixed(3), obs: obs.map(v => +v.toFixed(4)), valid: valid.map(Number), action,
+        logp: +logp.toFixed(5), value: +value.toFixed(4), score: input.scores.blue ?? null });
+      this.option = { action, local, field, wall };
+    }
+    return this.runOption(robot, model, input, visible, s);
+  }
+
+  runOption(robot, model, input, visible, { inside, off, left, load }) {
+    const option = this.option;
+    switch (OPTIONS[option?.action ?? 0]) {
+      case 'fire':
+        return inside ? this.score(robot, input) : null;
+      case 'home_sweep':
+        if (!inside) return null;
+        if (!this.job?.local) {
+          if (!option.local) return null;
+          this.setJob(option.local, robot, input);
+          option.local = null;
+        }
+        return this.pursue(robot, model, visible, left, load, off);
+      case 'field_trip':
+        if (!this.job || this.job.local) {
+          if (!option.field) return null;
+          this.setJob(option.field, robot, input);
+          option.field = null;
+        }
+        return this.pursue(robot, model, visible, left, load, off);
+      case 'go_home':
+        return inside ? null : this.returnHome(robot, input);
+      case 'wall_run':
+        if (!inside) return null;
+        if (!this.job?.target?.wall) {
+          if (!option.wall) return null;
+          this.setJob({ target: option.wall, local: true, value: 0, shots: 0, travel: 0 }, robot, input);
+          option.wall = null;
+        }
+        return this.pursue(robot, model, visible, left, load, off);
+      case 'pass_home':
+        if (!off) return null;
+        if (inside) {
+          const exit = exits(robot, input.trench_open).sort((a, b) => a.distance - b.distance)[0];
+          const { point, travel } = this.crossing(robot, input, exit, false);
+          return this.plan('depart_to_feed', robot, point, travel, {}, { drive_crossing: true });
+        }
+        return feedLane(robot.pos.x, robot.pos.z) ? this.plan('feed_stockpile', robot, null, {}, { pass: true }) : null;
+      default:
+        return null;
+    }
   }
 
   plan(kind, robot, target, travel = {}, mechanisms = {}, details = {}) {
@@ -615,6 +715,11 @@ class FuelDecision extends SoloPlanner {
         || (load >= 7 && left <= eta + w.return_margin_s + load / (.71 * robot.cfg.shooter.bps)))) {
       if (this.job?.stage !== 'return') return this.returnHome(robot, input);
     }
+    if (this.selector) {
+      const chosen = this.policyStep(robot, model, input, visible,
+        { now, inside, off, active, left, fill, load, empty, dry, eta });
+      if (chosen) return chosen;
+    }
     const unloading = now - this.returnedAt < 1.5;
     const volleyReady = this.volleyAt == null || now - this.volleyAt < 2.15 || now - this.lastGainAt < 1.55;
     if (this.teacher && inside && active && left > 2.1 && !unloading && fill >= .29 && fill < .54
@@ -691,12 +796,13 @@ class FuelDecision extends SoloPlanner {
 }
 
 export class AdaptiveCycles extends DrivePlanner {
-  constructor(speed, { teacher = false, weights = {} } = {}) {
+  constructor(speed, { teacher = false, weights = {}, policy = null } = {}) {
     const motion = new LiveCycles(speed);
     const w = brainWeights(weights);
     super({ analog: true, soloPlanner: new FuelDecision(motion, teacher, w), hopperSpikes: w.hopper_spikes > .5,
       headingTurnRate: GAMEPAD_TURN_RATE, analogTurnRate: GAMEPAD_TURN_RATE });
     this.weights = w;
+    this.solo.selector = policy;
     this.motion = motion;
     this.visiblyLightAt = null;
     this.openingChecked = false;

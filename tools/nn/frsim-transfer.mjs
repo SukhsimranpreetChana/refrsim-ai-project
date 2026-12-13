@@ -13,6 +13,7 @@ import { decide, liveObservation, loadLivePolicy, seen } from './frsim-live-poli
 import { DEFAULT_HEADING_BUDGET, DrivePlanner, FRSIM_HEADING_TURN_RATE } from './frsim-drive-planner.mjs';
 import { ExpertCycles, expertPose, loadExpertRoute } from './frsim-expert-cycles.mjs';
 import { AdaptiveCycles } from './frsim-adaptive-cycles.mjs';
+import { OptionPolicy } from './frsim-option-policy.mjs';
 import { loadParams } from './frsim-params.mjs';
 import { FRSIM_4414, frsim4414 } from './frsim-4414-model.mjs';
 import { detectChance, LiveFlaws, liveFlawSettings } from './frsim-live-flaws.mjs';
@@ -94,6 +95,11 @@ async function main() {
     'expert-cycles': { type: 'boolean' },
     // The seeing AI's decision weights (frsim-adaptive-cycles.mjs BRAIN_WEIGHTS): JSON, or a file holding it.
     'brain-weights': { type: 'string' },
+    // A PPO-trained policy over the seeing AI's behaviours (frsim-ppo.py); --explore samples its choices and
+    // --rollout writes them, with the score at each, for the learner.
+    'option-policy': { type: 'string' },
+    explore: { type: 'boolean' },
+    rollout: { type: 'string' },
     'expert-route': { type: 'string' },
     params: { type: 'string' },
     fps: { type: 'string', default: '6' },
@@ -182,8 +188,11 @@ async function main() {
   const sampleSeconds = interval * PHYSICS_DT;
   const turnKeys = { j: 0, l: 0 };
   const counts = { lateral: 0, turns: 0, shoot: 0, feed: 0, frames: 0 };
+  if (args['option-policy'] !== undefined && !adaptive) throw new Error('--option-policy drives the --adaptive-cycles controller');
+  const optionPolicy = args['option-policy'] === undefined ? null : new OptionPolicy(
+    JSON.parse(readFileSync(args['option-policy'], 'utf8')), { explore: Boolean(args.explore), random: mulberry32(seed * 7919 + 17) });
   const planner = adaptive ? new AdaptiveCycles(ROBOTS['4414'].drive.maxSpeed,
-      { teacher: metadata.transfer?.replay_teacher, weights: brain.weights ?? brain })
+      { teacher: metadata.transfer?.replay_teacher, weights: brain.weights ?? brain, policy: optionPolicy })
     : expert ? new ExpertCycles({ speed: ROBOTS['4414'].drive.maxSpeed, route, params }) : args.drive === 'legacy' ? null : new DrivePlanner({
     analog: args.drive === 'analog', solo, feed, headingBudget,
   });
@@ -389,6 +398,9 @@ async function main() {
     },
   });
   if (args.out) await writeFile(args.out, Buffer.concat(rows));
+  if (args.rollout) {
+    await writeFile(args.rollout, JSON.stringify({ seed, final: personalFuel, steps: optionPolicy?.steps ?? [] }));
+  }
   if (args.benchmark) {
     console.log(JSON.stringify({ seed, start: args.start, pose, drive: args.drive, hopper_occlusion: Boolean(args['hopper-occlusion']), shooter: args.shooter,
       solo_plan: solo, solo_feed: feed, adaptive_cycles: adaptive, expert_cycles: expert, expert_route: args['expert-route'],
