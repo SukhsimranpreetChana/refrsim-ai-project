@@ -822,6 +822,16 @@ What limits the AI is what it does, not what it sees: told every FUEL's true pos
 
 It wins the period it's used in and costs the next one, which is what PPO weighs (it judges each choice by the next 50 s of points). PPO restarted with the 8 options, keeping the AI's choice about two thirds of the time at first.
 
+Gating it on the AI's dry rule (follow the expert's path only while our zone still scores 1.5 FUEL a second) narrowed the cost but didn't make a rule worth keeping, paired against the AI on the 24 check seeds:
+
+| Expert sweep while not dry, in | Score | Against the AI |
+|---|---|---|
+| Shifts 2 and 4 | 554 | +7 ±14, better on 15/24 (shift 4 99 -> 117; shift 3 22 -> 14, End Game 129 -> 121) |
+| ... and End Game | 543 | -5 ±14 |
+| ... and the transition | 515 | -32 ±15 (the AUTO-window second trip is far better there) |
+
+So it stays an option for PPO rather than a hand rule.
+
 ## Before the first run
 
 Set up FRSim, ViGEmBus, `vgamepad` and Tesseract as described in [frsim-4414-checkpoint.md](frsim-4414-checkpoint.md). Then find the capture rectangle of the FRSim window. The examples use `0,0,2560,1384`.
