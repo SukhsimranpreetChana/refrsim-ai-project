@@ -5,7 +5,8 @@
 // training only has to learn when overriding it scores more.
 
 export const DECIDE_S = .5;
-export const OPTIONS = Object.freeze(['ai', 'fire', 'home_sweep', 'field_trip', 'go_home', 'pass_home', 'wall_run']);
+export const OPTIONS = Object.freeze(['ai', 'fire', 'home_sweep', 'field_trip', 'go_home', 'pass_home', 'wall_run',
+  'expert_sweep']);
 const PHASES = ['auto', 'transition', 'shift1', 'shift2', 'shift3', 'shift4', 'endgame'];
 export const OBS_DIM = 36;
 

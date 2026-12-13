@@ -7,6 +7,7 @@ import { DrivePlanner } from './frsim-drive-planner.mjs';
 import { LiveCycles } from './frsim-live-cycles.mjs';
 import { railSweep, scoringWindow, SoloPlanner, sweepCandidates } from './frsim-solo-planner.mjs';
 import { DECIDE_S, OPTIONS, optionObservation } from './frsim-option-policy.mjs';
+import { expertPose, expertRoute } from './frsim-expert-cycles.mjs';
 
 const hub = Field.hubCenter(BLUE).x;
 const homeX = Field.allianceLineX(BLUE) - .62;
@@ -57,6 +58,7 @@ export const BRAIN_WEIGHTS = Object.freeze({
   fire_sweeping: [0, 0, 1],           // > 0.5: at home, fire the load while sweeping instead of standing still
   align_extra_s: [1.5, 0, 4],         // extra seconds a sweep may take lining up before it counts as failed
   align_intake: [1, 0, 1],            // > 0.5: keep the intake down while lining up a sweep in our zone
+  wall_pace: [1.7, .3, 2.5],          // m/s running the alliance wall (the wall_run option)
 });
 
 /** The 2026-12-09 planner's values for the rules added since, for controllers that must play as before. */
@@ -143,6 +145,19 @@ function wallRun(robot, nav, fuel) {
   const direction = Math.abs(robot.pos.z - lo) <= Math.abs(robot.pos.z - hi) ? 1 : -1;
   const entry = point(direction > 0 ? lo : hi);
   return { ...point(direction > 0 ? hi : lo), entry, face: Math.atan2(-.28 * direction, -1), fuel: 0, rail: true, wall: true };
+}
+
+/** Samples of the expert's recorded match (frsim-4414-live-route.json) inside our zone: where its sweeps went. */
+let expertHome = null;
+function nearestExpertHome(robot) {
+  const route = expertRoute();
+  expertHome ??= route.pose_x_z_yaw.map((p, i) => [i, p]).filter(([, p]) => p[0] < -4.45);
+  let best = null, bestDistance = Infinity;
+  for (const [i, [x, z]] of expertHome) {
+    const d = Math.hypot(x - robot.pos.x, z - robot.pos.z);
+    if (d < bestDistance) { bestDistance = d; best = i; }
+  }
+  return best == null || bestDistance > 2.5 ? null : { tau: best / route.samples_per_second, distance: bestDistance };
 }
 
 function homeSweeps(robot, input, nav) {
@@ -285,13 +300,39 @@ class FuelDecision extends SoloPlanner {
         job: this.job ? (this.job.local ? 'local' : 'field') : null });
       const wall = inside && (active || this.reserving) ? wallRun(robot, fieldNavigation(false), fuel) : null;
       const valid = [true, inside && active && !s.empty, Boolean(local), Boolean(field), !inside, off && !this.reserving,
-        Boolean(wall)];
+        Boolean(wall), inside && active && input.phase !== 'auto' && Boolean(nearestExpertHome(robot))];
       const { action, logp, value } = this.selector.choose(obs, valid);
       this.selector.steps.push({ t: +now.toFixed(3), obs: obs.map(v => +v.toFixed(4)), valid: valid.map(Number), action,
         logp: +logp.toFixed(5), value: +value.toFixed(4), score: input.scores.blue ?? null });
       this.option = { action, local, field, wall };
     }
     return this.runOption(robot, model, input, visible, s);
+  }
+
+  /** Follow the expert's recorded path through our zone from where it passes nearest, at its pace. */
+  expertSweep(robot, input) {
+    const route = expertRoute();
+    const now = input.capture_s;
+    const track = route.pose_x_z_yaw, rate = route.samples_per_second;
+    let follow = this.expert;
+    const off = i => Math.hypot(track[i][0] - robot.pos.x, track[i][1] - robot.pos.z);
+    if (!follow || now - follow.at > 1.0 || off(Math.min(track.length - 1, Math.round(follow.tau * rate))) > 1.4) {
+      const start = nearestExpertHome(robot);
+      if (!start) return null;
+      follow = this.expert = { tau: start.tau, at: now };
+    }
+    follow.tau += Math.min(.5, now - follow.at);
+    follow.at = now;
+    const i = Math.round(follow.tau * rate);
+    if (i >= track.length - 1 || track[i][0] > -4.3) {
+      this.expert = null;
+      return null;
+    }
+    const target = expertPose(follow.tau + .6, route);
+    const speed = clamp(Math.hypot(target.x - robot.pos.x, target.z - robot.pos.z) / .6, .4, 3.6);
+    const travel = move(robot, input, fieldNavigation(false), target, speed, target.yaw);
+    this.job = null;
+    return this.plan('expert_sweep', robot, target, travel, { intake: true, shoot: input.hub_lights.blue === true });
   }
 
   runOption(robot, model, input, visible, { inside, off, left, load }) {
@@ -316,6 +357,8 @@ class FuelDecision extends SoloPlanner {
         return this.pursue(robot, model, visible, left, load, off);
       case 'go_home':
         return inside ? null : this.returnHome(robot, input);
+      case 'expert_sweep':
+        return inside ? this.expertSweep(robot, input) : null;
       case 'wall_run':
         if (!inside) return null;
         if (!this.job?.target?.wall) {
@@ -567,7 +610,7 @@ class FuelDecision extends SoloPlanner {
     const near = job.target.pickup && distance(robot.pos, job.target.pickup) < 1.30;
     const aim = job.target.bite || near || !job.target.pickup ? job.target.face : heading(robot.pos, job.target.pickup);
     const error = Number.isFinite(input.yaw_rad) ? Math.abs(angle(aim, robot.yaw)) : 0;
-    const pace = (near || job.target.entry) && error > .95 ? .82 : job.target.rail ? 1.71
+    const pace = (near || job.target.entry) && error > .95 ? .82 : job.target.wall ? this.w.wall_pace : job.target.rail ? 1.71
       : job.local ? this.w.home_pace : this.w.field_pace;
     const travel = this.sweepMotion(robot, model, input, job.target, pace, aim);
     const pass = off && !this.reserving && !inside && feedLane(robot.pos.x, robot.pos.z);

@@ -4,7 +4,7 @@ The RLGym recipe, mapped onto FRSim:
   - a fast simulator in many copies: frsim-transfer.mjs in live mode (FRSim's measured flaws), 20 at a time;
   - an observation builder: frsim-option-policy.mjs optionObservation, only what the live robot has;
   - a lookup-table action parser held for several ticks: every 0.5 s the policy picks one of the seeing AI's
-    behaviours (keep the AI's own choice, fire, sweep our zone, go out, come home, pass home, run the wall);
+    behaviours (keep the AI's own choice, fire, sweep our zone, go out, come home, pass home, run the wall, follow the expert's path);
   - a reward: the points scored after each choice;
   - PPO: rollout workers play the newest policy, the learner (PyTorch, on the GPU if there is one) improves it
     from what scored, and exports it for the next round.
@@ -36,7 +36,7 @@ NN = ROOT / 'tools' / 'nn'
 RUN = ROOT / 'runs' / 'ppo'
 SAVED = NN / 'frsim-option-policy.json'
 BRAIN = NN / 'frsim-brain.json'
-OPTIONS = ['ai', 'fire', 'home_sweep', 'field_trip', 'go_home', 'pass_home', 'wall_run']
+OPTIONS = ['ai', 'fire', 'home_sweep', 'field_trip', 'go_home', 'pass_home', 'wall_run', 'expert_sweep']
 OBS_DIM = 36
 CHECK_SEEDS = list(range(72601, 72625))
 TRAIN_SEEDS = list(range(90001, 99001))
@@ -116,7 +116,7 @@ def build(torch, hidden=128):
                     nn.init.zeros_(layer.bias)
             nn.init.orthogonal_(self.policy.weight, .01)
             with torch.no_grad():
-                self.policy.bias[0] = 2.5     # start out keeping the AI's own choice about 80% of the time
+                self.policy.bias[0] = 2.0     # start out keeping the AI's own choice about two thirds of the time
             nn.init.orthogonal_(self.value.weight, 1.)
 
         def forward(self, x):

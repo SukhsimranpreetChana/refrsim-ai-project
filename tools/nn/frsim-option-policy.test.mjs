@@ -15,7 +15,7 @@ test('the option observation has a fixed size and stays bounded', () => {
 });
 
 test('the policy picks its most likely valid choice greedily and never an invalid one', () => {
-  const policy = new OptionPolicy(net([3, 0, 0, 5, 0, 0, 0]));
+  const policy = new OptionPolicy(net([3, 0, 0, 5, 0, 0, 0, 0]));
   const all = OPTIONS.map(() => true);
   assert.equal(policy.choose(zeros(OBS_DIM), all).action, 3);
   const noTrip = all.map((v, i) => i !== 3);

@@ -25,6 +25,13 @@ const validPose = pose => Array.isArray(pose) && pose.length === 3 && pose.every
 
 export const expertRouteSource = { total: episode.blue_total, personal_fuel: episode.personal_fuel };
 
+let liveRoute = null;
+/** The route the focus model plays (frsim-4414-live-route.json), loaded on first use. */
+export function expertRoute() {
+  liveRoute ??= loadExpertRoute(new URL('./frsim-4414-live-route.json', import.meta.url));
+  return liveRoute;
+}
+
 export function loadExpertRoute(path) {
   const route = JSON.parse(readFileSync(path, 'utf8'));
   const poses = route?.pose_x_z_yaw;

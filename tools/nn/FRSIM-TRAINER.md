@@ -809,7 +809,18 @@ C:\Users\sukhs\Documents\GitHub\refrsim-ai-project\.venv\Scripts\python.exe tool
 
 `--report` shows the rounds; a round is 60 exploring matches, about 2 minutes. State is in `runs/ppo/` and a run continues where it stopped.
 
-`wall_run` is the route's way of clearing our zone: run the alliance wall's stretch holding the most seen FUEL, facing the wall, intake down, firing when lit. Forced whenever the wall held 6 or more FUEL it scored 510, below the AI's 547, so it's left to PPO to find when it pays. With 6 options the first 5 rounds learned to avoid harmful overrides (entropy 0.37 -> 0.24) but the greedy policy still matched the AI (547).
+`wall_run` is the route's way of clearing our zone: run the alliance wall's stretch holding the most seen FUEL, facing the wall, intake down, firing when lit. Forced whenever the wall held 6 or more FUEL it scored 510, below the AI's 547, so it's left to PPO to find when it pays. With 6 options the first 5 rounds learned to avoid harmful overrides (entropy 0.37 -> 0.24) but the greedy policy still matched the AI (547). With 7, 30 rounds took the exploring matches from 442 to 520, keeping the AI's choice 94% of the time, and the greedy check stayed 547: no option beat the AI anywhere consistently.
+
+What limits the AI is what it does, not what it sees: told every FUEL's true position (an oracle in the simulator), it scored 543. Slower wall runs didn't help either (0.6 m/s 488, 1.0 m/s 515, 1.7 m/s 510). So the 8th option, `expert_sweep`, borrows the expert's own paths through our zone (behaviour cloning, as Seer started): join the live route's recorded path where it passes nearest inside our zone and follow it at the expert's pace, intake down, firing when lit. Its value depends on the period, because periods are coupled:
+
+| Used in | Score | Shift 2 | Shift 3 | Shift 4 | End Game |
+|---|---|---|---|---|---|
+| Never (the AI) | 547 | 140 | 22 | 99 | 129 |
+| Shifts 2 and 4 | 549 | 144 | 2 | 137 | 109 |
+| Shift 4 only | 524 (-23 ±10) | 140 | 22 | 110 | 95 |
+| Whenever home and lit | 421 | 137 | 2 | 114 | 16 |
+
+It wins the period it's used in and costs the next one, which is what PPO weighs (it judges each choice by the next 50 s of points). PPO restarted with the 8 options, keeping the AI's choice about two thirds of the time at first.
 
 ## Before the first run
 
