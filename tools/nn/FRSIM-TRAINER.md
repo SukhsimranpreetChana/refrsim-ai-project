@@ -832,6 +832,39 @@ Gating it on the AI's dry rule (follow the expert's path only while our zone sti
 
 So it stays an option for PPO rather than a hand rule.
 
+### AUTO, the BUMP and the alliance wall (2026-12-13)
+
+Traces of the seeing AI against the expert's replay, live mode, paired seeds:
+
+**AUTO.** Our zone starts with a DEPOT of 24 FUEL against the alliance wall at about (-8, -2). The expert's AUTO is one midfield sweep in 3 s (ours takes 4), home by 5 s, then it collects the DEPOT while firing and parks at the TRENCH: about 8 + 107 + 24, 155 in the replay. Our AI never touches the DEPOT, and it fires only half its load: facing the wall, a loaded hopper reads 0 for seconds, the AI takes that for empty and leaves for a second trip with about 50 aboard (68 in one trace).
+
+- A `wall_run` over the DEPOT in AUTO: AUTO 79 -> 101 on 8 seeds.
+- `load_count` (a new weight, off by default): count the load down from the last two real hopper readings at the shooter's rate, and don't take a reading of 0 for empty while the count says otherwise. AUTO 79 -> 105, 99-134 in every match whose opening worked. Using the HUD score instead failed: it keeps rising for about 3 s after the last shot, so the robot stood there firing an empty hopper.
+- Either way the transition pays it back (50 -> 21-28; all or nothing per match, 0 or 40-94), so the totals stayed level (548 against 553 on 8 seeds). Leaving at about 17.5 s instead of 14 s, the second trip often doesn't get back in time.
+
+**The BUMP.** Departures and returns take 3-5 s (one 15 s) where a straight run over the BUMP needs about 1.5 s: about 44 s a match against roughly 22. The robot reaches the BUMP lane sideways at 2.5-3 m/s, overshoots it by 0.4-0.7 m (live mode's 0.3 s of lag), the lane rule (0.43 m) sends it back to the approach point, it overshoots backwards too, and sometimes the departure times out. On a return it also climbs the BUMP up to 0.75 rad off straight (the crossing sends no turn) and stalls. None of these fixes helped, 8 seeds each against 553:
+
+| Crossing change | Score |
+|---|---|
+| Looser lane rule (0.7 m reset, 0.3 m aligned) | 536 |
+| Keep the heading straight; aligned only within 0.45 rad | 523 |
+| Predict 0.12 / 0.20 s further ahead in `move` | 516 / 520 |
+| Past the approach point, hold and correct sideways | 533 (crossing time 44 -> 39 s a match) |
+
+So it's still the biggest loss found, about 20 s a match, and still open.
+
+**Dark-shift passing.** At the start of shifts 2 and 4 our zone holds 106-138 FUEL, but about 80-90 of them lie within 0.8 m of the alliance wall: passes roll there. The expert's lit shifts score about 305 each, firing nearly nonstop at 12 a second; ours score 100-150 because the AI collects at home at 1.3-1.8 a second. Passing more home wouldn't help until the wall strip can be collected.
+
+**The route's wall run.** Along the wall the route took 77 FUEL in 2.7 s (about 28 a second): it drives along the wall facing its direction of travel, tilted about 0.15 rad toward it, centre 0.5 m from it, firing. `wall_run` faced the wall and slid sideways, pushing the FUEL along it. Turned to face along the wall (path 0.52 m out), forced in shifts 2 and 4 whenever the wall held 6+ FUEL:
+
+| Along-wall run in shifts 2 and 4 | Score (24 seeds) | Against the AI | Shift 2 | Shift 3 | Shift 4 | End Game |
+|---|---|---|---|---|---|---|
+| Never (the AI) | 547 | | 140 | 22 | 99 | 129 |
+| 1.7 m/s | 557 | +10 ±15, better on 13/24 | 151 | 4 | 125 | 120 |
+| 1.0 m/s | 549 | +2 ±11 | 150 | 6 | 123 | 113 |
+
+Collection at home rose from 1.3-1.8 to 2.3-3.0 FUEL a second; the lit shifts gain about 35 and shift 3 and End Game give most of it back. `wall_run` now runs this way (it was only ever a PPO option), and PPO restarted to learn where it pays.
+
 ## Before the first run
 
 Set up FRSim, ViGEmBus, `vgamepad` and Tesseract as described in [frsim-4414-checkpoint.md](frsim-4414-checkpoint.md). Then find the capture rectangle of the FRSim window. The examples use `0,0,2560,1384`.

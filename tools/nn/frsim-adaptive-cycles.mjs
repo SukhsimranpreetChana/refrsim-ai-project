@@ -59,6 +59,8 @@ export const BRAIN_WEIGHTS = Object.freeze({
   align_extra_s: [1.5, 0, 4],         // extra seconds a sweep may take lining up before it counts as failed
   align_intake: [1, 0, 1],            // > 0.5: keep the intake down while lining up a sweep in our zone
   wall_pace: [1.7, .3, 2.5],          // m/s running the alliance wall (the wall_run option)
+  load_count: [0, 0, 1],              // > 0.5: count the load down from the last real hopper reading at the shooter's
+                                      // rate, and don't take a reading of 0 for empty while the count says otherwise
 });
 
 /** The 2026-12-09 planner's values for the rules added since, for controllers that must play as before. */
@@ -136,15 +138,17 @@ function freeSegments(nav, point, low, high) {
  * stretch facing the wall, intake down, firing when lit. Passes and HUB outflow pile up there, often out of sight.
  */
 function wallRun(robot, nav, fuel) {
-  const path = -HALF_L + .64;
+  const path = -HALF_L + .52;
   const point = at => ({ x: path, z: at });
-  const along = ([lo, hi]) => fuel.filter(([x, z]) => x < -HALF_L + 1.05 && z >= lo - .3 && z <= hi + .3).length;
+  const count = ([lo, hi]) => fuel.filter(([x, z]) => x < -HALF_L + 1.05 && z >= lo - .3 && z <= hi + .3).length;
   const [lo, hi] = freeSegments(nav, point, -3.43, 3.43).filter(([a, b]) => b - a >= 1.2)
-    .sort((a, b) => along(b) - along(a))[0] ?? [];
-  if (lo == null || along([lo, hi]) < 6) return null;
+    .sort((a, b) => count(b) - count(a))[0] ?? [];
+  if (lo == null || count([lo, hi]) < 6) return null;
   const direction = Math.abs(robot.pos.z - lo) <= Math.abs(robot.pos.z - hi) ? 1 : -1;
   const entry = point(direction > 0 ? lo : hi);
-  return { ...point(direction > 0 ? hi : lo), entry, face: Math.atan2(-.28 * direction, -1), fuel: 0, rail: true, wall: true };
+  // Like the route: face along the wall, tilted toward it, with the side near it, so the intake sweeps the strip
+  // (facing the wall only pushes the FUEL along it: 1.4 a second against 2.3-3.0).
+  return { ...point(direction > 0 ? hi : lo), entry, face: Math.atan2(-direction, -.15), fuel: 0, rail: true, wall: true };
 }
 
 /** Samples of the expert's recorded match (frsim-4414-live-route.json) inside our zone: where its sweeps went. */
@@ -706,9 +710,23 @@ class FuelDecision extends SoloPlanner {
     const packed = raw >= .77 || (input.high_hopper_fuel && raw >= .45);
     this.fullReads = packed ? this.fullReads + 1 : 0;
     let fill = Math.max(input.hopper_fill ?? 0, input.remembered_fill ?? 0);
-    const empty = this.hopperLowAt != null && now - this.hopperLowAt > .44;
+    const capacity = robot.cfg.storage.capacity;
+    let counted = false;
+    if (w.load_count > .5) {
+      // A loaded hopper often reads 0 for seconds (the camera can't see into it), so trust two real readings in a
+      // row and otherwise take off what the shooter can have fired since.
+      const dt = this.countAt == null ? 0 : clamp(now - this.countAt, 0, .5);
+      this.countAt = now;
+      const real = raw != null && raw >= .15;
+      if (real && this.lastRealRead) this.loadCount = raw * capacity;
+      else if (input.previous_shoot) this.loadCount = Math.max(0, (this.loadCount ?? 0) - robot.cfg.shooter.bps * dt);
+      this.lastRealRead = real;
+      counted = (this.loadCount ?? 0) >= 12;
+      if (counted) fill = Math.max(fill, this.loadCount / capacity);
+    }
+    const empty = this.hopperLowAt != null && now - this.hopperLowAt > .44 && !counted;
     if (empty && inside && now - this.lastGainAt > 1.30) fill = Math.min(fill, .11);
-    const load = fill * robot.cfg.storage.capacity;
+    const load = fill * capacity;
     const visible = { ...input, fuel: this.motion.fuel.points };
     const nav = fieldNavigation(input.trench_open);
     const eta = home(robot, false).distance / (.81 * robot.cfg.drive.maxSpeed);
@@ -910,6 +928,7 @@ export class AdaptiveCycles extends DrivePlanner {
       trench_open: observed.trench_open || cleared || !!opening,
       ...(stalled ? { stalled_volley: stalled, high_hopper_fuel: false, observed_hopper_fill: 0,
         hopper_fill: 0, remembered_fill: 0 } : {}),
+      previous_shoot: this.previous?.shoot === true,
       yaw_rad: observed.yaw_rad ?? heading?.yaw_rad ?? null,
       yaw_source: observed.yaw_source === 'unknown' && heading ? heading.source : observed.yaw_source };
     this.motion.fuel.observe(state, this.previous);

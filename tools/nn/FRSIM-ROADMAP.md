@@ -92,7 +92,9 @@ Where it starts, live mode, 24 seeds:
 - [x] Let the live trainer play learned weights: `frsim-match.py --adaptive-cycles --brain-weights tools/nn/frsim-brain.json`.
 - [ ] Vary each live match's weights a little and feed the best live matches into the same learning.
 - [x] PPO over the seeing AI's behaviours, the RLGym recipe (`frsim-ppo.py`, 2026-12-13).
-- [ ] Behaviours PPO can't build from these options: the route's 4-5 FUEL a second in our zone. `wall_run` alone scored 510.
+- [ ] Behaviours PPO can't build from these options: the route's 4-5 FUEL a second in our zone. `wall_run` now faces along the wall like the route (2.3-3.0 a second, +10 ±15 forced in shifts 2 and 4); the route's own run reaches 28 a second on dense stretches.
+- [ ] The seeing AI's BUMP crossings: about 44 s a match departing and returning against roughly 22 for straight runs. It reaches the lane sideways and overshoots it under live lag, then backs up to the approach point; four fixes tried, none helped (FRSIM-TRAINER.md, 2026-12-13).
+- [ ] The seeing AI's AUTO: take the DEPOT while firing and fire the whole load (`load_count`, AUTO 79 -> 105), without losing the transition trip, which then leaves at about 17.5 s and often doesn't get back.
 - [ ] Clear our zone as fast as the route (AI 1.8-2.6 FUEL a second in lit shifts after the 2026-12-10 fixes, route 4.2-4.8): the route drives straight to the alliance wall firing, then runs along it facing it. 511 on the check seeds; route 699.
 - [ ] A FUEL map learned across matches: where piles lie, by period, from every match's detections, so the robot goes for piles the camera can't see from where it is.
 - [ ] Play it live once it beats the route in live mode on paired seeds, with small variations each match and the best live matches steering the next batch.
