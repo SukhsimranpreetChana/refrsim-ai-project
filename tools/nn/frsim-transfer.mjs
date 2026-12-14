@@ -9,7 +9,7 @@ import { ROBOTS } from '../../js/robotConfigs.js';
 import { DECISION_DT, cmdToAction } from '../../js/nn/obs.js';
 import { OpponentAI } from '../../js/opponent.js';
 import { underTrench } from '../../js/nav.js';
-import { decide, liveObservation, loadLivePolicy, seen } from './frsim-live-policy.mjs';
+import { PoseBridge, decide, liveObservation, loadLivePolicy, seen } from './frsim-live-policy.mjs';
 import { DEFAULT_HEADING_BUDGET, DrivePlanner, FRSIM_HEADING_TURN_RATE } from './frsim-drive-planner.mjs';
 import { ExpertCycles, expertPose, loadExpertRoute } from './frsim-expert-cycles.mjs';
 import { AdaptiveCycles } from './frsim-adaptive-cycles.mjs';
@@ -211,6 +211,8 @@ async function main() {
     : expert ? new ExpertCycles({ speed: ROBOTS['4414'].drive.maxSpeed, route, params, policy: optionPolicy }) : args.drive === 'legacy' ? null : new DrivePlanner({
     analog: args.drive === 'analog', solo, feed, headingBudget,
   });
+  // pose_bridge_s: the live controller's dead reckoning through position dropouts (frsim-live-policy.mjs).
+  const bridge = expert && params.pose_bridge_s > 0 ? new PoseBridge(params.pose_bridge_s) : null;
   const fuelByPhase = Object.fromEntries(['auto', ...shiftNames].map(shift => [shift, 0]));
   const phaseStart = {};
   // Seconds of each period spent firing with a load, carrying a load without firing, empty, and away from home.
@@ -342,8 +344,14 @@ async function main() {
           if (Math.hypot(robot.vel.x, robot.vel.z) < .25) counts.stalls = (counts.stalls ?? 0) + 1;
         }
         pushed = false;
-        if (flaws?.frame(match, state, current, robot.stored.length / robot.cfg.storage.capacity)) return;
-        const { controls, heading } = decide(state, policy, planner);
+        if (flaws?.frame(match, state, current, robot.stored.length / robot.cfg.storage.capacity,
+          { bridge: Boolean(bridge) })) return;
+        const decision = decide(state, policy, planner, bridge);
+        if (decision.no_pose) {
+          flaws.idle(match.t);
+          return;
+        }
+        const { controls, heading } = decision;
         if (process.env.FRSIM_TRACE) {
           // Opt-in per-step trace for debugging a controller: FRSIM_TRACE=path/to/trace.jsonl
           const plan = controls.solo_plan;
@@ -388,7 +396,7 @@ async function main() {
           const forward = Number(keys.includes('w')) - Number(keys.includes('s'));
           const right = Number(keys.includes('d')) - Number(keys.includes('a'));
           const gear = Number(keys.find(key => /^[1-3]$/.test(key)) ?? 4);
-          const sign = Math.sign(state.camera.basis[2][0]);
+          const sign = Math.sign((state.camera?.basis?.[2] ?? state.camera_forward ?? [1])[0]);
           const scale = sign * gear * robot.cfg.drive.maxSpeed / (4 * Math.max(1, Math.hypot(forward, right)));
           pass = pass && keys.includes('space');
           Object.assign(command, { vx: forward * scale, vz: right * scale, omega: turn * 4.8,
@@ -444,7 +452,7 @@ async function main() {
       solo_plan: solo, solo_feed: feed, adaptive_cycles: adaptive, expert_cycles: expert, expert_route: args['expert-route'],
       params: expert ? params : null, recirc_trips: planner?.recirc?.trips ?? 0,
       hopper_false_full: Boolean(args['hopper-false-full']), keyboard_controls: keyboard, delay_frame: delayedFrame,
-      live_flaws: liveFlaws, live_flaw_frames: flaws?.counts ?? null,
+      live_flaws: liveFlaws, live_flaw_frames: flaws?.counts ?? null, pose_bridge_frames: bridge?.frames ?? null,
       endgame_heading_dropout: headingDropout, heading_budget_s: headingBudget,
       reward: { robot_fuel: personalFuel, fuel_by_phase: robotFuel, active_drought_s: +activeDrought.toFixed(2),
         idle_cost_per_second: idleCost, foul_points_given: result.blue.foulPtsGiven,

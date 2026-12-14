@@ -9,7 +9,7 @@ import { BLUE, HALF_L, HALF_W, TIMING } from '../../js/constants.js';
 import { ROBOTS } from '../../js/robotConfigs.js';
 import { ACT_BIN, FUEL_OBS_GRID, OBS_LAYOUT, actionToCmd, buildObs } from '../../js/nn/obs.js';
 import { Policy } from '../../js/nn/policy.js';
-import { keyboardCommand } from './frsim-controls.mjs';
+import { blueBumperEdge, keyboardCommand } from './frsim-controls.mjs';
 import { DrivePlanner } from './frsim-drive-planner.mjs';
 import { AdaptiveCycles } from './frsim-adaptive-cycles.mjs';
 import { ExpertCycles, expertPose, expertRouteSource, loadExpertRoute } from './frsim-expert-cycles.mjs';
@@ -98,7 +98,56 @@ export function liveObservation(input, policy) {
       i >= b.start && i < Math.min(policy.inDim, b.start + b.size)).length])) };
 }
 
-export function decide(input, policy, planner = null) {
+/**
+ * Bridges short live position dropouts. Live, the pose drops out about 10 times a match, mostly for a
+ * frame, longest at midfield where the follow camera sees only the far wall's tags; without a pose the
+ * runner releases every key. Here the last pose moves on at the last measured velocity, for at most
+ * `seconds`, and the controller keeps driving. The camera stays unknown, so the FUEL map erases nothing
+ * it can't see; steering uses the last camera direction (the follow camera always faces the same way).
+ */
+export class PoseBridge {
+  constructor(seconds) {
+    this.seconds = seconds;
+    this.last = null;
+    this.frames = 0;
+  }
+
+  fill(input) {
+    const { position_x_m: x, position_z_m: z, capture_s: now } = input;
+    if (Number.isFinite(x) && Number.isFinite(z)) {
+      const velocity = Array.isArray(input.velocity_mps) && input.velocity_mps.every(Number.isFinite)
+        ? input.velocity_mps : null;
+      const previous = this.last;
+      this.last = { t: now, x, z,
+        velocity: velocity ?? (previous && now - previous.measured <= .5 ? previous.velocity : [0, 0]),
+        measured: velocity ? now : previous?.measured ?? -Infinity,
+        forward: input.camera?.basis?.[2] ?? previous?.forward ?? null };
+      return input;
+    }
+    const last = this.last;
+    const age = last ? now - last.t : Infinity;
+    if (!(age >= 0 && age <= this.seconds) || !last.forward) return null;
+    const [vx, vz] = last.velocity;
+    const bx = clamp(last.x + vx * age, -HALF_L + .45, HALF_L - .45);
+    const bz = clamp(last.z + vz * age, -HALF_W + .45, HALF_W - .45);
+    const relative = bx - blueBumperEdge(input.yaw_rad);
+    this.frames++;
+    return { ...input, position_x_m: bx, position_z_m: bz, position_source: 'dead_reckoning',
+      velocity_mps: last.velocity, inside_blue_zone: Math.abs(relative) >= .14 ? relative < 0 : null,
+      fuel: Array.isArray(input.fuel) ? input.fuel : [], camera: null, camera_forward: last.forward,
+      bridge_age_s: Math.round(age * 1000) / 1000 };
+  }
+}
+
+const clamp = (value, low, high) => Math.max(low, Math.min(high, value));
+
+/** The controller's command for one observation; `{ no_pose: true }` when it has no position to act on. */
+export function decide(input, policy, planner = null, bridge = null) {
+  if (bridge) {
+    const bridged = bridge.fill(input);
+    if (!bridged) return { no_pose: true };
+    input = bridged;
+  }
   const state = planner ? planner.observe(input) : input;
   const { obs, robot, imputed } = liveObservation(state, policy);
   const { mu, logits } = policy.forward(obs);
@@ -110,7 +159,9 @@ export function decide(input, policy, planner = null) {
   const load = planner ? { estimate: state.remembered_fill, policyFill: state.hopper_fill,
     carrying: state.carrying_fuel, trenchOpen: state.trench_open, tripIntake: state.trip_intake_s } : null;
   const heading = state.pickup_heading ?? { yaw_rad: state.yaw_rad, source: state.yaw_source };
-  return { action, probabilities, cmd, imputed, load, heading, controls };
+  const bridged = input.position_source === 'dead_reckoning'
+    ? { x: input.position_x_m, z: input.position_z_m, age_s: input.bridge_age_s } : undefined;
+  return { action, probabilities, cmd, imputed, load, heading, controls, bridged };
 }
 
 export async function loadLivePolicy(path, adapter) {
@@ -172,6 +223,7 @@ async function main() {
       { teacher: metadata.transfer?.replay_teacher, weights: brain.weights ?? brain })
     : expert ? new ExpertCycles({ route, params }) : new DrivePlanner({ solo, feed });
   const routeMetadata = route ? { path: resolve(routePath) } : expertRouteSource;
+  const bridge = expert && params.pose_bridge_s > 0 ? new PoseBridge(params.pose_bridge_s) : null;
   console.log(JSON.stringify({ ...metadata, solo_plan: solo, solo_feed: feed, adaptive_cycles: adaptive,
     expert_route: expert ? routeMetadata : null,
     expert_route_either_trench: expert && !!route?.opposite_trench_opening,
@@ -179,7 +231,7 @@ async function main() {
     brain_weights: adaptive ? planner.weights : null }));
   const lines = createInterface({ input: process.stdin });
   for await (const line of lines) {
-    if (line.trim()) console.log(JSON.stringify(decide(JSON.parse(line), policy, planner)));
+    if (line.trim()) console.log(JSON.stringify(decide(JSON.parse(line), policy, planner, bridge)));
   }
 }
 

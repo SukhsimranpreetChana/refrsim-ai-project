@@ -98,7 +98,7 @@ export class LiveFlaws {
    * says whether the trainer can act on this frame at all. When it can't, it has already sent the release.
    * state is what the controller will see; current is the true state at this moment.
    */
-  frame(match, state, current, fill) {
+  frame(match, state, current, fill, { bridge = false } = {}) {
     if (state === current) throw new Error('Pass a copy of the observation: the true state must stay true');
     const f = this.flaws, now = current.capture_s;
     this.hud.push({ t: now, phase: current.phase, clock_s: current.clock_s });
@@ -128,8 +128,19 @@ export class LiveFlaws {
     }
     if (!blind) return false;
     this.counts[blind]++;
+    if (blind === 'pose_gap_frames' && bridge) {
+      // What live vision reports without a pose; the controller's PoseBridge decides what to do.
+      Object.assign(state, { position_x_m: null, position_z_m: null, position_source: 'unknown', tags: 0,
+        inside_blue_zone: null, velocity_mps: null, fuel: [], camera: null, high_hopper_fuel: null });
+      return false;
+    }
     this.send(match.t, IDLE);
     return true;
+  }
+
+  /** Release every input, as the live runner does when it has no position to act on. */
+  idle(t) {
+    this.send(t, IDLE);
   }
 
   length() {

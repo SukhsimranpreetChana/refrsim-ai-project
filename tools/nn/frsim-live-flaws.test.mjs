@@ -75,3 +75,21 @@ test('pose gaps release every input, and a nearly empty hopper can read loaded',
   assert.ok(shown.hopper_fill >= .30 && shown.hopper_fill <= .80);
   assert.equal(flaws.counts.false_high_frames, 1);
 });
+
+test('with a pose bridge, a pose gap hides the position and leaves the decision to the controller', () => {
+  const flaws = new LiveFlaws({ ...LIVE_FLAWS, start_delay_s: 0, hud_lag_s: 0, pose_gap_rate: 1, pose_gap_continue: 0,
+    hopper_false_high_neutral: 0, hopper_false_high_zone: 0, hopper_false_high_lines: 0, act_delay_s: 0 }, 1);
+  const match = { isAuto: false, phaseTime: 40, t: 63 };
+  const truth = { ...frame(63, 'shift2', 100), position_x_m: -.4, position_z_m: 1.0, velocity_mps: [0, 2],
+    inside_blue_zone: false, fuel: [[0, 0]], camera: { basis: [[0, 0, -1], [0, -1, 0], [1, 0, 0]] } };
+  const shown = { ...truth };
+  assert.equal(flaws.frame(match, shown, truth, .5, { bridge: true }), false, 'the controller still decides');
+  assert.equal(flaws.counts.pose_gap_frames, 1);
+  assert.equal(shown.position_x_m, null);
+  assert.equal(shown.camera, null);
+  assert.deepEqual(shown.fuel, []);
+  assert.equal(truth.position_x_m, -.4, 'the true state is untouched');
+  assert.equal(flaws.due(63), null, 'nothing was released yet');
+  flaws.idle(63);
+  assert.equal(flaws.due(63).vx, 0);
+});

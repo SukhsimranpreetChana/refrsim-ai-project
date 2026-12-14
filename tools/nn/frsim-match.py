@@ -174,6 +174,12 @@ class LivePolicy:
             raise
         return self
 
+    @property
+    def bridges_pose(self):
+        """Whether the controller drives through position dropouts itself (pose_bridge_s)."""
+        params = (getattr(self, 'metadata', None) or {}).get('params') or {}
+        return (params.get('pose_bridge_s') or 0) > 0
+
     def decide(self, observation):
         self.process.stdin.write(json.dumps(observation, allow_nan=False) + '\n')
         self.process.stdin.flush()
@@ -676,10 +682,15 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
                     driver = MatchDrive(keyboard, window, args.fps, solo_feed=args.solo_feed,
                                         window_title=args.window_title, gamepad=getattr(policy, 'gamepad', None))
                 network = None
-                if phase in PLAYING_PHASES and row['position_x_m'] is not None:
+                # With pose_bridge_s the controller keeps driving through a short position dropout on a
+                # dead-reckoned position, and answers no_pose once it's too old; then the guard searches.
+                if phase in PLAYING_PHASES and (row['position_x_m'] is not None or getattr(policy, 'bridges_pose', False)):
                     row['frame_age_ms'] = round((time.monotonic() - captured) * 1000)
                     network = policy.decide(row)
-                    proposals += 1
+                    if network and network.get('no_pose'):
+                        network = None
+                    else:
+                        proposals += 1
                 waiting_for_route = False
                 if selected_expert_route and network:
                     controls = network['controls']

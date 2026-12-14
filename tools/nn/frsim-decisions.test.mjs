@@ -107,6 +107,31 @@ test('no full return while the route is already heading home, in a dark shift, o
   assert.equal(decisions.update(robotAt(-1.2, 1.5), frame(0, room), [], routeControl({ x: -.5, z: 1.5 })), null);
 });
 
+test('the opening cut sends a partly loaded robot home on AUTO\'s first trip', () => {
+  // Live, the jumpy opening reading missed full_fill in 18 of 80 matches and the robot followed the
+  // expert to the far end of the midfield line, home 2 s after the openings that turned halfway along.
+  const line = { phase: 'auto', clock_s: 16, inside_blue_zone: false, position_x_m: -.4, position_z_m: 1.2,
+    observed_hopper_fill: .5, hopper_fill: .5, hub_lights: { blue: true, red: true } };
+  const along = routeControl({ x: -.4, z: 2.6 }, 0, 3.7);
+  const turning = routeControl({ x: -4.6, z: 2.0 }, -2, -.5);
+  const at = t => ({ t, poseAt: () => ({ x: -.4, z: 2.6, yaw: 0 }) });
+  const off = new FieldDecisions(validateParams({ full_return: true }), 4.3);
+  assert.equal(off.update(robotAt(-.4, 1.2), frame(0, line), [], along, at(4)), null, 'off by default');
+  const cut = () => new FieldDecisions(validateParams({ full_return: true, opening_cut_s: 3.6 }), 4.3);
+  assert.equal(cut().update(robotAt(-.4, 1.2), frame(0, line), [], along, at(3.2)), null, 'not before the cut');
+  const empty = { ...line, observed_hopper_fill: .2, hopper_fill: .2 };
+  assert.equal(cut().update(robotAt(-.4, 1.2), frame(0, empty), [], along, at(4)), null, 'not with nothing aboard');
+  const second = { ...line, clock_s: 5 };
+  assert.equal(cut().update(robotAt(-.4, 1.2), frame(0, second), [], along, at(15)), null, 'not on the second AUTO trip');
+  const going = cut();
+  const plan = going.update(robotAt(-.4, 1.2), frame(0, line), [], along, at(4));
+  assert.equal(plan?.kind, 'full_return');
+  assert.ok(plan.command.vx < 0 && plan.target.x < -4.24, 'straight home to a scoring spot');
+  assert.equal(going.counts.opening_cuts, 1);
+  assert.equal(cut().update(robotAt(-.4, 1.2), frame(0, line), [], turning, at(4.5))?.kind, 'full_return',
+    'also once the route has turned home along the far end');
+});
+
 test('a HUD high-hopper flag alone no longer counts as a full hopper', () => {
   // Live, the flag read true at 14-43% full and sent the robot home with a partial load.
   const decisions = new FieldDecisions(validateParams({ full_return: true }), 4.3);

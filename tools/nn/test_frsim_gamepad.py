@@ -481,6 +481,37 @@ class LiveRouteTest(TestCase):
         self.assertTrue(controls['gamepad']['intake'])
         self.assertFalse(controls['gamepad']['score'])
 
+    def test_the_route_controller_drives_through_a_short_position_dropout(self):
+        directory = Path(__file__).resolve().parent
+        match = load_match()
+        path = directory / 'frsim-4414-live-route.json'
+        camera = {'center': [-4.2, 2.5, -1.2], 'basis': [[0, 0, -1], [.48, -.87, 0], [.87, .48, 0]],
+                  'focal': 553.6, 'optical_center': [639.5, 375.5], 'size': [1280, 692], 'mask': [537, 322, 681, 467]}
+
+        def observation(t, located):
+            return {'phase': 'auto', 'clock_s': 17, 'clock_age_s': 0, 'capture_s': t, 'hopper_fill': .5,
+                    'position_x_m': -.4 if located else None, 'position_z_m': -1.2 if located else None,
+                    'position_source': 'field_tags' if located else 'unknown',
+                    'yaw_rad': -.8, 'omega_rad_s': 0, 'velocity_mps': [0, 3.0] if located else None,
+                    'inside_blue_zone': False if located else None, 'hub_lights': {'blue': True, 'red': True},
+                    'scores': {'blue': 0, 'red': 0}, 'fuel': [], 'camera': camera if located else None,
+                    'drive_frame': 'camera'}
+
+        params = {'full_return': True, 'pose_bridge_s': .6}
+        with match.LivePolicy(match.CHECKPOINT, match.TRANSFER, solo_feed=True, gamepad=object(),
+                              expert_route=path, params=params) as policy:
+            self.assertTrue(policy.bridges_pose)
+            policy.decide(observation(3.0, True))
+            bridged = policy.decide(observation(3.3, False))
+            self.assertNotIn('no_pose', bridged)
+            self.assertAlmostEqual(bridged['bridged']['x'], -.4, places=3)
+            self.assertAlmostEqual(bridged['bridged']['z'], -.3, places=3)
+            self.assertIn('gamepad', bridged['controls'])
+            self.assertEqual(policy.decide(observation(3.7, False)), {'no_pose': True})
+        with match.LivePolicy(match.CHECKPOINT, match.TRANSFER, solo_feed=True, gamepad=object(),
+                              expert_route=path, params={'full_return': True}) as policy:
+            self.assertFalse(policy.bridges_pose)
+
     def test_windows_driver_can_pick_fuel_with_an_adaptive_gamepad_and_no_route(self):
         match = load_match()
         observation = {'phase': 'endgame', 'clock_s': 5, 'capture_s': 158, 'hopper_fill': 0.,

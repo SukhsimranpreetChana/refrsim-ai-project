@@ -15,11 +15,17 @@ const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
 export const GAMEPAD_TURN_RATE = 4.8;
 
+// The camera's forward direction; a bridged frame (PoseBridge) carries the last one seen.
+const cameraAxes = input => {
+  const forward = input.camera?.basis?.[2] ?? input.camera_forward;
+  return forward && [forward[0], forward[2]];
+};
+
 export function gamepadControl(control, input, robot, maxSpeed) {
   const { vx, vz, omega, intake, shoot, pass, outtake } = control.executed;
   const forward = input.drive_frame === 'robot'
     ? Number.isFinite(input.yaw_rad) && [Math.cos(robot.yaw), -Math.sin(robot.yaw)]
-    : input.camera?.basis?.[2] && [input.camera.basis[2][0], input.camera.basis[2][2]];
+    : cameraAxes(input);
   const length = forward ? Math.hypot(...forward) : 0;
   const [fx, fz] = length > .2 ? forward.map(value => value / length) : [0, 0];
   const reasons = !(length > .2) && Math.hypot(vx, vz) > .15
@@ -153,7 +159,7 @@ export function keyboardCommand(robot, command, input,
   const nav = fieldNavigation(escape || (input.trench_open ?? (input.hopper_fill != null && input.hopper_fill < .27)));
   const axes = input.drive_frame === 'robot'
     ? (Number.isFinite(input.yaw_rad) ? [Math.cos(robot.yaw), -Math.sin(robot.yaw)] : null)
-    : input.camera?.basis?.[2] && [input.camera.basis[2][0], input.camera.basis[2][2]];
+    : cameraAxes(input);
   const reasons = [];
   let vx = command.vx, vz = command.vz;
   const wantsMove = Math.hypot(vx, vz) > .15;

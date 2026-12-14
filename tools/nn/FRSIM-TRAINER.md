@@ -1120,6 +1120,59 @@ Both leave home 2.5-3.5 s into shift 1. The AI heads home with 9.1 s left (its l
 
 Both lose to a scorer: it takes the neutral zone's FUEL and our robot scores about 300 below its solo score. A defender cuts the route by 230 and the AI by 210, and gives away 13-15 fouls.
 
+## The learned settings live, and the AUTO opening (2026-12-14)
+
+The learned route settings played 40 live matches: 720 (707-733), against 704 for the version before and a forecast of 727 (713-741). Counted the same way from the logs (the trainer now books a dark shift's grace with the lit period before, so the older batch's own breakdown isn't comparable):
+
+| Period | Before | Learned | Live | Simulator said |
+|---|---|---|---|---|
+| AUTO | 74 | 74 | -1 (±12) | +11 (±3) |
+| Transition and shift 1 | 99 | 96 | -3 (±8) | -9 (±5) |
+| Shift 2 and 3 | 206 | 213 | +7 (±9) | +2 (±14) |
+| Shift 4 | 171 | 172 | +1 (±8) | +15 (±11) |
+| End Game | 151 | 163 | +12 (±10) | +11 (±11) |
+
+**AUTO gained live, inside each kind of opening.** The route sweeps the whole midfield line and turns home at about 3 s; live the robot runs about 1.3 s behind it. A full hopper reading halfway along the line sends it straight home (`full_return`, home by 5.5 s); otherwise it follows the expert to the far end and back over the BUMP, home 2 s later.
+
+| Opening | Before | Learned |
+|---|---|---|
+| Turned home on a full reading | 84 (29 matches) | 91 (23) |
+| Followed the expert to the far end | 44 (6) | 56 (8) |
+| Lost the position fix over 1 s | 42 (5) | 45 (9) |
+
+The learned batch drew 17 failed openings against 11 (chance: p about 0.24), and each costs 35-45 AUTO points, which hid the gain. The simulator fails about as many: 32% of 120 fresh tracks scored under 75 in AUTO. In the ablation the whole AUTO gain comes from `alt_trip_delay_s` (AUTO 83 -> 74 without it).
+
+**Shift 4's +15 was mostly luck on those 40 tracks.** Reverting any one learned setting dropped the simulator's shift 4 by 6-10, even AUTO-only ones (`alt_trip_delay_s`, `route_lead_s`): small changes re-roll shift 4. The real gain is probably about 5, which fits live.
+
+**Three learned settings do nothing in the simulator:** `edge_lead_s`, `edge_grace_s` and `delay_comp_max_s` give the same match on every held-out seed at the old and learned values, so the learner moved them at random and only live play can judge them.
+
+**Why openings fail live.** Of 80 openings, 52 turned home on a full reading, 14 followed the expert to the far end, and 14 lost the position fix for over a second.
+- *The hopper reading:* the filtered fill (0.48 s median, rising at most 0.6 a second) peaked at 0.6-0.7 in the far-end openings checked and never reached `full_fill`, because the opening reading jumps between 0.3 and 1.0. A replay of the logged observations through `frsim-live-policy.mjs` reproduces the controller's decisions frame for frame (`live_replay.py` in the session scratchpad).
+- *The position fix:* with no tags in view in midfield, the runner releases every key, flips the camera, then turns on the spot to find tags. One opening stood still from 2.5 to 5.9 s.
+
+Live, matches with a failed opening scored about 50 less overall (680 and 673 against 731), but matches that lose the opening may be worse for other reasons too.
+
+**`opening_cut_s`** (off by default): on AUTO's first trip, from this many seconds into the match, go straight home whenever the hopper reads any load. Live, good openings that turned at 3.3-3.9 s scored 92-93 in AUTO, those at 3.9-4.2 s 83, so turning earlier costs nothing there. In the simulator it lifts AUTO but the transition gives it back:
+
+| Cut | Tracks | Match | AUTO | Transition |
+|---|---|---|---|---|
+| 3.4 s | 40 held-out | +2 (±20) | +11 | -9 |
+| 3.8 s | 40 held-out | -18 (±19) | +7 | -4 |
+| 4.2 s | 40 held-out | -9 (±13) | +8 | -3 |
+| 3.5 s | 120 fresh | -11 (±13) | +8 (±3) | -8 (±4) |
+
+On failed openings it adds 23-29 AUTO points and the match comes out level (±22); on good ones the match loses 19 (±15) with AUTO unchanged. So it stays off until a live batch can judge it.
+
+**`pose_bridge_s`, now 1.0 in the focus model:** the controller drives through position dropouts. Live, the pose dropped out about 10 times a match (791 in 80), mostly for a single frame, and each time the runner released every key; the 52 dropouts of 0.7 s or more were half in AUTO at midfield, where the follow camera (always facing +x, 3.8 m behind the robot) sees only the far wall's tags. Now `frsim-live-policy.mjs` carries the last position on at the last measured velocity for up to 1 s (`dead_reckoning`), with no camera so the FUEL map erases nothing, and steers by the last camera direction. After 1 s it answers `no_pose` and the runner flips the camera and turns to find tags as before. The simulator's pose gaps (2.1% of frames, three times as often in AUTO) go through the same bridge.
+
+| Simulator, live mode | Match | AUTO | Transition | AUTO under 75 |
+|---|---|---|---|---|
+| 0.6 s, 40 held-out tracks | -3 (±26) | +8 | -7 | |
+| 1.0 s, 40 held-out tracks | -1 (±26) | +9 | -8 | |
+| 1.0 s, 120 fresh tracks | +5 (±14) | +9 (±4) | -6 (±4) | 14% against 32% |
+
+In the simulator, anything that raises AUTO gives part of it back in the transition (the later second trip, the opening cut and the bridge all do), but live the transition scored the same after failed and good openings (98.5 and 98.8). Replaying three live matches with dropouts through the bridged controller answered every frame: dropouts up to 1 s were bridged, the rest fell back to the tag search.
+
 ## Before the first run
 
 Set up FRSim, ViGEmBus, `vgamepad` and Tesseract as described in [frsim-4414-checkpoint.md](frsim-4414-checkpoint.md). Then find the capture rectangle of the FRSim window. The examples use `0,0,2560,1384`.

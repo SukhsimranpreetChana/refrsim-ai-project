@@ -17,6 +17,7 @@
     "edge_grace_s": 2.3397,
     "home_lead_s": 0.3593,
     "alt_trip_delay_s": 0.611,
-    "endgame_trip_s": 6.6059
+    "endgame_trip_s": 6.6059,
+    "pose_bridge_s": 1.0
   }
 }

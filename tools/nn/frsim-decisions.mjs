@@ -34,6 +34,9 @@ const angleError = (a, b) => Math.atan2(Math.sin(a - b), Math.cos(a - b));
 const distance = (a, b) => Math.hypot(a.x - b.x, a.z - b.z);
 const idle = { vx: 0, vz: 0, omega: 0, intake: false, shoot: false, pass: false, outtake: false };
 const zonePhases = new Set(['transition', 'shift2', 'shift4', 'endgame']);
+// AUTO's first trip: the route is home by 5 s and leaves again at 13-14 s.
+const OPENING_TRIP_S = 8;
+const OPENING_CUT_FILL = .30;
 // Field play follows the HUB lights, so it also covers a match where blue is lit in shifts 1 and 3.
 // The transition stays on the route: its timing sets up the route's whole first dark shift.
 const playPhases = new Set(['shift1', 'shift2', 'shift3', 'shift4', 'endgame']);
@@ -471,7 +474,7 @@ export class FieldDecisions {
     const left = litSecondsLeft(input);
     return this.lightReturn(robot, input, timeline?.t)
       ?? this.play?.update(robot, input, fuel, left, route, timeline)
-      ?? this.fullReturn(robot, input, fill, left, route)
+      ?? this.fullReturn(robot, input, fill, left, route, timeline?.t)
       ?? this.zoneSweep(robot, input, fuel, left, route, timeline);
   }
 
@@ -521,7 +524,7 @@ export class FieldDecisions {
         omega: face(robot, input, sweep.face), intake: true, shoot: true } };
   }
 
-  fullReturn(robot, input, fill, left, route) {
+  fullReturn(robot, input, fill, left, route, t = null) {
     const p = this.params;
     const now = input.capture_s;
     if (!p.full_return) return null;
@@ -552,14 +555,19 @@ export class FieldDecisions {
     const target = route?.solo_plan?.target;
     // Only when the route still has the robot out collecting; a route already heading home keeps its lane.
     const routeOut = target != null && target.x > line + .10;
-    if (!full || left == null || now < this.cooldownUntil || input.inside_blue_zone !== false
-        || x < line + .30 || !routeOut || underTrench(x, z, .30)) return null;
+    // opening_cut_s: on AUTO's first trip the route sweeps the whole midfield line, and a robot lagging it
+    // gets home 2 s after one that turned halfway along. Past the cut, any visible load goes home.
+    const openingCut = p.opening_cut_s > 0 && input.phase === 'auto' && t != null && t >= p.opening_cut_s
+      && t < OPENING_TRIP_S && Number.isFinite(fill) && fill >= OPENING_CUT_FILL;
+    if (!((full && routeOut) || openingCut) || left == null || now < this.cooldownUntil
+        || input.inside_blue_zone !== false || x < line + .30 || underTrench(x, z, .30)) return null;
     const spot = homeSpot(robot);
     const eta = distance(robot.pos, spot) / (.75 * this.speed);
     if (eta + .8 > left) return null;
     this.home = { mode: 'return', spot, until: now + eta + 6.0 };
     this.counts.full_returns++;
-    return this.fullReturn(robot, input, fill, left, route);
+    if (openingCut && !full) this.counts.opening_cuts = (this.counts.opening_cuts ?? 0) + 1;
+    return this.fullReturn(robot, input, fill, left, route, t);
   }
 
   /**
