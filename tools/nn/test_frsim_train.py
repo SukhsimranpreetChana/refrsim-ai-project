@@ -331,6 +331,19 @@ class ScoreValidation(TestCase):
         log = self.match_log([0, 12, 40, 64, 64, 120, 260, 410, 520])
         self.assertIsNone(train.score_problem(520, 'alliance_total', {'scores': {'blue': 0}}, log))
 
+    def test_a_final_score_read_after_the_buzzer_falls_back_to_the_match(self):
+        # Dec 10: with the results screen unread, the HUD's OCR after the buzzer read 713 for a 579 match.
+        log = self.match_log([0, 120, 400, 579])
+        with log.open('a', encoding='utf-8') as file:
+            file.write(json.dumps({'type': 'results_panel_unseen', 'last_hud_score': {'blue': 713}}) + '\n')
+        self.assertEqual(train.last_match_hud(log), (579, True))
+        self.assertEqual(train.post_end_correction(713, 'alliance_total', log), (579, 'hud_last'))
+        # FUEL still in the air at the buzzer counts, and the results screen is trusted.
+        self.assertEqual(train.post_end_correction(596, 'alliance_total', log), (596, 'alliance_total'))
+        self.assertEqual(train.post_end_correction(713, 'personal_fuel', log), (713, 'personal_fuel'))
+        seen = self.match_log([0, 120, 400, 579])
+        self.assertEqual(train.post_end_correction(713, 'alliance_total', seen), (713, 'alliance_total'))
+
 
 class FocusTraining(TestCase):
     """`focus` plays one model every match and counts a match whose results screen was missed."""

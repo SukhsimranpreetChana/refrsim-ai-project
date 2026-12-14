@@ -124,6 +124,8 @@ export const PARAMS = {
     help: 'AUTO seconds after which the route takes back over from the seeing AI (20: at the transition).' },
   ai_auto_load_count: { default: false, kind: 'bool', requires: 'ai_auto',
     help: 'In ai_auto, count the load down from the last real hopper reading instead of taking a reading of 0 for empty (brain weight load_count).' },
+  alt_trip_delay_s: { default: 0, min: 0, max: 5, kind: 'float',
+    help: 'From the opposite TRENCH, hold home this many seconds longer before the alternate opening\'s second AUTO trip, so the first load is fired before it leaves; the trip and the rest of the opening follow that much later. 2 s: the opening (AUTO to shift 1) +17 in the simulator, but shift 1 then fills less, so the match only about +7.' },
   route_retime: { default: false, kind: 'bool',
     help: 'Re-time the route to the robot when it comes back to it: after another part of the controller (the seeing AI, a refill pilot) drove, or once the robot is rejoin_gap_m off the route, follow the route on from its nearest point within retime_window_s instead of chasing the clock. The shift lasts until the period ends; not in End Game.' },
   retime_window_s: { default: 6, min: 1, max: 15, kind: 'float', requires: 'route_retime',

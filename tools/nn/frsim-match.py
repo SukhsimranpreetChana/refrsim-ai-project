@@ -41,6 +41,11 @@ ADAPTIVE_BASELINE = '3c0221e17d46d880a789f953423f77ef976baebe'
 PERSONAL_FUEL = 'game_personal_breakdown'
 SIDES = ('blue', 'red')
 END_READBACK_SECONDS = 4.0
+# After the buzzer the HUD score only rises by FUEL still in the air or in the HUB: up to 17 points, within a
+# few seconds, in the Dec 10 logs. Later the HUD goes and its OCR read a steady 713-720 whatever the match
+# scored, which became the final score of 60 of 120 matches that day (one went 579 -> 713).
+POST_END_CREDIT_S = 4.0
+POST_END_CREDIT_MAX = 30
 RESULTS_WAIT_SECONDS = 10.0
 # R does not always restart from the results screen. After it has had a chance, click Play again,
 # which stays disabled while the score is counting, so keep trying for a while.
@@ -247,6 +252,10 @@ class LiveHud:
         self.prior_scores = {}
         self.confirmed = {}
         self.score_time = {}
+        # The confirmed scores when the match ended, and when; then each new raw read after it, for the log.
+        self.end_scores = None
+        self.ending_at = None
+        self.post_end_reads = []
         # Capture time of the latest HUD read showing a countdown or a match in progress.
         self.match_seen_at = -math.inf
         # When AUTO's clock reaches 0, by the latest AUTO clock read.
@@ -379,6 +388,10 @@ class LiveHud:
 
     def read_scores(self, scores, ending):
         ceiling = score_ceiling(self.phase, self.clock, self.teleop)
+        if ending and self.end_scores is None:
+            self.end_scores, self.ending_at = dict(self.confirmed), self.job_time
+        if ending and len(self.post_end_reads) < 60 and (not self.post_end_reads or self.post_end_reads[-1][1] != scores):
+            self.post_end_reads.append((round(self.job_time - self.ending_at, 2), dict(scores)))
         for side, points in scores.items():
             # A misread such as 2921 at the start of AUTO once stuck for a whole match: the
             # first confirmation accepted it and every real (lower) reading looked like a drop.
@@ -388,6 +401,10 @@ class LiveHud:
                 self.prior_scores.pop(side, None)
             if points is not None and points > ceiling:
                 points = None
+            if points is not None and ending and side in self.confirmed:
+                base = self.end_scores.setdefault(side, self.confirmed[side])
+                if self.job_time - self.ending_at > POST_END_CREDIT_S or points > base + POST_END_CREDIT_MAX:
+                    points = None
             if points is not None:
                 prior = self.prior_scores.get(side)
                 if prior is not None and self.job_time - prior[1] <= 3. and prior[0] >= self.confirmed.get(side, 0):
@@ -780,6 +797,8 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
             final_score['blue'] = components['total_points']
     elif read_results and ending is not None:
         log.emit('results_panel_unseen', last_hud_score=last_score)
+    if ending is not None:
+        log.emit('post_end_scores', end_score=board.end_scores, reads=board.post_end_reads)
     result = {
         'reason': finish, 'detail': reason_detail, 'checkpoint': policy.metadata['checkpoint'],
         'final_score': final_score, 'last_confirmed_score': last_score, 'last_phase': board.phase,

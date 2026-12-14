@@ -777,6 +777,8 @@ The learner's best weights on the old code (462, generation 10) score 511 on the
 
 ### The 80-match batch of 2026-12-10, and track_gain back to 3.35
 
+**Corrected 2026-12-13:** most of this batch's final scores were misread after the buzzer (see [Live scores read after the buzzer](#live-scores-read-after-the-buzzer-2026-12-13)). Its real average was about 602, level with the version before, and the 68 "after the buzzer" below was mostly that misread, not End Game trips.
+
 The focus model with `track_gain` 2.8, `hopper_spikes` and `endgame_trips` (version `2eb1732c67`) averaged **659** over 80 live matches (640-679, 95%), +51 on the 608 before it. The simulator had forecast about 695. HUD score gained per period, against the three earlier batches (50 matches):
 
 | | AUTO | transition | shift 2 | shift 4 | End Game | after the buzzer |
@@ -907,6 +909,44 @@ Learned hand-overs between the route and the AI don't beat the route either way:
 So the clock wasn't the main cost. A 4 s stretch is too short for the AI: its trips take 10 s and more, so most of the stretch goes into a plan that's then dropped, and the route loses those seconds too.
 
 **A bug in every earlier route-base run.** The route decides in AUTO's first 2.2 s whether the robot started on its path. When the policy picked the AI at the first decision, the route only looked after the AI's stretch, found the robot off its start, and handed the whole match to the drive planner (`expert_start_mismatch` on 77 frames a match, averaged over 24 matches with 18% hand-overs). So about one exploring match in five had no route at all, which taught the policy that the AI was better almost everywhere. The route now checks its start while the AI drives too. PPO restarted from the route with re-timing (runs/ppo-route-route-retime/, saved policy frsim-route-policy-route-retime.json), handing over 8% of the time at first instead of 18% (`frsim-ppo.py --base route --route-params '{"route_retime": true}'`).
+
+PPO with re-timing drifted the same way: its greedy checks fell from 677 to 556-595 by round 25 as the AI's share settled at 11-12%, and it was stopped at round 71 with the saved policy unchanged.
+
+## Live scores read after the buzzer (2026-12-13)
+
+On 2026-12-10 the results screen went unread in every match, so the final score was the HUD's last confirmed read. The trainer keeps reading the HUD for 10 s after the buzzer. Once the HUD went, its OCR read a steady 713-720 whatever the match had scored, and the check on how fast a score may rise measured from the last score read in the match, so it allowed about +320 after 10 s. Whenever the misread was higher than the real score it replaced it: 54 of the day's 120 matches, 579 -> 713 at worst. Real FUEL still in the air at the buzzer added 0-18.
+
+| Focus version | Matches | Recorded mean | Corrected mean |
+|---|---|---|---|
+| `852a4d50a3` (2026-12-09) | 10 | 608 | 603 |
+| `2eb1732c67`, `track_gain` 2.8 (2026-12-10) | 80 | 659 | 602 |
+| `eb1cc6dda1`, current (2026-12-10) | 40 | 726 | **704** (689-718, 95%) |
+
+So `track_gain` 2.8 and the other changes of `2eb1732c67` came out level, not +51, and the current version is about +100 on it, by its HUD periods as well.
+
+- `frsim-match.py`: after the buzzer the score may rise by at most 30, and only in the first 4 s (`POST_END_CREDIT_MAX`, `POST_END_CREDIT_S`). The HUD reads after the buzzer are logged (`post_end_scores`), to show what the misread was.
+- `frsim-train.py`: a final score more than 30 above the last HUD score read in the match, with no results screen, counts as that last score (`post_end_correction`, source `hud_last`), for new matches and in `revalidate`, which keeps the old value as `reported_score`. Two 713 matches at +26 and +30 stay as they are.
+
+## AUTO is mostly bookkeeping (2026-12-13)
+
+Live AUTO averages 74 against the expert's 155, but most of the gap is where the points land: our second AUTO trip's load is scored in the transition. Counted from AUTO to the end of shift 1, by credit time in the simulator (live mode, 24 check seeds), the route scores 173 and the expert's replay 268 (155 + 53 + 60). Live, the HUD 2 s into shift 2 shows about 158.
+
+- **The expert's AUTO** sweeps from its own TRENCH across the centre and ends beside our DEPOT (24 FUEL against the alliance wall, x -8, z -1.9). It fires 139 in AUTO, parks at the TRENCH, and makes a 4.5 s transition trip for about 113. Our robot starts in the opposite TRENCH, so its mirrored sweep ends 3.3 m from the DEPOT.
+- **FRSim freezes the robots for 2.5 s after AUTO** (`auto_scoring`); the trainer releases the stick. A trip still out then waits where it is.
+- **Live, the robot leaves for its second trip 1.15 s after the route** (13.65 s; the route 12.5 s) with about 26 FUEL still aboard, and is home after the pause (24.4 s).
+
+Tried in live mode, against the route on the same seeds:
+
+| | Opening (AUTO to shift 1) | Match |
+|---|---|---|
+| Route | 173 | 659 |
+| Join the expert's route at 6.5 s (DEPOT, park, transition trip), 3 seeds | 30-40 lower | about 40 lower |
+| Second trip 2 s later (`alt_trip_delay_s` 2), 48 seeds | **+16.7** (±2.5), better on 41 | +7.5 (±9), better on 21 |
+| 1.5 s / 2.5 s later, 24 seeds | +8 / +10 | +7 / +8 |
+
+- **The delayed trip** fires the whole first load before leaving (AUTO 71 -> 96). The trip then waits out the pause in the field and comes home with more (87 against 75 in a trace). But the transition volley runs into the 3 s grace, the robot starts shift 1 about 2 s later and reaches shift 2 with about 23 fewer FUEL aboard (6 traces), so shift 2 gives back about 12. Live already leaves later than the simulator, so it sits nearer a 1-1.5 s delay. Off by default.
+- **The DEPOT join** reached the DEPOT too late: the full volley holds the robot home until 11 s. It collected 4 of the 24, sat empty at the TRENCH from 17 to 24 s, and its transition trip found 64 FUEL where our first sweep had been. Removed.
+- **The full volley holds still for at most 4.5 s.** After that the robot fires while following the route, at 11-12 FUEL a second against 14 standing.
 
 ## Before the first run
 

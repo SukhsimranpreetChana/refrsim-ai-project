@@ -76,6 +76,25 @@ class HudScore(TestCase):
         seen = confirmed_scores(self.match, reads)
         self.assertEqual(seen[-1], 310)
 
+    def test_after_the_buzzer_only_late_fuel_counts(self):
+        # Dec 10: once the HUD went, its OCR read a steady 713-720 whatever the match scored, and that
+        # became the final score (579 -> 713 in one match). FUEL still in the air may add a little.
+        reads = [('endgame', 1, {'blue': 650, 'red': 0}), ('endgame', 1, {'blue': 650, 'red': 0}),
+                 ('endgame', 0, {'blue': 650, 'red': 0}), (None, None, {'blue': 658, 'red': 0}),
+                 (None, None, {'blue': 658, 'red': 0}), (None, None, {'blue': 714, 'red': 0}),
+                 (None, None, {'blue': 714, 'red': 0}), (None, None, {'blue': 714, 'red': 0})]
+        hud = self.match.LiveHud(ScriptedPool(reads))
+        image = bytes(WIDTH * HEIGHT * 3)
+        seen = [hud.observe(image, 100 + .3 * step, ending=step >= 3)['scores']['blue'] for step in range(len(reads) + 1)]
+        self.assertEqual(seen[2], 650)
+        self.assertEqual(seen[-1], 658)
+        self.assertEqual(hud.end_scores['blue'], 650)
+        self.assertIn({'blue': 714, 'red': 0}, [scores for _, scores in hud.post_end_reads])
+        # Nothing new counts once the late FUEL has had its time.
+        hud.pool = ScriptedPool([(None, None, {'blue': 662, 'red': 0}), (None, None, {'blue': 662, 'red': 0})])
+        rows = [hud.observe(image, 106 + .3 * step, ending=True) for step in range(3)]
+        self.assertEqual(rows[-1]['scores']['blue'], 658)
+
     def test_ceiling_leaves_room_for_a_record_match(self):
         self.assertGreater(self.match.score_ceiling('endgame', 0, True), 2000)
         self.assertLess(self.match.score_ceiling('auto', 20, False), 100)

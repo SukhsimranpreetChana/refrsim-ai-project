@@ -58,6 +58,9 @@ FOCUS_Z = 1.645
 PLAUSIBLE_MAX = 2400
 # A real HUD alliance total changes dozens of times; a frozen misread does not change at all.
 MIN_HUD_SCORE_CHANGES = 5
+# A final HUD score more than this above the last one read in the match, with no results screen, is a misread
+# from after the HUD went (frsim-match.py's POST_END_CREDIT_MAX).
+POST_END_CREDIT_MAX = 30
 CODE_PATHS = ['js', 'tools/nn', 'tools/node-env.mjs', 'tools/resolve-hook.mjs', 'tools/headless.mjs', 'package.json']
 # Live left-trench start used by the 549-point match; the simulator benchmark starts there too.
 SIM_POSE = '-3.7415,-3.414,-.2803'
@@ -692,6 +695,44 @@ def hud_score_changes(log_path):
     return changes
 
 
+def last_match_hud(log_path):
+    """The blue HUD score last read during play, and whether the results screen went unread, from a match log."""
+    path = Path(log_path)
+    path = path if path.is_absolute() else ROOT / path
+    if not path.exists():
+        return None, False
+    last, unseen = None, False
+    with path.open(encoding='utf-8') as file:
+        for line in file:
+            if '"results_panel_unseen"' in line:
+                unseen = True
+            if '"frame"' not in line:
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            blue = ((row.get('observation') or {}).get('scores') or {}).get('blue') if row.get('type') == 'frame' else None
+            if blue is not None:
+                last = blue
+    return last, unseen
+
+
+def post_end_correction(score, source, log_path):
+    """The score with a post-buzzer HUD misread taken out: (score, source).
+
+    On Dec 10 the results screen went unread and the final score came from HUD reads after the buzzer, once
+    the HUD had gone: a steady 713-720 whatever the match scored. It replaced the real score whenever it was
+    higher, in 60 of 120 matches (579 -> 713 in one). Real late FUEL added at most 17.
+    """
+    if source != 'alliance_total' or score is None:
+        return score, source
+    last, unseen = last_match_hud(log_path)
+    if unseen and last is not None and score - last > POST_END_CREDIT_MAX:
+        return last, 'hud_last'
+    return score, source
+
+
 def score_problem(score, source, start_pose, log_path):
     """Why a recorded live score cannot be trusted, or None.
 
@@ -702,7 +743,7 @@ def score_problem(score, source, start_pose, log_path):
         return None
     if score > PLAUSIBLE_MAX:
         return 'implausible_score'
-    if source not in ('alliance_total', 'hud_periods'):
+    if source not in ('alliance_total', 'hud_periods', 'hud_last'):
         return None
     start = ((start_pose or {}).get('scores') or {}).get('blue')
     if start not in (None, 0):
@@ -750,6 +791,11 @@ def record_live(candidate, outcome, log_path, reference, focus=False):
     personal = outcome.get('personal_score') or {}
     periods, period_source = logged_periods(outcome, log_path) if fm_valid else (None, None)
     score, source = hud_fallback(score, source, periods, period_source)
+    reported = score
+    score, source = post_end_correction(score, source, log_path)
+    if score != reported:
+        print(f'  The final score read {reported} after the buzzer; counting {score}, the last read in the match.',
+              file=sys.stderr)
     problem = score_problem(score, source, outcome.get('start_pose'), log_path.relative_to(ROOT)) if fm_valid else None
     if problem:
         print(f'  Not counting {score} ({source}): {problem}.', file=sys.stderr)
@@ -1211,10 +1257,15 @@ def cmd_parity(args):
 def cmd_revalidate(args):
     """Re-check every recorded live score with the current rules and rewrite the history."""
     rows = read_history()
-    changed = filled = 0
+    changed = filled = corrected = 0
     for row in rows:
         if row.get('kind') != 'live' or not row.get('valid'):
             continue
+        score, source = post_end_correction(row.get('score'), row.get('score_source'), row.get('log', ''))
+        if score != row.get('score'):
+            print(f'  {row["time"]}  {row["candidate"]["name"]}: {row["score"]} read after the buzzer -> {score}')
+            row['reported_score'], row['score'], row['score_source'] = row['score'], score, source
+            corrected += 1
         problem = score_problem(row.get('score'), row.get('score_source'), row.get('start_pose'), row.get('log', ''))
         if problem:
             print(f'  {row["time"]}  {row["candidate"]["name"]}: {row["score"]} ({row["score_source"]}) -> {problem}')
@@ -1225,16 +1276,17 @@ def cmd_revalidate(args):
             if periods:
                 row['fuel_by_period'], row['period_source'] = periods, source
                 filled += 1
-    if changed or filled:
+    if changed or filled or corrected:
         shutil.copyfile(HISTORY_FILE, HISTORY_FILE.with_suffix('.jsonl.bak'))
         HISTORY_FILE.write_text(''.join(json.dumps(row) + '\n' for row in rows), encoding='utf-8')
-        print(f'Marked {changed} scores invalid and added points per period to {filled} matches from their logs. '
+        print(f'Corrected {corrected} final scores read after the buzzer, marked {changed} scores invalid and added '
+              f'points per period to {filled} matches from their logs. '
               f'The old history is in {HISTORY_FILE.with_suffix(".jsonl.bak").name}.')
     else:
         print('Every recorded live score passes the current checks.')
     champion = load_json(CHAMPION_FILE, None)
     promoted = champion.get('promoted') if champion else None
-    if promoted and changed:
+    if promoted and (changed or corrected):
         cid = champion_candidate(champion)['id']
         stats = summary(scores_for(rows, cid, promoted.get('by', 'live')))
         previous = summary(scores_for(rows, normalize({**promoted['from'], 'name': promoted['from']['name']})['id'],

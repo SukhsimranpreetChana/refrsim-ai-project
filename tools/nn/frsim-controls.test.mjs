@@ -7,7 +7,7 @@ import { towerRect } from '../../js/nav.js';
 import { BUMPER_T, ROBOTS } from '../../js/robotConfigs.js';
 import { fieldNavigation, keyboardCommand, ShotTrigger } from './frsim-controls.mjs';
 import { DrivePlanner, HopperSpikes } from './frsim-drive-planner.mjs';
-import { ExpertCycles, expertPose, loadExpertRoute } from './frsim-expert-cycles.mjs';
+import { delayedTrip, ExpertCycles, expertPose, loadExpertRoute } from './frsim-expert-cycles.mjs';
 
 test('a hopper reading far above the last seconds is held until it lasts 0.3 s', () => {
   const spikes = new HopperSpikes();
@@ -929,6 +929,27 @@ test('a TRENCH entry lines up on the lane and squares up before the opening', ()
   assert.equal(entering.goal.vx, undefined, 'already entering: no braking in the mouth');
   assert.equal(planner.funnelIntoTrench(-5.0, 3.1, 0, { ...goal, vx: -goal.vx }, speed), null, 'driving away');
   assert.equal(planner.funnelIntoTrench(-6.5, 1.0, 0, goal, speed), null, 'nowhere near a TRENCH');
+});
+
+test('a delayed second AUTO trip holds home longer and keeps the opening the same length', () => {
+  const route = loadExpertRoute(new URL('./frsim-4414-live-route.json', import.meta.url));
+  const alternate = route.opposite_trench_opening;
+  const hz = route.samples_per_second;
+  assert.equal(delayedTrip(alternate, hz, 0), alternate);
+  const start = alternate.findIndex((pose, i) => i >= 8 * hz && pose[0] > alternate[i - 1][0] + .10);
+  assert.ok(start > 8 * hz && start < 20 * hz);
+  const late = delayedTrip(alternate, hz, 2);
+  assert.equal(late.length, alternate.length);
+  assert.deepEqual(late.slice(0, start), alternate.slice(0, start));
+  for (let i = start; i < start + 2 * hz; i++) assert.deepEqual(late[i], alternate[start - 1]);
+  assert.deepEqual(late[start + 2 * hz], alternate[start]);
+  // From the opposite TRENCH the planner plays the delayed opening.
+  const planner = new ExpertCycles({ route, params: { alt_trip_delay_s: 2 } });
+  const [x, z] = alternate[0];
+  planner.detectStart({ pos: { x, z } }, { phase: 'auto' }, .3);
+  assert.equal(planner.startedOnRoute, true);
+  assert.deepEqual(planner.route.pose_x_z_yaw[start + hz], alternate[start - 1]);
+  assert.deepEqual(planner.route.pose_x_z_yaw[alternate.length], route.pose_x_z_yaw[alternate.length]);
 });
 
 test('a re-timed route follows on from the point the robot reaches soonest, within its period', () => {

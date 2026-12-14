@@ -119,6 +119,20 @@ export function expertPose(time, route = episode) {
     yaw: yaw + mix * angleError(nextYaw, yaw) };
 }
 
+/**
+ * An opening with `delay` seconds more at home before its second AUTO trip: the pose it holds before driving out is
+ * repeated, and the opening keeps its length (its last seconds, parked at home, are dropped).
+ */
+export function delayedTrip(opening, hz, delay) {
+  const extra = Math.round((delay ?? 0) * hz);
+  if (extra <= 0) return opening;
+  // The trip starts at the first sample after 8 s that moves out from home.
+  const start = opening.findIndex((pose, i) => i >= 8 * hz && i > 0 && pose[0] > opening[i - 1][0] + .10);
+  if (start < 1 || start >= phaseEnds.auto * hz) return opening;
+  const hold = Array.from({ length: extra }, () => opening[start - 1]);
+  return [...opening.slice(0, start), ...hold, ...opening.slice(start)].slice(0, opening.length);
+}
+
 export class ExpertCycles {
   constructor({ speed = 14.1 * .3048, route = episode, params = defaultParams(), policy = null } = {}) {
     this.params = validateParams(params);
@@ -509,7 +523,8 @@ export class ExpertCycles {
       if (this.startedOnRoute && adaptiveTrench) {
         this.trenchStartSide = Math.sign(z);
         if (!sameTrench) {
-          this.route = { ...this.route, pose_x_z_yaw: [...alternate, ...this.route.pose_x_z_yaw.slice(alternate.length)] };
+          const opening = delayedTrip(alternate, this.route.samples_per_second, this.params.alt_trip_delay_s);
+          this.route = { ...this.route, pose_x_z_yaw: [...opening, ...this.route.pose_x_z_yaw.slice(opening.length)] };
         }
       }
     }
