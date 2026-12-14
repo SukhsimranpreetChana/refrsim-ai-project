@@ -948,6 +948,24 @@ Tried in live mode, against the route on the same seeds:
 - **The DEPOT join** reached the DEPOT too late: the full volley holds the robot home until 11 s. It collected 4 of the 24, sat empty at the TRENCH from 17 to 24 s, and its transition trip found 64 FUEL where our first sweep had been. Removed.
 - **The full volley holds still for at most 4.5 s.** After that the robot fires while following the route, at 11-12 FUEL a second against 14 standing.
 
+## The HUB's grace after it goes dark, and End Game (2026-12-13)
+
+**The robot already fires through the grace.** `edge_shots` (in the focus model) holds the trigger for 2 s after the blue HUB goes dark, and the drive planner's `grace` timing allows shots that will land in time. What it lacks is FUEL to fire then. Live, 40 matches of the current focus model:
+
+| | Hopper as the light goes off | Trigger held after | Credited after the close |
+|---|---|---|---|
+| End of the transition (33 s) | 0.03, at home | yes | about 15 |
+| End of shift 2 (83 s) | 0.05, at home | about half the time | about 2 |
+| The expert's replay | | | about 50 |
+
+At the end of shift 2 the HUD score still rises until about 1 s before the close (median), and the hopper last reads 0.3 or more 2.4 s before it: the robot runs out right at the end, while it runs the alliance wall. The one change that puts FUEL into a grace is the delayed second AUTO trip (`alt_trip_delay_s` 2, above): credits after the transition's close 17 -> 30 in the simulator.
+
+**Closing trips (tried, removed).** A refill trip when the robot is home and empty with 5.5 s or more before the last shot that still counts (the close + 2 s), using End Game's trip planner, then standing to fire through the close. Two fixes were needed: the way out has to lead on from wherever the robot is (on a fixed timetable a slow BUMP crossing turned it back), and empty has to mean the HUD score has also stopped (a loaded hopper read 0 for a second at 27.5 s with 53 aboard and sent the robot out). In the simulator the robot runs dry about 8 s before shift 2's close, but the HUD score trails the last shot by about 2 s, so the trip rarely had time: -2.8 (±9) on 24 seeds. Live the robot is empty more than 5.8 s before the close in only a quarter of matches.
+
+**End Game, live:** two trips of about 6 s with a 5 s volley after each, then about 5 s empty at home until the buzzer. A third trip came in 5 of 40 matches: `endgame_trips` waits until the load could have been fired at about 12 a second, which ends past its 6.5 s cut-off. `endgame_trip_s` 4.5 changed nothing in the simulator, nor did the End Game planner's travel cost (0.89 -> 1.6 or 2.6).
+
+**End Game is short of FUEL.** At its start the field holds 485-500 FUEL: about 2.7 a square metre over the neutral zone, 5-33 in the densest square metres, mostly at |z| 2-3.5. The first trip finds 77-80; the second 14-26 in 7.5 s. Sweeps along those outer bands (tried, removed) cost 8 (End Game 141 against 149, ±4.5): the first trip had already taken most of them. The expert collected 239 in End Game from a dense pile behind our HUB that its own shift-2 scoring had built. End Game needs FUEL scored earlier to land in one place it can sweep.
+
 ## Before the first run
 
 Set up FRSim, ViGEmBus, `vgamepad` and Tesseract as described in [frsim-4414-checkpoint.md](frsim-4414-checkpoint.md). Then find the capture rectangle of the FRSim window. The examples use `0,0,2560,1384`.
