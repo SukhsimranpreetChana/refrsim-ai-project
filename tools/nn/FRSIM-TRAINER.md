@@ -1085,6 +1085,8 @@ FRSim aims a pass at the nearer corner of our zone. In 9 live replays, 69% of pa
 
 They are now in `frsim-focus.json`: the second AUTO trip 0.6 s later, full returns from 0.77 full, the robot home 0.36 s before the light, 2.34 s of grace shots, a 2.28 m rejoin gap. Some are lag settings, which the simulator has misjudged once (`track_gain`), so a live batch decides.
 
+The restarted run (without `track_gain`) hovered at 722-737 on its check seeds and ended at 744 after generation 10, with `route_retime` on and the second AUTO trip 1.1 s later. On the 40 held-out seeds those settings scored 723: level with the focus model (-4 ±14, better on 19/40). AUTO rose to 100, but the transition fell to 66 and shift 2 to 188, the same trade the delayed trip always makes. The 744 was luck on the check seeds, so the focus model keeps the first run's settings.
+
 ### The seeing AI
 
 On the calibrated simulator the saved AI scores 541 (547 under the old noisy aim). In shift 1 it spent up to 8 s inside our zone switching between the TRENCH and a BUMP as its way out: one high hopper frame shut the TRENCH, which dropped the departure. With the route's steady TRENCH (`steady_trench` weight): **566** (+25 ±11), now in `frsim-brain.json`.
