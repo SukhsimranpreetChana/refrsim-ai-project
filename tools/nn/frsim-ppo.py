@@ -13,6 +13,10 @@ Choice 0 keeps the hand-written AI's decision and starts out the most likely, so
 level and learns when overriding it scores more. Every --eval-every rounds the policy plays greedily on the
 24 check seeds; tools/nn/frsim-option-policy.json is rewritten only when it beats the best check so far.
 
+--base route trains the other way round: the route (frsim-focus.json's settings) plays, and every 0.5 s the
+policy either keeps it or lets the seeing AI drive. Choice 0 follows the route, so training starts at the
+route's level. State: runs/ppo-route/; saved policy: tools/nn/frsim-route-policy.json.
+
 Run with the project's PyTorch environment (nn-setup.bat makes it):
   .venv\\Scripts\\python tools/nn/frsim-ppo.py --rounds 150        # continues where it stopped
   .venv\\Scripts\\python tools/nn/frsim-ppo.py --report
@@ -36,8 +40,15 @@ NN = ROOT / 'tools' / 'nn'
 RUN = ROOT / 'runs' / 'ppo'
 SAVED = NN / 'frsim-option-policy.json'
 BRAIN = NN / 'frsim-brain.json'
+FOCUS = NN / 'frsim-focus.json'
 OPTIONS = ['ai', 'fire', 'home_sweep', 'field_trip', 'go_home', 'pass_home', 'wall_run', 'expert_sweep']
 OBS_DIM = 36
+# The route as the base (--base route): frsim-option-policy.mjs ROUTE_OPTIONS and ROUTE_OBS_DIM.
+ROUTE_OPTIONS = ['route', 'ai']
+ROUTE_OBS_DIM = 26
+BASE = 'ai'
+# --route-params: route settings over frsim-focus.json's for --base route, such as {"route_retime": true}.
+ROUTE_EXTRA = {}
 CHECK_SEEDS = list(range(72601, 72625))
 TRAIN_SEEDS = list(range(90001, 99001))
 LIVE_BATCH_WORKERS = 4
@@ -59,15 +70,37 @@ def brain_weights():
     return data.get('weights', data)
 
 
+def focus_params():
+    return json.loads(FOCUS.read_text(encoding='utf-8'))['params']
+
+
+def use_base(base, extra=None):
+    """Point the learner at the seeing AI (default) or the route as the controller the policy steers.
+
+    Extra route settings change the game the policy learns, so they get their own run and saved policy:
+    {"route_retime": true} trains in runs/ppo-route-route-retime/ and saves frsim-route-policy-route-retime.json.
+    """
+    global BASE, OPTIONS, OBS_DIM, RUN, SAVED, ROUTE_EXTRA
+    BASE = base
+    ROUTE_EXTRA = dict(extra or {})
+    if base == 'route':
+        OPTIONS, OBS_DIM = ROUTE_OPTIONS, ROUTE_OBS_DIM
+        tag = '-'.join(k.replace('_', '-') for k in sorted(ROUTE_EXTRA))
+        RUN = ROOT / 'runs' / ('ppo-route' + (f'-{tag}' if tag else ''))
+        SAVED = NN / ('frsim-route-policy' + (f'-{tag}' if tag else '') + '.json')
+
+
 def play(seed, policy_path, explore, out_dir):
     """One live-mode match with the policy: (final FUEL scored, decision steps) or None."""
     out = Path(out_dir) / f'r{seed}_{random.randrange(1 << 30)}.json'
+    controller = (['--expert-cycles', '--expert-route', str(NN / 'frsim-4414-live-route.json'),
+                   '--params', json.dumps(focus_params() | ROUTE_EXTRA, separators=(',', ':'))] if BASE == 'route' else
+                  ['--adaptive-cycles', '--brain-weights', json.dumps(brain_weights(), separators=(',', ':'))])
     cmd = ['node', '--import', (ROOT / 'tools/node-env.mjs').as_uri(), str(NN / 'frsim-transfer.mjs'),
-           '--benchmark', '--solo-feed', '--drive', 'analog', '--adaptive-cycles', '--pose=-3.7415,-3.414,-.2803',
+           '--benchmark', '--solo-feed', '--drive', 'analog', *controller, '--pose=-3.7415,-3.414,-.2803',
            '--policy', str(ROOT / 'js/nn/shared/all-robot-model.json'),
            '--adapter', str(NN / 'frsim-4414-transfer-heads.json'), '--seed', str(seed),
            '--delay-frame', '--hopper-occlusion', '--live',
-           '--brain-weights', json.dumps(brain_weights(), separators=(',', ':')),
            '--option-policy', str(policy_path), '--rollout', str(out)] + (['--explore'] if explore else [])
     proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
     if proc.returncode or not out.exists():
@@ -90,12 +123,23 @@ def rewards(rollout, scale=.1):
     return out
 
 
+def discounts(steps, gamma, decide_s=.5):
+    """Per-step discount gamma ** (step length / decide_s): a choice held 4 s is discounted as 8 half-second steps."""
+    times = [s.get('t') for s in steps]
+    if any(t is None for t in times):
+        return [gamma] * len(steps)
+    lengths = [max(decide_s, b - a) for a, b in zip(times, times[1:])] + [decide_s]
+    return [gamma ** (d / decide_s) for d in lengths]
+
+
 def gae(rew, values, gamma, lam):
+    """Advantages and returns; gamma is one discount or one per step (discounts())."""
+    gammas = gamma if isinstance(gamma, list) else [gamma] * len(rew)
     adv = [0.] * len(rew)
     nxt, running = 0., 0.
     for k in reversed(range(len(rew))):
-        delta = rew[k] + gamma * nxt - values[k]
-        running = delta + gamma * lam * running
+        delta = rew[k] + gammas[k] * nxt - values[k]
+        running = delta + gammas[k] * lam * running
         adv[k] = running
         nxt = values[k]
     return adv, [a + v for a, v in zip(adv, values)]
@@ -116,7 +160,9 @@ def build(torch, hidden=128):
                     nn.init.zeros_(layer.bias)
             nn.init.orthogonal_(self.policy.weight, .01)
             with torch.no_grad():
-                self.policy.bias[0] = 2.0     # start out keeping the AI's own choice about two thirds of the time
+                # Start out keeping choice 0 (the AI's own choice, or the route) most of the time: the route 92%,
+                # since every hand-over to the AI disrupts it (random 4 s hand-overs 5% of the time cost about 100).
+                self.policy.bias[0] = 2.0 if BASE == 'ai' else 2.5
             nn.init.orthogonal_(self.value.weight, 1.)
 
         def forward(self, x):
@@ -129,7 +175,8 @@ def build(torch, hidden=128):
 def export(net, path):
     linear = [m for m in net.body if hasattr(m, 'weight')]
     dump = lambda m: {'w': m.weight.detach().cpu().tolist(), 'b': m.bias.detach().cpu().tolist()}
-    Path(path).write_text(json.dumps({'obs_dim': OBS_DIM, 'options': OPTIONS, 'hidden': [dump(m) for m in linear],
+    extra = {'route_params': ROUTE_EXTRA} if BASE == 'route' and ROUTE_EXTRA else {}
+    Path(path).write_text(json.dumps({'obs_dim': OBS_DIM, 'options': OPTIONS, **extra, 'hidden': [dump(m) for m in linear],
                                       'policy': dump(net.policy), 'value': dump(net.value)}), encoding='utf-8')
 
 
@@ -145,7 +192,7 @@ def update(torch, net, opt, rollouts, args, device):
         if not steps:
             continue
         rew = rewards(r)
-        adv, ret = gae(rew, [s['value'] for s in steps], args.gamma, args.lam)
+        adv, ret = gae(rew, [s['value'] for s in steps], discounts(steps, args.gamma), args.lam)
         for s, a, g in zip(steps, adv, ret):
             obs.append(s['obs']); acts.append(s['action']); masks.append(s['valid'])
             old_logp.append(s['logp']); advs.append(a); rets.append(g)
@@ -205,7 +252,7 @@ def train(args):
         state['best'] = round(score, 1)
         state['evals'].append({'round': 0, 'score': state['best']})
         export(net, SAVED)
-        print(f'Starting point (greedy, the AI\'s own choices) on the {n} check seeds: {score:.0f}', flush=True)
+        print(f'Starting point (greedy: {OPTIONS[0]} throughout) on the {n} check seeds: {score:.0f}', flush=True)
     rnd = random.Random(args.seed + state['round'])
     for _ in range(args.rounds):
         started = time.time()
@@ -255,7 +302,7 @@ def report():
               + '  ' + ' '.join(f'{o} {100 * v:.0f}%' for o, v in l['usage'].items()))
     checks = [l['check'] for l in lines if 'check' in l]
     if checks:
-        print(f'Best check: {max(checks):.0f} (saved in tools/nn/frsim-option-policy.json)')
+        print(f'Best check: {max(checks):.0f} (saved in tools/nn/{SAVED.name})')
     return 0
 
 
@@ -277,7 +324,14 @@ def main(argv=None):
     p.add_argument('--cpu', action='store_true')
     p.add_argument('--restart', action='store_true')
     p.add_argument('--report', action='store_true')
+    p.add_argument('--base', choices=['ai', 'route'], default='ai',
+                   help='the controller the policy steers: the seeing AI (default) or the route')
+    p.add_argument('--route-params', default='',
+                   help='JSON route settings over frsim-focus.json\'s for --base route, such as \'{"route_retime": true}\'')
     args = p.parse_args(argv)
+    if args.route_params and args.base != 'route':
+        p.error('--route-params needs --base route')
+    use_base(args.base, json.loads(args.route_params) if args.route_params else None)
     return report() if args.report else train(args)
 
 

@@ -863,7 +863,50 @@ So it's still the biggest loss found, about 20 s a match, and still open.
 | 1.7 m/s | 557 | +10 ±15, better on 13/24 | 151 | 4 | 125 | 120 |
 | 1.0 m/s | 549 | +2 ±11 | 150 | 6 | 123 | 113 |
 
-Collection at home rose from 1.3-1.8 to 2.3-3.0 FUEL a second; the lit shifts gain about 35 and shift 3 and End Game give most of it back. `wall_run` now runs this way (it was only ever a PPO option), and PPO restarted to learn where it pays.
+Collection at home rose from 1.3-1.8 to 2.3-3.0 FUEL a second; the lit shifts gain about 35 and shift 3 and End Game give most of it back. `wall_run` now runs this way (it was only ever a PPO option), and PPO restarted to learn where it pays. After 28 more rounds its greedy checks were still 547 (about 80 rounds over three runs without a gain), so it was stopped for the route-based training below.
+
+### Combining the route and the seeing AI (2026-12-13)
+
+The route scores about 660 in the simulator (695-726 forecast and live), the seeing AI about 550, but the AI's AUTO is the better one (97 against 71). Two ways to combine them, both on the route controller (`--expert-cycles`), live mode, the 24 check seeds:
+
+**The AI plays AUTO** (`ai_auto`, a route setting): the seeing AI with the learned weights in frsim-brain.json plays AUTO from the first frame on the route's FUEL map, and the route takes over from wherever the robot is (`ai_auto_until_s`, AUTO seconds, 20 = at the transition).
+
+| | Score | AUTO | Transition | Shift 2 | Shift 4 | End Game |
+|---|---|---|---|---|---|---|
+| The route (focus settings) | 659 | 71 | 84 | 179 | 154 | 149 |
+| AI in AUTO | 623 | 97 | 30 | 186 | 151 | 132 |
+| AI in AUTO with `ai_auto_load_count` | 657 | 105 | 22 | 194 | 162 | 149 |
+
+AUTO gains 26-34, but the transition falls to 22-30. Two hand-over faults showed in traces and are fixed: while the AI drove, the route's own observer was skipped, so it took over with first-frame hopper and TRENCH estimates (it now keeps observing, on its own FUEL map); and its start check never ran, so it missed that the robot starts in the TRENCH opposite the expert's and followed the expert's AUTO ending (park at the TRENCH) instead of its alternate opening, whose AUTO ends with a second midfield sweep scored in the transition (`detectStart` now runs while the AI drives).
+
+That second trip is the route's own double sweep: it leaves home about 13 s into AUTO with about 36 FUEL aboard, firing as it goes, and comes back at the transition with about 100 (AUTO 85 + transition 96 on seed 72601). The AI fires its whole first load (118) but then doesn't get a second. With both fixes, handing back to the route partway through AUTO:
+
+| AI plays AUTO until | Score | Paired against the route | AUTO + transition |
+|---|---|---|---|
+| (the route alone) | 659 | | 71 + 84 = 155 |
+| 12 s | 646 | -14 ±21 | 82 + 81 = 163 |
+| 13 s | 625 | -34 ±22 | 94 + 60 = 154 |
+| 15 s | 612 | -48 ±20 | 106 + 16 |
+| 20 s (the transition) | 623 | -36 ±15 | 105 + 29 |
+
+The AI's extra AUTO points come out of the route's second trip, so AUTO plus transition stays level at best and the later shifts lose a little. The route's double sweep is already about as good as the AI's AUTO; `ai_auto` stays off.
+
+**The route as PPO's base** (`frsim-ppo.py --base route`, state in runs/ppo-route/, saved policy tools/nn/frsim-route-policy.json): every 0.5 s the policy keeps the route or lets the seeing AI drive until the next decision; the AI observes every frame (`ExpertCycles` with `policy`, `routeObservation`: phase, light, clock, pose, hopper, FUEL counts, distance to the route's target, scoring rate). Choice 0 follows the route, so the starting check is the route's 659 (a route-only policy plays exactly like the route: 674 = 674 on seed 72601; AI-only 492). In the first 19 rounds the exploring matches rose from 537 to 650 as it learned to hand over less (18% -> 2%); the greedy checks stayed at 659. Handing over for half a second at random mostly costs: the AI pays only when it holds control for a whole stretch, such as AUTO's first load. So a choice of the AI now holds for 4 s (`AI_HOLD_S`), and each step is discounted by its length (`discounts()`: gamma ** (seconds / 0.5)). Without that, a 4 s step was discounted like a 0.5 s one, which made the AI look better than it was: the first run with holds handed over more every round (18% -> 39%) while its matches scored less (458-477). The corrected run restarted from the route's 659 (runs/ppo-route-halfsecond/ and runs/ppo-route-biased/ keep the earlier runs).
+
+The corrected run went the other way. Over 80 rounds the AI's share rose from 18% to 80-94% (by round 25), the exploring matches rose from 455 to about 525 as it settled, and every greedy check after the first fell to 490-535, below the route's 659. The route is a plan indexed by time: each 4 s stretch of the AI leaves the robot off the route's pose, and catching back up costs more than the stretch gained. So while it explores, the route looks worse than it is, and the policy drifts to the AI, which plays from anywhere. The saved policy is still the route-only start (659); the run crashed on exit after its last check (exit 139), with nothing lost.
+
+Learned hand-overs between the route and the AI don't beat the route either way: short ones settle on the route, held ones on the AI. A combination needs a route that can rejoin from wherever the robot is, re-timed to its position, instead of chasing its clock.
+
+**Re-timing the route** (`route_retime`, with `retime_window_s` 6 and `retime_desync` 0.15): when the route takes back over after something else drove (the seeing AI, a refill pilot), or once the robot is `rejoin_gap_m` off it, it moves its clock to the route point the robot can reach soonest within 6 s of the route's clock; each second off the match clock counts as 0.15 s of travel. The shift lasts until the period ends. End Game keeps the match clock, because its refill scans are timed. On the route alone it's level: 671.5 against 666 over 48 seeds (+5.5 ±23, better on 25). AUTO gains 18 and the transition gives it back, as with `ai_auto`. It barely changes what random 4 s hand-overs cost either:
+
+| Random hand-overs to the AI | Without re-timing | With |
+|---|---|---|
+| 18% of decisions | 467 | 488 |
+| 5% of decisions | 562 | 550 |
+
+So the clock wasn't the main cost. A 4 s stretch is too short for the AI: its trips take 10 s and more, so most of the stretch goes into a plan that's then dropped, and the route loses those seconds too.
+
+**A bug in every earlier route-base run.** The route decides in AUTO's first 2.2 s whether the robot started on its path. When the policy picked the AI at the first decision, the route only looked after the AI's stretch, found the robot off its start, and handed the whole match to the drive planner (`expert_start_mismatch` on 77 frames a match, averaged over 24 matches with 18% hand-overs). So about one exploring match in five had no route at all, which taught the policy that the AI was better almost everywhere. The route now checks its start while the AI drives too. PPO restarted from the route with re-timing (runs/ppo-route-route-retime/, saved policy frsim-route-policy-route-retime.json), handing over 8% of the time at first instead of 18% (`frsim-ppo.py --base route --route-params '{"route_retime": true}'`).
 
 ## Before the first run
 

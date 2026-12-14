@@ -930,3 +930,23 @@ test('a TRENCH entry lines up on the lane and squares up before the opening', ()
   assert.equal(planner.funnelIntoTrench(-5.0, 3.1, 0, { ...goal, vx: -goal.vx }, speed), null, 'driving away');
   assert.equal(planner.funnelIntoTrench(-6.5, 1.0, 0, goal, speed), null, 'nowhere near a TRENCH');
 });
+
+test('a re-timed route follows on from the point the robot reaches soonest, within its period', () => {
+  const route = loadExpertRoute(new URL('./frsim-4414-live-route.json', import.meta.url));
+  const input = { phase: 'shift2', trench_open: true };
+  assert.equal(new ExpertCycles({ route }).routeTime(input, 70), 70);
+  const planner = new ExpertCycles({ route, params: { route_retime: true } });
+  assert.equal(planner.routeTime(input, 70), 70);
+  // The robot stands where the route will be a few seconds on: the route's clock moves there.
+  const from = expertPose(70, route);
+  const later = [71.5, 72, 72.5, 73, 73.5, 74, 74.5].map(at => ({ at, pose: expertPose(at, route) }))
+    .sort((a, b) => Math.hypot(b.pose.x - from.x, b.pose.z - from.z) - Math.hypot(a.pose.x - from.x, a.pose.z - from.z))[0];
+  const best = planner.retime({ pos: { x: later.pose.x, z: later.pose.z } }, input, 70);
+  assert.ok(Math.hypot(best.pose.x - later.pose.x, best.pose.z - later.pose.z) < .35);
+  assert.ok(planner.retimeShift > 1);
+  assert.equal(planner.routeTime(input, 71), 71 + planner.retimeShift);
+  // The shift never carries the route past its period, and ends with it.
+  assert.equal(planner.routeTime(input, 82.9), 83);
+  assert.equal(planner.routeTime({ phase: 'shift3' }, 84), 84);
+  assert.equal(planner.retimeShift, 0);
+});

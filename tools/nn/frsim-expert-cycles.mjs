@@ -1,6 +1,6 @@
 // Closed-loop driving along a scoring and FUEL-feeding route learned from a solo replay.
 import { readFileSync } from 'node:fs';
-import { BLUE, HALF_W, TRENCH } from '../../js/constants.js';
+import { BLUE, HALF_L, HALF_W, TRENCH } from '../../js/constants.js';
 import { Field } from '../../js/field.js';
 import { underTrench } from '../../js/nav.js';
 import { blueBumperEdge, feedLane, fieldNavigation, gamepadControl, GAMEPAD_TURN_RATE as gamepadTurnRate, ShotTrigger,
@@ -10,6 +10,15 @@ import { AdaptiveRefill } from './frsim-adaptive-refill.mjs';
 import { LiveCycles } from './frsim-live-cycles.mjs';
 import { AdaptiveCycles, LEGACY_BRAIN } from './frsim-adaptive-cycles.mjs';
 import { defaultParams, validateParams } from './frsim-params.mjs';
+import { DECIDE_S, ROUTE_OPTIONS, routeObservation } from './frsim-option-policy.mjs';
+
+const AI_HOLD_S = 4;
+
+/** The seeing AI's learned decision weights (frsim-learn.py), for the pilots this controller hands control to. */
+function learnedBrain(extra = {}) {
+  const brain = JSON.parse(readFileSync(new URL('./frsim-brain.json', import.meta.url), 'utf8'));
+  return { ...(brain.weights ?? brain), ...extra };
+}
 import { Recirculation } from './frsim-recirc.mjs';
 import { FieldDecisions } from './frsim-decisions.mjs';
 import { WindowEdges } from './frsim-edges.mjs';
@@ -18,6 +27,7 @@ const episode = JSON.parse(readFileSync(new URL('./frsim-4414-expert-route.json'
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 const angleError = (target, yaw) => Math.atan2(Math.sin(target - yaw), Math.cos(target - yaw));
 const phaseEnds = { auto: 20, transition: 33, shift1: 58, shift2: 83, shift3: 108, shift4: 133, endgame: 163 };
+const phaseStarts = { auto: 0, transition: 20, shift1: 33, shift2: 58, shift3: 83, shift4: 108, endgame: 133 };
 const trenchInnerZ = HALF_W - TRENCH.clearWidth;
 const trenchCenterZ = HALF_W - TRENCH.clearWidth / 2;
 const blueTrenchEnd = Field.hubCenter(BLUE).x + TRENCH.depth / 2;
@@ -110,7 +120,7 @@ export function expertPose(time, route = episode) {
 }
 
 export class ExpertCycles {
-  constructor({ speed = 14.1 * .3048, route = episode, params = defaultParams() } = {}) {
+  constructor({ speed = 14.1 * .3048, route = episode, params = defaultParams(), policy = null } = {}) {
     this.params = validateParams(params);
     this.speed = this.params.speed_mps ?? speed;
     this.route = route;
@@ -143,11 +153,94 @@ export class ExpertCycles {
     this.nextPickupCheck = -Infinity;
     this.lastConfirmedScore = null;
     this.lastScoreChange = -Infinity;
+    // ai_auto: the seeing AI plays AUTO from the first frame, on the route's FUEL map.
+    this.autoPilot = null;
+    if (this.params.ai_auto) {
+      // Its own FUEL map: the route keeps observing too, and one map observed twice a frame would double count.
+      this.autoPilot = new AdaptiveCycles(this.speed,
+        { weights: learnedBrain(this.params.ai_auto_load_count ? { load_count: 1 } : {}) });
+    }
+    // --option-policy (frsim-ppo.py --base route): every DECIDE_S a learned policy keeps the route or lets the
+    // seeing AI drive until the next decision. The AI observes every frame, so it can take over at any time.
+    this.selector = policy;
+    this.pilot = policy ? new AdaptiveCycles(this.speed, { weights: learnedBrain() }) : null;
+    this.pilotState = null;
+    this.option = 'route';
+    this.nextDecision = -Infinity;
+    this.scoreLog = [];
+    // route_retime: route time = match time + retimeShift, within the period the shift was set in.
+    this.retimeShift = 0;
+    this.retimePhase = null;
+    this.nextRetime = -Infinity;
+    this.routeFrame = null;
+    this.retimes = 0;
+  }
+
+  /** The route's clock: the match clock, plus the shift a re-timing set in this period (route_retime). */
+  routeTime(input, t = this.matchTime(input)) {
+    if (t === null || !this.params.route_retime) return t;
+    if (this.retimePhase !== input.phase) {
+      this.retimeShift = 0;
+      this.retimePhase = input.phase;
+    }
+    if (!this.retimeShift) return t;
+    return clamp(t + this.retimeShift, phaseStarts[input.phase], phaseEnds[input.phase]);
+  }
+
+  /**
+   * Move the route's clock to the route point the robot can reach soonest, within retime_window_s of the
+   * route's clock and inside this period. Each second off the match clock costs retime_desync seconds.
+   */
+  retime(robot, input, t) {
+    const tau = this.routeTime(input, t);
+    const { x, z } = robot.pos;
+    const nav = fieldNavigation(input.trench_open);
+    const pace = .86 * this.speed, desync = this.params.retime_desync, window = this.params.retime_window_s;
+    const from = Math.max(phaseStarts[input.phase], tau - window), to = Math.min(phaseEnds[input.phase] - .05, tau + window);
+    const candidates = [];
+    for (let at = from; at <= to; at += .1) {
+      const pose = this.poseAt(at);
+      if (!nav.free(pose.x, pose.z)) continue;
+      candidates.push({ at, pose, cost: Math.hypot(pose.x - x, pose.z - z) / pace + desync * Math.abs(at - t) });
+    }
+    candidates.sort((a, b) => a.cost - b.cost);
+    let best = null;
+    for (const candidate of candidates.slice(0, 6)) {
+      const cost = nav.distance(x, z, candidate.pose.x, candidate.pose.z) / pace + desync * Math.abs(candidate.at - t);
+      if (!best || cost < best.cost) best = { ...candidate, cost };
+    }
+    if (!best) return null;
+    this.retimeShift = best.at - t;
+    this.retimePhase = input.phase;
+    this.retimes += 1;
+    return best;
   }
 
   observe(input) {
-    if (this.adaptivePhase !== input.phase) this.adaptivePilot = null;
+    const autoLeft = input.phase === 'auto' && Number.isFinite(input.clock_s) ? input.clock_s : null;
+    const autoOver = autoLeft !== null && 20 - autoLeft >= this.params.ai_auto_until_s;
+    if (this.autoPilot && input.phase === 'auto' && !this.adaptivePilot && !this.autoDone && !autoOver) {
+      this.adaptivePilot = this.autoPilot;
+      this.adaptivePhase = 'auto';
+    }
+    if (this.adaptivePhase !== input.phase || (this.adaptivePilot && this.adaptivePilot === this.autoPilot && autoOver)) {
+      // The route takes over from wherever the AI left the robot.
+      if (this.adaptivePilot && this.adaptivePilot === this.autoPilot) {
+        this.startedOnRoute ??= true;
+        this.autoDone = true;
+      }
+      this.adaptivePilot = null;
+    }
+    if (this.adaptivePilot && this.adaptivePilot === this.autoPilot) {
+      // Keep the route's hopper, TRENCH and FUEL estimates current so it can take over at any frame.
+      this.routeState = this.routeObserve(input);
+      return this.adaptivePilot.observe(input);
+    }
     if (this.adaptivePilot) return this.adaptivePilot.observe(input);
+    return this.routeObserve(input);
+  }
+
+  routeObserve(input) {
     const observation = this.guard.observe(input);
     const fill = observation.observed_hopper_fill;
     if (this.lastSeen === null || observation.capture_s - this.lastSeen > .45) this.lightSince = null;
@@ -187,6 +280,7 @@ export class ExpertCycles {
     const state = { ...observation, yaw_rad: yaw ?? estimated?.yaw_rad ?? null,
       yaw_source: estimated?.source ?? observation.yaw_source, trench_open: trenchOpen };
     this.live?.fuel.observe(state, this.guard.previous);
+    if (this.pilot) this.pilotState = this.pilot.observe(input);
     return state;
   }
 
@@ -233,11 +327,57 @@ export class ExpertCycles {
   }
 
   command(robot, model, input) {
+    if (this.selector && !this.adaptivePilot && this.chooseOption(robot, input) === 'ai' && this.pilotState) {
+      // The route still decides how the robot started: if it only looked after an AI stretch at the start of
+      // AUTO, it found the robot off its start and gave up on itself for the match (expert_start_mismatch).
+      this.detectStart(robot, input, this.matchTime(input));
+      const control = this.pilot.command(robot, model, this.pilotState);
+      this.guard.previous = control.executed;
+      return control;
+    }
     const chosen = this.chooseControl(robot, model, input);
     let control = this.params.smooth_crossings ? this.steady(robot, input, chosen) : chosen;
     if (this.edges) control = this.edges.apply(robot, input, control, this.matchTime(input));
     // Last, so whichever part of the controller drove, the shooter stays spun up while a shot can't be wasted.
-    return this.trigger ? this.trigger.apply(robot, input, control) : control;
+    const out = this.trigger ? this.trigger.apply(robot, input, control) : control;
+    if (this.pilot && out?.executed) this.pilot.previous = out.executed;
+    return out;
+  }
+
+  /** The policy's choice for the next DECIDE_S: 'route' or 'ai'. Records each decision for frsim-ppo.py. */
+  chooseOption(robot, input) {
+    const now = input.capture_s;
+    if (input.scores.blue != null && this.scoreLog.at(-1)?.[1] !== input.scores.blue) this.scoreLog.push([now, input.scores.blue]);
+    while (this.scoreLog.length > 2 && this.scoreLog[1][0] <= now - 10) this.scoreLog.shift();
+    if (now < this.nextDecision) return this.option;
+    this.nextDecision = now + DECIDE_S;
+    const t = this.matchTime(input);
+    const tau = this.routeTime(input, t);
+    const target = tau !== null ? this.poseAt(tau) : null;
+    const fuel = this.live?.fuel.points ?? input.fuel ?? [];
+    const line = Field.allianceLineX(BLUE);
+    const recent = this.scoreLog.filter(([at]) => at <= now - 3).pop();
+    const fill = input.observed_hopper_fill;
+    const obs = routeObservation({
+      phase: input.phase, active: input.hub_lights?.blue === true, inside: input.inside_blue_zone === true,
+      left: t !== null && Object.hasOwn(phaseEnds, input.phase) ? phaseEnds[input.phase] - t : 0, clock: t,
+      x: robot.pos.x, z: robot.pos.z, yaw: Number.isFinite(input.yaw_rad) ? robot.yaw : 0,
+      fill: fill ?? 0, empty: fill != null && fill < .15 && !input.high_hopper_fuel,
+      homeFuel: fuel.filter(([x]) => x < line).length, fieldFuel: fuel.filter(([x]) => x >= line && x <= -line).length,
+      wallFuel: fuel.filter(([x]) => x < -HALF_L + 1.05).length,
+      gap: target ? Math.hypot(target.x - robot.pos.x, target.z - robot.pos.z) : 0,
+      targetX: target?.x ?? 0, targetZ: target?.z ?? 0,
+      rate: recent && input.scores.blue != null ? (input.scores.blue - recent[1]) / 3 : 0,
+      sinceScore: this.scoreLog.length ? now - this.scoreLog.at(-1)[0] : 10, previous: this.option,
+    });
+    const valid = [true, Boolean(this.pilotState)];
+    const { action, logp, value } = this.selector.choose(obs, valid);
+    this.selector.steps.push({ t: +now.toFixed(3), obs: obs.map(v => +v.toFixed(4)), valid: valid.map(Number), action,
+      logp: +logp.toFixed(5), value: +value.toFixed(4), score: input.scores.blue ?? null });
+    this.option = ROUTE_OPTIONS[action];
+    // Handing over for half a second only disrupts both; the AI pays when it holds a stretch (a load, a trip).
+    if (this.option === 'ai') this.nextDecision = now + AI_HOLD_S;
+    return this.option;
   }
 
   /**
@@ -267,7 +407,14 @@ export class ExpertCycles {
   }
 
   chooseControl(robot, model, input) {
-    if (this.adaptivePilot) return this.adaptivePilot.command(robot, model, input);
+    if (this.adaptivePilot) {
+      // ai_auto: the route still decides how it started, so it takes over on the right opening.
+      if (this.adaptivePilot === this.autoPilot && this.routeState) this.detectStart(robot, this.routeState, this.matchTime(this.routeState));
+      const control = this.adaptivePilot.command(robot, model, input);
+      // The route's load estimate needs the actions actually sent while a pilot drives.
+      if (this.adaptivePilot === this.autoPilot && control?.executed) this.guard.previous = control.executed;
+      return control;
+    }
     let control = this.routeCommand(robot, model, input);
     if (this.decisions && this.startedOnRoute) {
       const plan = this.decisions.update(robot, input, this.live?.fuel.points ?? input.fuel, control,
@@ -340,8 +487,11 @@ export class ExpertCycles {
     return decision;
   }
 
-  routeCommand(robot, model, input) {
-    const t = this.matchTime(input);
+  /**
+   * In the first seconds of AUTO, decide whether the robot started on the route, and from which TRENCH: a start
+   * in the opposite TRENCH switches to the route's alternate opening (and its own end of AUTO).
+   */
+  detectStart(robot, input, t) {
     const { x, z } = robot.pos;
     if (t !== null && this.startedOnRoute === null) {
       const start = this.poseAt(0);
@@ -363,11 +513,33 @@ export class ExpertCycles {
         }
       }
     }
+  }
+
+  routeCommand(robot, model, input) {
+    const t = this.matchTime(input);
+    const { x, z } = robot.pos;
+    this.detectStart(robot, input, t);
     const routePose = this.refillPose(input, t);
     const fuelView = this.live && input.phase === 'endgame' ? { ...input, fuel: this.live.fuel.points } : input;
     const expertPose = this.adaptiveRefill?.pose(fuelView, t, routePose) ?? routePose;
-    let target = this.startedOnRoute && t !== null ? expertPose(t) : null;
-    const gap = target ? Math.hypot(target.x - x, target.z - z) : Infinity;
+    let tau = this.routeTime(input, t);
+    let target = this.startedOnRoute && t !== null ? expertPose(tau) : null;
+    let gap = target ? Math.hypot(target.x - x, target.z - z) : Infinity;
+    // route_retime: when the route takes back over, or the robot is far off it, follow on from its nearest point.
+    const now = input.capture_s;
+    const away = this.routeFrame !== null && now - this.routeFrame > .90;
+    this.routeFrame = now;
+    let retimed = false;
+    if (this.params.route_retime && target && input.phase !== 'endgame' && now >= this.nextRetime
+        && (away || gap > this.params.rejoin_gap_m)) {
+      this.nextRetime = now + .50;
+      if (this.retime(robot, input, t)) {
+        retimed = true;
+        tau = this.routeTime(input, t);
+        target = expertPose(tau);
+        gap = Math.hypot(target.x - x, target.z - z);
+      }
+    }
     const blockedTrench = !input.trench_open && underTrench(x, z, .06);
     if (target && blockedTrench && input.phase === 'auto' && t <= .65
         && !input.carrying_fuel && !input.high_hopper_fuel && (input.observed_hopper_fill ?? 0) < .24) {
@@ -418,17 +590,17 @@ export class ExpertCycles {
     // Leading by FRSim's 0.17 s input lag as well lost 43 in live mode (2026-12-09): compensate the frame only.
     const delay = this.live ? clamp((input.frame_age_ms ?? 0) / 1000, 0, this.params.delay_comp_max_s) : 0;
     const shift = delay + this.params.route_lead_s;
-    const followAt = shift !== 0 ? clamp(t + shift, 0, phaseEnds[input.phase]) : t;
+    const followAt = shift !== 0 ? clamp(tau + shift, 0, phaseEnds[input.phase]) : tau;
     const behind = expertPose(followAt - .13), ahead = expertPose(followAt + .20);
     const active = input.hub_lights.blue === true, inside = input.inside_blue_zone === true;
     const shootTiming = this.guard.solo.scoreTiming(robot, input);
     // FUEL already in the feed path can leave after the score trigger is released.
     const nearAutoExit = input.phase === 'auto' && t >= 18
       && x + .35 * Math.max(0, input.velocity_mps?.[0] ?? 0) > Field.allianceLineX(BLUE) + .32;
-    const pauseScoring = this.route.scoring_pauses_s?.some(([from, to]) => t >= from && t <= to);
+    const pauseScoring = this.route.scoring_pauses_s?.some(([from, to]) => tau >= from && tau <= to);
     const shoot = inside && !nearAutoExit && !pauseScoring && (active || shootTiming !== null);
     const fill = input.observed_hopper_fill ?? input.hopper_fill ?? .28;
-    const settle = this.route.settled_volley_s?.some(([from, to]) => t >= from && t <= to);
+    const settle = this.route.settled_volley_s?.some(([from, to]) => tau >= from && tau <= to);
     const readyToSettle = this.adaptiveRefill?.settled(t, settle) ?? settle;
     if (readyToSettle && !pauseScoring && input.phase === 'endgame' && active && inside && x <= -5.08
         && fill > this.params.settle_min_fill) {
@@ -468,7 +640,7 @@ export class ExpertCycles {
         best = { at: held.at, cost: nav.distance(x, z, held.at.x, held.at.z) / (.86 * this.speed) };
       } else {
         for (const lead of [.65, 1.35, 2.2, 3.0]) {
-          const at = expertPose(t + Math.min(Math.max(0, remain - .08), lead));
+          const at = expertPose(tau + Math.min(Math.max(0, phaseEnds[input.phase] - tau - .08), lead));
           if (!nav.free(at.x, at.z)) continue;
           const length = nav.distance(x, z, at.x, at.z);
           const cost = length / (.86 * this.speed) + .24 * lead;
@@ -497,7 +669,7 @@ export class ExpertCycles {
     // A short feed beside the trench can deflect toward the HUB. Clear the arm and skirt first.
     const feedX = x + .42 * Math.min(0, vx, input.velocity_mps?.[0] ?? 0);
     const besideTrench = this.route.opposite_trench_opening && Math.abs(z) >= trenchInnerZ && feedX < blueTrenchEnd + 1.50;
-    const feedTime = feedWindow && !besideTrench && t >= feedWindow[0] - .55 && t <= feedWindow[1] + .45;
+    const feedTime = feedWindow && !besideTrench && tau >= feedWindow[0] - .55 && tau <= feedWindow[1] + .45;
     let safeDemonstration = true;
     if (this.route.guarded_feed_phases?.includes(input.phase)) {
       const [driveX, driveZ] = input.velocity_mps ?? [0, 0];
@@ -507,7 +679,7 @@ export class ExpertCycles {
         && feedLane(x, z) && feedLane(predictedX, predictedZ) && Math.abs(omega) < 3.6;
     }
     const guardedWindow = this.route.guarded_feed_windows_s?.[input.phase];
-    if (guardedWindow && t > guardedWindow[0] && t < guardedWindow[1]) {
+    if (guardedWindow && tau > guardedWindow[0] && tau < guardedWindow[1]) {
       const [driveX, driveZ] = input.velocity_mps ?? [0, 0];
       const predictedX = x + .37 * Math.min(vx, driveX, 0);
       const predictedZ = z + .37 * (Math.abs(vz) > Math.abs(driveZ) ? vz : driveZ);
@@ -517,14 +689,15 @@ export class ExpertCycles {
     const demonstratedPass = gap < 1.35 && !trench && input.inside_blue_zone === false && input.hub_lights.blue === false
       && input.hub_lights.red === true && feedTime && safeDemonstration;
     const intake = !trench;
-    const plan = { kind: rejoin ? 'expert_rejoin' : 'expert_cycle', target, reference_time_s: t, route_error_m: gap,
+    const plan = { kind: rejoin ? 'expert_rejoin' : 'expert_cycle', target, reference_time_s: tau, route_error_m: gap,
+      ...(this.params.route_retime ? { route_shift_s: +this.retimeShift.toFixed(2), retimes: this.retimes } : {}),
       command: { vx, vz, omega, intake, shoot, pass: rejoin && !!feedTime && !demonstratedPass && input.inside_blue_zone === false,
         outtake: false } };
-    const future = expertPose(t + .24);
+    const future = expertPose(tau + .24);
     const px = x + .24 * vx, pz = z + .24 * vz;
     // A verified replay route can pass closer to the wall or tower than the
     // generic grid. Use that clearance only while tracking the same path.
-    const planned = this.route.planned_spans_s?.some(([from, to]) => t >= from && t <= to);
+    const planned = this.route.planned_spans_s?.some(([from, to]) => tau >= from && tau <= to);
     const routeClear = !planned && !rejoin && Math.hypot(px - future.x, pz - future.z) < 1.18
       && (input.trench_open || !underTrench(px, pz, .12));
     const ctl = keyboardCommand(robot, plan.command, input, { analog: true, scoreTiming: shootTiming,
@@ -535,6 +708,7 @@ export class ExpertCycles {
       ctl.reasons.push('expert_feed_corridor');
     }
     ctl.reasons.unshift(plan.kind);
+    if (retimed) ctl.reasons.push('expert_retime');
     return gamepadControl({ ...ctl, solo_plan: plan }, input, robot, this.speed);
   }
 }

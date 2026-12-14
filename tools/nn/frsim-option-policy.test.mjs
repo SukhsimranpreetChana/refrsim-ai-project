@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { OBS_DIM, OPTIONS, OptionPolicy, optionObservation } from './frsim-option-policy.mjs';
+import { OBS_DIM, OPTIONS, OptionPolicy, optionObservation, ROUTE_OBS_DIM, ROUTE_OPTIONS, routeObservation }
+  from './frsim-option-policy.mjs';
 
 const zeros = n => Array(n).fill(0);
 const net = bias => ({ obs_dim: OBS_DIM, options: [...OPTIONS], hidden: [{ w: [zeros(OBS_DIM), zeros(OBS_DIM)], b: [0, 0] }],
@@ -28,4 +29,18 @@ test('the policy picks its most likely valid choice greedily and never an invali
 
 test('a policy trained for other options is refused', () => {
   assert.throws(() => new OptionPolicy({ ...net(zeros(6)), options: ['ai'] }), /different observations or options/);
+});
+
+test('with the route as the base, the policy chooses between the route and the AI', () => {
+  const obs = routeObservation({ phase: 'auto', active: true, inside: false, left: 12, clock: 8, x: -1, z: -3, yaw: .2,
+    fill: .9, empty: false, homeFuel: 24, fieldFuel: 300, wallFuel: 24, gap: 9, targetX: -5, targetZ: 1, rate: 0,
+    sinceScore: 40, previous: 'ai' });
+  assert.equal(obs.length, ROUTE_OBS_DIM);
+  assert.ok(obs.every(v => Number.isFinite(v) && Math.abs(v) <= 3));
+  const routeNet = { obs_dim: ROUTE_OBS_DIM, options: [...ROUTE_OPTIONS],
+    hidden: [{ w: [zeros(ROUTE_OBS_DIM), zeros(ROUTE_OBS_DIM)], b: [0, 0] }],
+    policy: { w: [[0, 0], [0, 0]], b: [2, 0] }, value: { w: [[0, 0]], b: [0] } };
+  const policy = new OptionPolicy(routeNet, { options: ROUTE_OPTIONS, obsDim: ROUTE_OBS_DIM });
+  assert.equal(ROUTE_OPTIONS[policy.choose(obs, [true, true]).action], 'route');
+  assert.throws(() => new OptionPolicy(routeNet), /different observations or options/);
 });

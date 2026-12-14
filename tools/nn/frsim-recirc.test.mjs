@@ -22,6 +22,8 @@ test('every parameter default is valid and reproduces the champion settings', ()
   const params = defaultParams();
   assert.deepEqual(validateParams({}), params);
   assert.equal(params.adaptive_handoff, false);
+  assert.equal(params.ai_auto, false);
+  assert.equal(params.ai_auto_until_s, 20);
   assert.equal(params.recirc, false);
   assert.equal(params.track_gain, 3.35);
   assert.equal(params.rejoin_gap_m, 1.95);

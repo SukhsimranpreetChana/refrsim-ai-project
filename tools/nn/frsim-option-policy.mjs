@@ -31,6 +31,29 @@ export function optionObservation(s) {
   return obs;
 }
 
+/**
+ * The route as the base (frsim-expert-cycles.mjs with --option-policy): every DECIDE_S the policy either keeps
+ * following the route or lets the seeing AI drive until the next decision. Option 0 follows the route, so a
+ * policy that always picks it plays exactly like the route.
+ */
+export const ROUTE_OPTIONS = Object.freeze(['route', 'ai']);
+export const ROUTE_OBS_DIM = 26;
+
+export function routeObservation(s) {
+  const phase = PHASES.map(p => +(s.phase === p));
+  const obs = [
+    ...phase,
+    +s.active, +s.inside, clip(s.left / 30), clip((s.clock ?? 0) / 140),
+    clip(s.x / 8.3), clip(s.z / 4.1), Math.sin(s.yaw ?? 0), Math.cos(s.yaw ?? 0),
+    clip(s.fill), +s.empty,
+    clip(s.homeFuel / 60), clip(s.fieldFuel / 120), clip(s.wallFuel / 30),
+    clip(s.gap / 3), clip(s.targetX / 8.3), clip(s.targetZ / 4.1),
+    clip(s.rate / 10), clip(s.sinceScore / 10), +(s.previous === 'ai'),
+  ];
+  if (obs.length !== ROUTE_OBS_DIM) throw new Error(`Route observation has ${obs.length} values, expected ${ROUTE_OBS_DIM}`);
+  return obs;
+}
+
 function dense(x, { w, b }) {
   const out = new Array(b.length);
   for (let j = 0; j < b.length; j++) {
@@ -44,8 +67,8 @@ function dense(x, { w, b }) {
 
 /** The exported network (frsim-ppo.py): tanh hidden layers, then a policy head and a value head. */
 export class OptionPolicy {
-  constructor(net, { explore = false, random = Math.random } = {}) {
-    if (net.obs_dim !== OBS_DIM || net.options?.join() !== OPTIONS.join()) {
+  constructor(net, { explore = false, random = Math.random, options = OPTIONS, obsDim = OBS_DIM } = {}) {
+    if (net.obs_dim !== obsDim || net.options?.join() !== options.join()) {
       throw new Error('The option policy was trained for different observations or options');
     }
     this.net = net;
