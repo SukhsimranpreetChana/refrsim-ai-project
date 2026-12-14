@@ -221,3 +221,20 @@ test('the route\'s pilot can still play the 2026-12-09 planner', () => {
   assert.equal(current.auto_window_s, 10, 'AUTO counts the lit transition by default');
   assert.ok(current.home_dry_s < 30 && current.align_extra_s > 0);
 });
+
+test('with steady_trench, one high hopper frame no longer shuts an open TRENCH', () => {
+  for (const steady of [0, 1]) {
+    const controller = new AdaptiveCycles(cfg.drive.maxSpeed, { weights: { steady_trench: steady } });
+    const frame = (t, fill) => controller.observe({ position_x_m: -5.2, position_z_m: 1.5, capture_s: t,
+      position_source: 'field_tags', yaw_rad: 0, yaw_source: 'rear_rail', omega_rad_s: 0, velocity_mps: [0, 0],
+      clock_s: 128, inside_blue_zone: true, phase: 'shift1', hub_lights: { blue: false, red: true },
+      scores: { blue: 190, red: 0 }, hopper_fill: fill, high_hopper_fuel: false, fuel: [] });
+    let state;
+    for (let i = 0; i < 8; i++) state = frame(i / 6, 0);
+    assert.equal(state.trench_open, true, 'an empty robot fits under the TRENCH');
+    state = frame(8 / 6, .31);
+    assert.equal(state.trench_open, steady === 1);
+    for (let i = 9; i < 13; i++) state = frame(i / 6, .31);
+    assert.equal(state.trench_open, false, 'a reading that stays high still shuts it');
+  }
+});

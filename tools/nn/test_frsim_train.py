@@ -270,11 +270,24 @@ class Scheduling(TestCase):
 class Analysis(TestCase):
     def test_hud_score_changes_are_binned_by_period(self):
         frames = [{'observation': {'phase': phase, 'scores': {'blue': score}}} for phase, score in
-                  [('auto', 0), ('auto', 40), ('auto_scoring', 64), ('shift1', 64), ('shift2', 200),
-                   ('endgame', 210), ('endgame', 249)]]
+                  [('auto', 0), ('auto', 40), ('auto_scoring', 64), ('transition', 64), ('transition', 90),
+                   ('shift2', 120), ('endgame', 210), ('endgame', 249)]]
         points, source = train.period_points(frames, {})
         self.assertEqual(source, 'HUD score changes')
-        self.assertEqual(points, {'auto': 64, 'shift2': 136, 'endgame': 49})
+        self.assertEqual(points, {'auto': 64, 'transition': 26, 'shift2': 30, 'endgame': 129})
+
+    def test_the_first_reading_after_a_dark_shift_goes_to_the_lit_period_before(self):
+        # The HUD's score stands still while our HUB is dark: the jump at the next reading is the end of the
+        # transition (and the grace after it), not shift 2.
+        frames = [{'observation': {'phase': phase, 'scores': {'blue': score}}} for phase, score in
+                  [('transition', 70), ('transition', 95), ('shift1', 95), ('shift1', None), ('shift2', 160),
+                   ('shift2', 200), ('shift3', 200), ('shift4', 230), ('shift4', 260)]]
+        points, _ = train.period_points(frames, {})
+        self.assertEqual(points, {'transition': 90, 'shift2': 70, 'shift4': 30})
+
+    def test_dark_shift_grace_is_compared_with_the_lit_period_before(self):
+        self.assertEqual(train.fold_grace({'transition': 50, 'shift1': 25, 'shift2': 250, 'shift3': 25})['transition'], 75)
+        self.assertEqual(train.fold_grace({'shift2': 250, 'shift3': 25})['shift3'], 0)
 
     def test_parked_empty_time_under_a_lit_hub_is_a_leak(self):
         frames = []
@@ -420,6 +433,16 @@ class FocusTraining(TestCase):
         self.assertEqual(seen[0], ({'full_return': True}, True, True))
         self.assertIn('Simulator, live mode: mean', out.getvalue())
         self.assertIn('below 700', out.getvalue())
+        seeds = []
+        held = argparse.Namespace(params=None, seeds=8, workers=2, target=0., held_out=True)
+        with patch.object(train, 'run_sim', lambda root, candidate, champion, seed, options: seeds.append(seed) or
+                          {'valid': True, 'score': 600, 'fuel_by_period': {}}), \
+                patch.object(train, 'load_json', return_value={}), \
+                patch.object(train, 'focus_model', return_value={'id': 'f', 'name': 'focus', 'params': {}}), \
+                redirect_stdout(io.StringIO()):
+            train.focus_sim(held)
+        self.assertEqual(sorted(seeds), list(train.HELD_OUT_SEEDS))
+        self.assertFalse(set(seeds) & set(range(72601, 72625)))
         options = argparse.Namespace(pose='0,0,0', delay_frame=True, hopper_occlusion=True, live_flaws=True)
         command = train.sim_command(Path(__file__).resolve().parent, {'params': {}}, {'route': 'r.json', 'adapter': 'a.json'}, 1, options)
         self.assertIn('--live', command)

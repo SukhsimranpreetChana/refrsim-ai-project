@@ -1,15 +1,15 @@
 {
   "about": "The seeing AI's decision weights, as frsim-learn.py last improved them: the best mean score on its 24 check seeds in live mode. --brain-weights tools/nn/frsim-brain.json plays them.",
-  "generation": 12,
-  "check_score": 547.1,
+  "generation": 0,
+  "check_score": 566.0,
   "check_periods": {
-    "auto": 97,
-    "transition": 36,
-    "shift1": 24,
-    "shift2": 140,
+    "auto": 113,
+    "transition": 29,
+    "shift1": 21,
+    "shift2": 143,
     "shift3": 22,
-    "shift4": 99,
-    "endgame": 129
+    "shift4": 118,
+    "endgame": 121
   },
   "weights": {
     "shot_rate": 0.7914,
@@ -44,6 +44,9 @@
     "home_dry_rate": 1.7942,
     "fire_sweeping": 0.1007,
     "align_extra_s": 1.264,
-    "align_intake": 0.8835
+    "align_intake": 0.8835,
+    "wall_pace": 1.7,
+    "load_count": 0,
+    "steady_trench": 1
   }
 }

@@ -7,6 +7,16 @@
     "steady_trench": true,
     "home_by_light": true,
     "hopper_spikes": true,
-    "endgame_trips": true
+    "endgame_trips": true,
+    "route_lead_s": 0.0265,
+    "delay_comp_max_s": 0.2023,
+    "rejoin_gap_m": 2.2818,
+    "settle_min_fill": 0.1378,
+    "full_fill": 0.7748,
+    "edge_lead_s": 1.5645,
+    "edge_grace_s": 2.3397,
+    "home_lead_s": 0.3593,
+    "alt_trip_delay_s": 0.611,
+    "endgame_trip_s": 6.6059
   }
 }

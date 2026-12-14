@@ -42,5 +42,22 @@ class LearnTest(unittest.TestCase):
         self.assertGreater(on, 40)
 
 
+    def test_route_mode_puts_learned_settings_on_the_focus_model(self):
+        focus = learn.focus_params()
+        params = learn.route_params({'track_gain': 3.123456, 'pile_seek': .7, 'route_retime': .2})
+        self.assertEqual(params['track_gain'], 3.1235)
+        self.assertIs(params['pile_seek'], True)
+        self.assertIs(params['route_retime'], False)
+        for name, value in focus.items():
+            self.assertEqual(params[name], value, 'the focus model\'s own settings stay')
+
+    def test_route_mode_starts_from_the_focus_model_within_each_settings_range(self):
+        schema = learn.route_schema()
+        self.assertEqual(set(schema), set(learn.ROUTE_TUNED) | set(learn.ROUTE_SWITCHES))
+        for name, (value, low, high) in schema.items():
+            self.assertTrue(low <= value <= high, name)
+        self.assertEqual(schema['pile_seek'], [0, 0, 1])
+
+
 if __name__ == '__main__':
     unittest.main()

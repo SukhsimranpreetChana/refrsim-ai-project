@@ -95,6 +95,8 @@ async function main() {
     'expert-cycles': { type: 'boolean' },
     // The seeing AI's decision weights (frsim-adaptive-cycles.mjs BRAIN_WEIGHTS): JSON, or a file holding it.
     'brain-weights': { type: 'string' },
+    // --opponent scorer|defense|hybrid: a red AI robot (js/opponent.js) on the field, for competitive tests
+    opponent: { type: 'string' }, 'opp-robot': { type: 'string', default: '1678' },
     // A PPO-trained policy over the seeing AI's behaviours (frsim-ppo.py); --explore samples its choices and
     // --rollout writes them, with the score at each, for the learner.
     'option-policy': { type: 'string' },
@@ -116,6 +118,11 @@ async function main() {
     // The 4414: 'frsim' plays as FRSim's (14 FUEL a second, 115 aboard: frsim-4414-model.mjs); 'physical'
     // is this game's own, whose Dye Rotor feeds 9 a second over a full load and holds 88
     shooter: { type: 'string', default: 'frsim' },
+    // How the robot aims: 'truth' from its true pose and velocity, as FRSim's robot does (its replays score
+    // all but about 1% of what it fires in the lit periods, on the move too); 'estimate' from this game's
+    // localization model (js/localize.js), whose pose noise made 10-12% of the shots in shifts 2 and 4
+    // miss (shots on the move at 2-2.5 m/s: 86.5% in). Live-mode forecasts were about 40 points low with it.
+    aim: { type: 'string', default: 'truth' },
     // Intake overrides for the FRSim 4414, as JSON: '{"squeeze":1.5}' (inches the roller grabs FUEL within).
     'frsim-intake': { type: 'string' },
     // Play with the live system's measured flaws (frsim-live-flaws.mjs): a late AUTO start, FRSim's input
@@ -132,6 +139,10 @@ async function main() {
   const hubExitSpread = Number(args['hub-exit-spread']);
   if (!(hubExitSpread >= 0 && hubExitSpread <= 90)) throw new Error('Expected --hub-exit-spread from 0 to 90 degrees');
   if (!['frsim', 'physical'].includes(args.shooter)) throw new Error('--shooter must be frsim or physical');
+  if (!['truth', 'estimate'].includes(args.aim)) throw new Error('--aim must be truth or estimate');
+  // (js/localize.js reads AIMTRUTH when each robot is built)
+  if (args.aim === 'truth') process.env.AIMTRUTH = '1';
+  else delete process.env.AIMTRUTH;
   // The game looks the robot up when the match starts (js/game.js cfgOf). Planners that read robot.cfg then
   // see 115 FUEL where the live controller assumes 88.
   if (args.shooter === 'frsim') {
@@ -208,6 +219,8 @@ async function main() {
   let teleopFuel = 0;
   const robotFuel = Object.fromEntries(['auto', ...shiftNames].map(phase => [phase, 0]));
   let personalFuel = 0, priorFuel = 0, priorIntake = 0;
+  // (FRSIM_SHOTS=path: one line per shot at the HUB, where the robot was and whether it scored, for calibration)
+  const shotLog = [];
   let noProgress = 0, activeDrought = 0;
   let emptyVolley = 0, longestEmptyVolley = 0;
   const guards = {};
@@ -223,14 +236,29 @@ async function main() {
     playerPose = { x, z, yaw };
   }
   // Place the robot before it is loaded so physical preload FUEL stays in its hopper.
-  const result = await runGame({ alliance: BLUE, robot: '4414', matchMode: 'practice',
+  const opponent = args.opponent ?? null;
+  if (opponent && !['scorer', 'defense', 'hybrid'].includes(opponent)) throw new Error('--opponent is scorer, defense or hybrid');
+  const result = await runGame({ alliance: BLUE, robot: '4414', matchMode: opponent ? '1v1' : 'practice',
     driver: args.benchmark ? 'external' : args.teacher, driverSkill: 'champs', auto: 'none',
-    start: args.start, playerPose },
+    start: args.start, playerPose,
+    ...(opponent ? { opponent, oppRobot: args['opp-robot'], oppSkill: 'champs' } : {}) },
   {
     seed,
     configure(game) {
       game.fuel.hubExitScale = hubExitScale;
       game.fuel.hubExitSpread = hubExitSpread * Math.PI / 180;
+      if (args.benchmark && process.env.FRSIM_SHOTS) {
+        const launch = game.fuel.launch.bind(game.fuel);
+        game.fuel.launch = (b, pos, vel, info = {}) => {
+          launch(b, pos, vel, info);
+          if (info.by !== 'robot' || info.mode === 'pass') return;
+          const r = game.robot, m = game.match;
+          b._shot = { t: +m.t.toFixed(2), phase: m.phase, x: +r.pos.x.toFixed(2), z: +r.pos.z.toFixed(2),
+            speed: +Math.hypot(r.vel.x, r.vel.z).toFixed(2), legal: info.legal, height: +pos.y.toFixed(2),
+            fly: r.shot?.v ? +(r.flywheel / r.shot.v).toFixed(3) : null, entered: null, counted: null };
+          shotLog.push(b._shot);
+        };
+      }
       if (args.benchmark) {
         const match = game.match;
         const entered = match.fuelEnteredHub.bind(match);
@@ -239,6 +267,11 @@ async function main() {
           const ownShot = alliance === BLUE && ball.launch?.by === 'robot'
             && ball.launch.alliance === BLUE && ball.launch.legal;
           entered(alliance, ball, time);
+          if (ball._shot && alliance === BLUE) {
+            ball._shot.entered = +time.toFixed(2);
+            ball._shot.counted = match.fuelPoints(BLUE) > before;
+            ball._shot = null;
+          }
           if (ownShot) {
             const gain = match.fuelPoints(BLUE) - before;
             personalFuel += gain;
@@ -325,7 +358,7 @@ async function main() {
             seen: state.fuel.length, near1: state.fuel.filter(([fx, fz]) => Math.hypot(fx - robot.pos.x, fz - robot.pos.z) < 1).length,
             true1: game.fuel.balls.filter(b => b.state === 'field' && b.pos.y < .25 && Math.hypot(b.pos.x - robot.pos.x, b.pos.z - robot.pos.z) < 1).length,
             carpet: game.fuel.balls.filter(b => b.state === 'field' && b.pos.y < .25 && Math.abs(b.pos.x) < 4.2).length,
-            intaked: robot.stats.intaked, speed: +Math.hypot(robot.vel.x, robot.vel.z).toFixed(2),
+            intaked: robot.stats.intaked, shots: robot.stats.shots, speed: +Math.hypot(robot.vel.x, robot.vel.z).toFixed(2),
             shoot: Boolean(controls.executed?.shoot || controls.executed?.pass), yaw: +robot.yaw.toFixed(2),
             // (at each phase's first step, every FUEL on the carpet, and what the camera saw)
             balls: state.phase === tracedPhase ? undefined : game.fuel.balls.filter(b => b.state === 'field' && b.pos.y < .25)
@@ -401,6 +434,7 @@ async function main() {
       rows.push(Buffer.from(obs.buffer, 0, 4 * policy.inDim), Buffer.from(action.buffer));
     },
   });
+  if (process.env.FRSIM_SHOTS && shotLog.length) appendFileSync(process.env.FRSIM_SHOTS, shotLog.map(s => JSON.stringify({ seed, ...s })).join('\n') + '\n');
   if (args.out) await writeFile(args.out, Buffer.concat(rows));
   if (args.rollout) {
     await writeFile(args.rollout, JSON.stringify({ seed, final: personalFuel, steps: optionPolicy?.steps ?? [] }));
@@ -421,7 +455,9 @@ async function main() {
       longest_empty_volley_s: +(longestEmptyVolley * sampleSeconds).toFixed(2),
       fuel_by_phase: fuelByPhase, controls: counts, guards,
       traveled_m: +distance.toFixed(1), commanded_still_s: +(stopped * sampleSeconds).toFixed(1),
-      loaded_trench_s: +(loadedTrench * sampleSeconds).toFixed(1), blue: result.blue, robot: result.robots[0] }));
+      loaded_trench_s: +(loadedTrench * sampleSeconds).toFixed(1), blue: result.blue, robot: result.robots[0],
+      ...(opponent ? { opponent: { strategy: opponent, robot: args['opp-robot'] }, red: result.red,
+        margin: result.blue.total - result.red.total } : {}) }));
     return;
   }
   console.log(JSON.stringify({ seed, start: args.start, pose, samples: rows.length / 2,

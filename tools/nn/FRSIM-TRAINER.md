@@ -759,6 +759,16 @@ py tools/nn/frsim-learn.py --generations 8
 py tools/nn/frsim-learn.py --report
 ```
 
+`--target route` learns the route's settings the same way (the focus model's timing and follower settings, `ROUTE_TUNED`, and two switches) and saves its best check to `frsim-route-learned.json`, never to `frsim-focus.json`. Its best is picked on the same 24 seeds it checks on, so forecast it on the 40 held-out seeds before a live batch: `frsim-train.py focus --sim --held-out --params '<its params>'`, then the same without `--params` for the focus model.
+
+```powershell
+py tools/nn/frsim-learn.py --target route --generations 8
+```
+
+```powershell
+py tools/nn/frsim-learn.py --target route --report
+```
+
 Where it started, live mode, 24 check seeds: 344 (route 699). It's weakest in End Game, where it spends 15 of 30 s sweeping our zone for FUEL against the walls with an empty hopper, and in the transition (6). On one seed, filtering false hopper readings alone took it from 293 to 418. After 2 generations of learning it scored **414** on the check seeds (AUTO 117 against 59): it had switched the false-reading filter on by itself, and was planning volleys at a higher shot rate and leaving home with fuller hoppers. `frsim-match.py --adaptive-cycles --brain-weights tools/nn/frsim-brain.json` plays learned weights live, and the match log records them.
 
 ### Three fixes from watching it play (2026-12-10)
@@ -964,7 +974,149 @@ At the end of shift 2 the HUD score still rises until about 1 s before the close
 
 **End Game, live:** two trips of about 6 s with a 5 s volley after each, then about 5 s empty at home until the buzzer. A third trip came in 5 of 40 matches: `endgame_trips` waits until the load could have been fired at about 12 a second, which ends past its 6.5 s cut-off. `endgame_trip_s` 4.5 changed nothing in the simulator, nor did the End Game planner's travel cost (0.89 -> 1.6 or 2.6).
 
-**End Game is short of FUEL.** At its start the field holds 485-500 FUEL: about 2.7 a square metre over the neutral zone, 5-33 in the densest square metres, mostly at |z| 2-3.5. The first trip finds 77-80; the second 14-26 in 7.5 s. Sweeps along those outer bands (tried, removed) cost 8 (End Game 141 against 149, ±4.5): the first trip had already taken most of them. The expert collected 239 in End Game from a dense pile behind our HUB that its own shift-2 scoring had built. End Game needs FUEL scored earlier to land in one place it can sweep.
+**End Game is short of FUEL.** At its start the field holds 485-500 FUEL: about 2.7 a square metre over the neutral zone, 5-33 in the densest square metres, mostly at |z| 2-3.5. The first trip finds 77-80; the second 14-26 in 7.5 s. Sweeps along those outer bands (tried, removed) cost 8 (End Game 141 against 149, ±4.5): the first trip had already taken most of them. The expert collected 239 in End Game from a dense pile behind our HUB that its own shift-4 scoring had built. End Game needs FUEL scored earlier to land in one place it can sweep.
+
+## Clearing our zone in lit shifts (2026-12-14)
+
+**Where the time goes.** In six traced live-mode matches the robot spends about 10 s of shift 2 and 11 s of shift 4 at home with fewer than 5 FUEL aboard, following the expert's path at 2-4 FUEL a second. In shift 2 that is one stretch from about 74 s to the close; in shift 4 it comes in pieces (114-121, 124-129, 130-133 s). The expert's path runs where the expert's FUEL lay; ours lies elsewhere and thinner (148-205 FUEL in our zone as a lit shift starts, against the expert's 295-314).
+
+**What is left.** End Game starts with 35-106 FUEL in our zone (shift 3 with 40-94). Some cannot be reached: the TOWER stands against the alliance wall at z -0.9 to 0.3 and the DEPOT at z = -1.93, and up to about 35 FUEL lie inside or around them. The rest lies in the corners and along the side walls (z beyond 3), where the path passes 0.6-1 m away.
+
+**Leaving the path at home loses** (24 seeds against 659):
+
+| | Score | Shift 2 | Shift 4 | End Game |
+|---|---|---|---|---|
+| `zone_sweep` (0.9 m/s) | -13 (±14) | +5 | -16 | -3 |
+| `zone_sweep` at 1.8 m/s | -54 (±17) | -9 | -22 | -22 |
+| `zone_sweep` at 2.6 m/s | -42 (±17) | -11 | -18 | -11 |
+| `zone_sweep` at 1.8 m/s, 14 FUEL and a margin of 10 | -35 (±16) | -5 | -16 | -13 |
+| `zone_sweep` with `zone_hold` | -50 (±16) | +2 | -6 | -46 |
+
+`recirc` never triggered (exactly the base). A sweep that leaves the path costs the route's timing afterwards, and End Game starts late.
+
+**The dark shifts are not limited by the hopper.** In the neutral zone the hopper holds 80 or more for only 2-3 s of each dark shift, and pick-up falls only from 10.6 to 7.0 a second as it fills (shift 1), so passing more would deliver little more. Pick-up in shift 3 (5-7 a second) is about half shift 1's: the FUEL our shift-2 scoring sends out of the HUB lies thinner than the expert's.
+
+**The simulator and live disagree on lit shifts.** Live, the current model scores 243 in shift 2 and 192 in shift 4; the simulator 179 and 154. It was also wrong about `always_shoot` (-40 in the simulator, level live) and `track_gain` 2.8 (+29, then lost live). Every idea left is a lit-shift one, so the simulator's lit shifts need calibrating against live before more of them are judged there.
+
+## Calibrating the simulator's lit shifts (2026-12-14)
+
+**The live periods were misfiled, not the simulator's.** 36 FRSim replays of trainer matches (`frsim-replays/`, 12-08 and 12-09) give FRSim's own score events. Against their logs, the HUD's score never moves while our HUB is dark: it stood at 132 from 33 s to 60 s in one match while FRSim's score reached 154 by 39 s. The first reading in the next lit shift then carried the end of the transition and the grace after it.
+
+| Mean over 36 matches | Replay | Logged HUD (old split) | New split |
+|---|---|---|---|
+| Transition | 60 (+22 in shift 1's grace) | 28 | 89 (grace included) |
+| Shift 2 | 172 (+9 in shift 3's grace) | 222 | 181 (grace included) |
+| Shift 4 | 129 | 142 | 122 |
+| End Game | 99 | 96 | 96 |
+
+`period_points` in `frsim-train.py` now gives that first reading after a dark shift to the lit period before it, and the reports and mutation aiming compare each dark shift's grace with the lit period before (`fold_grace`), for the expert and the plan too. Totals were always right.
+
+**The simulator's misses.** FRSim scores what it fires: in the replays shift 2 fired 187 and scored 193 (its scoring trails a shot by about 2.5 s), shift 4 and End Game 259 and 258. The simulator scored 90-92% of what it fired in lit shifts. With every shot logged (`FRSIM_SHOTS=path` on `frsim-transfer.mjs`), standing shots went in 98.5% of the time and shots at 2-2.5 m/s 86.5%: the robot aimed from this game's noisy pose estimate (js/localize.js). FRSim's robot aims from the truth. The benchmark now does too (`--aim truth`, the default; `--aim estimate` for the old way): 97-98% of shots in shifts 2 and 4 go in.
+
+| Focus model, 24 seeds | Total | AUTO | Transition | Shift 1 | Shift 2 | Shift 3 | Shift 4 | End Game |
+|---|---|---|---|---|---|---|---|---|
+| Live, 40 matches (periods corrected from the replays) | 704 | ~79 | ~74 | ~22 | ~192 | ~9 | ~180 | ~149 |
+| Simulator, pose-estimate aim (before) | 659 | 71 | 84 | 17 | 179 | 4 | 154 | 149 |
+| Simulator, true aim (now) | 702 | 72 | 87 | 13 | 204 | 5 | 168 | 152 |
+
+Two past disagreements, rechecked with true aim: `track_gain` 2.8 now comes out level (+4 ±12; it was +29, and lost live). `always_shoot` still loses 47 (±15) against `full_return` alone, where live it was level: its help says the loss is in the dark-shift passing, so the simulator's passes are the next thing to check against the replays.
+
+## Overnight work (2026-12-14)
+
+All numbers are the calibrated simulator's live mode (`--aim truth`), paired on the same seeds.
+
+### Where the expert's points come from
+
+Per period, from the hopper count in the replays (the expert's 11-05 replay against our 12 replays of 12-09):
+
+| Period | Picked up (expert / ours) | Fired in our zone | Passed from outside it |
+|---|---|---|---|
+| AUTO | 188 / 161 | 147 / 74 | 3 / 4 |
+| Transition | 79 / 2 | 89 / 86 | 2 / 0 |
+| Shift 1 | 219 / 178 | 21 / 4 | 148 / 92 |
+| Shift 2 | 191 / 102 | 236 / 183 | 0 / 0 |
+| Shift 3 | 176 / 151 | 39 / 2 | 92 / 78 |
+| Shift 4 | 154 / 82 | 231 / 148 | 0 / 0 |
+| End Game | 239 / 103 | 186 / 109 | 45 / 2 |
+
+These count the hopper's net change, so they undercount a robot that picks up while it fires; the expert does that most. Where it shows: at the start of shift 2 the expert's zone held 311 FUEL and the neutral zone 37; ours held about 180 and 144-158. A lit shift scores about what the zone holds plus the load carried home, so shift 1's passing sets shift 2.
+
+### AUTO and the transition
+
+FRSim freezes every robot from 20 to 23 s. The expert fires three loads by 34 s (first volley from 5.0 s while still driving, a 4 s second trip at 12.5-16.5, 3 s of firing before 20, the rest at 23-26, a third trip at 26.5-29.5). Ours fires two: about 14 s of firing against the expert's 19, because our second trip runs 12.5 s to the freeze and comes home at 23.5.
+
+Tried, against the focus model's 702 (opening is AUTO, transition and shift 1):
+
+| AUTO opening | Opening | Match |
+|---|---|---|
+| The expert's own first 35 s as the route | -24 | -5 ±14 (AUTO 102, transition 18) |
+| Second and third trips behind our HUB | -26 | -47 ±19 |
+| Second behind our HUB, third to the far column | -23 | -31 ±13 |
+| The seeing AI's AUTO, then a transition trip behind our HUB | -19 to -21 | -30 to -72 |
+
+The code's own first sweep and full return override the first seconds of any opening, so the expert's opening rejoined its route 5 m away. Behind our HUB lie only about 40 FUEL at 23 s; FUEL out of the HUB lands at x -2 to -1, beyond a sweep at x -2.5. Every version gained AUTO and lost more in the transition.
+
+### Options on the calibrated simulator
+
+| Setting | Match | Notes |
+|---|---|---|
+| `alt_trip_delay_s` 2 | +10 ±14 | opening +22 ±3, shift 2 -18 |
+| `route_retime` | +9 ±16 | shift 4 +16, shift 2 -20 |
+| `pile_seek` (28/17, 18/8, 12/4) | +3 to +10 | noise |
+| `play_endgame` | -2 ±5 | |
+| `field_play` | -12 ±12 | |
+| `always_shoot` | -22 ±13 | live was level |
+| `zone_sweep`, faster | -28, -56 | |
+| `ai_auto` | -42 ±13 | AUTO 112, transition 24 |
+| `recirc` | 0 | never triggers |
+
+### Passes from the TOWER half
+
+FRSim aims a pass at the nearer corner of our zone. In 9 live replays, 69% of passes came from the half with our TOWER and DEPOT (z < 0), and a quarter of those ended pressed against the alliance wall beside them, out of reach (17% of all passes; 3% of passes from the other half). Holding passes on that half until the hopper is nearly full lost 12 ±10.5: the robot fills up and picks up less. Removed.
+
+### The route learner
+
+`frsim-learn.py --target route` learns the focus model's timing and follower settings from each generation's best fifth, like the seeing AI's learner. Its first run reached 738 on its 24 check seeds in 10 generations, but moved `track_gain` to 2.82, which cost 100 live on 2026-12-10, so `track_gain` is no longer tuned and the run restarted from the rest. The first run's settings with `track_gain` 3.35, on 40 held-out seeds:
+
+| | Match | AUTO | Transition | Shift 2 | Shift 4 | End Game |
+|---|---|---|---|---|---|---|
+| Focus model | 697 | 72 | 87 | 194 | 174 | 149 |
+| Learned settings | **727** (+30 ±11, better on 27/40) | 83 | 80 | 195 | 189 | 160 |
+
+They are now in `frsim-focus.json`: the second AUTO trip 0.6 s later, full returns from 0.77 full, the robot home 0.36 s before the light, 2.34 s of grace shots, a 2.28 m rejoin gap. Some are lag settings, which the simulator has misjudged once (`track_gain`), so a live batch decides.
+
+### The seeing AI
+
+On the calibrated simulator the saved AI scores 541 (547 under the old noisy aim). In shift 1 it spent up to 8 s inside our zone switching between the TRENCH and a BUMP as its way out: one high hopper frame shut the TRENCH, which dropped the departure. With the route's steady TRENCH (`steady_trench` weight): **566** (+25 ±11), now in `frsim-brain.json`.
+
+Time use per period, 24 seeds (seconds firing / empty at home / away from home):
+
+| | Shift 2 | Shift 4 | End Game |
+|---|---|---|---|
+| Route | 16.2 / 6.8 / 0.5 | 12.9 / 7.8 / 0.6 | 11.5 / 9.3 / 10.2 |
+| Seeing AI | 11.9 / 6.0 / 6.8 | 8.5 / 11.7 / 6.9 | 9.1 / 10.3 / 11.1 |
+
+The route stays home in lit shifts and keeps firing; the AI leaves for the neutral zone and still sits empty longer. It isn't the dry-zone rule: never leaving on it (`home_dry_s` 30) scored +5 ±8, and shift 2 didn't move. In shift 2 the AI leaves empty with 8-12 s of light left and comes back near the close; in shift 4 its trips are early End Game refills.
+
+Shift 1 sets shift 2, and there the AI falls short (6 traced seeds each):
+
+| | Away from home | Passed | Picked up | Our zone at shift 2 | Load at shift 2 |
+|---|---|---|---|---|---|
+| Route | 84% | 74 | 167 | 144 | 92 |
+| Seeing AI | 70% | 41 | 140 | 109 | 105 |
+
+Both leave home 2.5-3.5 s into shift 1. The AI heads home with 9.1 s left (its learned `reserve_min_s`): it stops passing, fills up, and is home 2-5.5 s before the light, where the route is still out. A shorter reserve doesn't help: 5 and 6.5 s left shift 1 and 2 level and lost 25 in shift 4. Passing at a lower hopper reading (`feed_fill` 0.35) changed nothing: most passes come from sweeps in the pass lanes, not from that rule. Also tried: heading home earlier in dark shifts (`reserve_min_s` 5 and 6.5: -36 and -39, all in shift 4), and a longer run-up to BUMPs (2.1 m: -34). The BUMP stall remains: a robot that lines up after a turn reaches the ramp under 2 m/s and backs off it.
+
+### Competitive play
+
+`frsim-transfer.mjs --opponent scorer|defense|hybrid [--opp-robot KEY]` puts a red AI robot on the field (matchMode 1v1) and reports red's score and the margin. 6 seeds each:
+
+| | vs scorer (1678) | vs defense (8793) | vs hybrid (1690) |
+|---|---|---|---|
+| Route: won, margin, our FUEL | 1/6, -88, 388 | 6/6, +516, 466 | 6/6, +233, 500 |
+| Seeing AI | 1/6, -94, 377 | 6/6, +432, 356 | 6/6, +171, 418 |
+
+Both lose to a scorer: it takes the neutral zone's FUEL and our robot scores about 300 below its solo score. A defender cuts the route by 230 and the AI by 210, and gives away 13-15 fouls.
 
 ## Before the first run
 

@@ -61,6 +61,8 @@ export const BRAIN_WEIGHTS = Object.freeze({
   wall_pace: [1.7, .3, 2.5],          // m/s running the alliance wall (the wall_run option)
   load_count: [0, 0, 1],              // > 0.5: count the load down from the last real hopper reading at the shooter's
                                       // rate, and don't take a reading of 0 for empty while the count says otherwise
+  steady_trench: [0, 0, 1],           // > 0.5: once the TRENCH is open (an empty robot fits under it), keep it open
+                                      // until a trip's intake loads the robot or the hopper reads high for 0.45 s
 });
 
 /** The 2026-12-09 planner's values for the rules added since, for controllers that must play as before. */
@@ -924,8 +926,20 @@ export class AdaptiveCycles extends DrivePlanner {
         || observed.carrying_fuel || observed.observed_hopper_fill > .27)) this.openingExit = null;
     const opening = this.openingExit;
     const stalled = this.watchVolley(observed);
+    let trenchOpen = observed.trench_open || cleared || !!opening;
+    if (this.weights.steady_trench > .5) {
+      // As the route's steady_trench: a nearly empty hopper reads 0 and 0.28-0.34 on alternate frames, so one high
+      // frame shut the TRENCH, dropped a departure under it and sent the robot to a BUMP lane instead, back and
+      // forth for up to 7 s at the start of a dark shift.
+      const fill = observed.observed_hopper_fill;
+      const high = input.high_hopper_fuel === true || (Number.isFinite(fill) && fill >= .26);
+      this.highSince = high ? this.highSince ?? now : null;
+      const loaded = observed.trip_loaded || (this.highSince != null && now - this.highSince >= .45);
+      this.steadyOpen = !loaded && (trenchOpen || this.steadyOpen);
+      trenchOpen = this.steadyOpen;
+    }
     const state = { ...observed, starting_exit: opening, opening_side: this.openingSide,
-      trench_open: observed.trench_open || cleared || !!opening,
+      trench_open: trenchOpen,
       ...(stalled ? { stalled_volley: stalled, high_hopper_fuel: false, observed_hopper_fill: 0,
         hopper_fill: 0, remembered_fill: 0 } : {}),
       previous_shoot: this.previous?.shoot === true,

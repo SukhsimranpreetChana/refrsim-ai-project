@@ -16,6 +16,14 @@ gets worse on those seeds.
 
 State: runs/brain/learn-state.json, one line a generation in runs/brain/learn-history.jsonl. While a live
 batch (frsim-train.py) runs, it plays at most 4 matches at a time.
+
+--target route learns the route's settings the same way instead: the focus model (frsim-focus.json) with its
+timing and follower settings (ROUTE_TUNED) and two switches (ROUTE_SWITCHES) drawn around their current values.
+It keeps its own state (runs/brain/route-learn-state.json) and saves what beats its best check to
+frsim-route-learned.json, never to frsim-focus.json: a live batch plays it only once it's copied there.
+
+  py tools/nn/frsim-learn.py --target route --generations 8
+  py tools/nn/frsim-learn.py --target route --report
 """
 import argparse
 import json
@@ -37,6 +45,21 @@ SAVED = NN / 'frsim-brain.json'
 SEED_POOL = list(range(80001, 82001))       # training seeds, a new set each generation
 CHECK_SEEDS = list(range(72601, 72625))    # the fixed check (the same 24 the route scores 699 on)
 LIVE_BATCH_WORKERS = 4
+FOCUS = NN / 'frsim-focus.json'
+ROUTE = NN / 'frsim-4414-live-route.json'
+# The route settings --target route tunes: the focus model's timing and follower settings... (not track_gain: the
+# simulator rates 2.8 level with 3.35, but live it cut AUTO from 74 to 43 and the match from 704 to 602)
+ROUTE_TUNED = ['route_lead_s', 'delay_comp_max_s', 'rejoin_gap_m', 'settle_min_fill', 'full_fill',
+               'edge_lead_s', 'edge_grace_s', 'home_lead_s', 'alt_trip_delay_s', 'endgame_trip_s']
+# ...and two options that tied the focus model on the calibrated simulator (on above 0.5).
+ROUTE_SWITCHES = ['pile_seek', 'route_retime']
+TARGETS = {
+    'brain': {'state': STATE, 'history': HISTORY, 'saved': SAVED},
+    'route': {'state': ROOT / 'runs' / 'brain' / 'route-learn-state.json',
+              'history': ROOT / 'runs' / 'brain' / 'route-learn-history.jsonl',
+              'saved': NN / 'frsim-route-learned.json'},
+}
+TARGET = 'brain'
 
 
 def brain_schema():
@@ -48,13 +71,52 @@ def brain_schema():
     return json.loads(out)
 
 
+def focus_params():
+    return json.loads(FOCUS.read_text(encoding='utf-8'))['params']
+
+
+def params_schema():
+    script = "import('./tools/nn/frsim-params.mjs').then(m => process.stdout.write(JSON.stringify(m.PARAMS)))"
+    out = subprocess.run(['node', '--import', './tools/node-env.mjs', '-e', script], cwd=ROOT,
+                         capture_output=True, text=True, check=True).stdout
+    return json.loads(out)
+
+
+def route_schema():
+    """The tuned route settings as {name: [current, min, max]}: the focus model's value (or the default),
+    and a switch as 0..1."""
+    specs, focus = params_schema(), focus_params()
+    schema = {name: [focus.get(name, specs[name]['default']), specs[name]['min'], specs[name]['max']]
+              for name in ROUTE_TUNED}
+    schema.update({name: [1 if focus.get(name) else 0, 0, 1] for name in ROUTE_SWITCHES})
+    return schema
+
+
+def route_params(weights):
+    """The focus model's settings with the learned ones on top, as frsim-transfer's --params."""
+    params = dict(focus_params())
+    for name, value in weights.items():
+        if name in ROUTE_SWITCHES:
+            params[name] = value > .5
+        else:
+            params[name] = round(value, 4)
+    return params
+
+
+def schema_for_target():
+    return route_schema() if TARGET == 'route' else brain_schema()
+
+
 def match_command(seed, weights):
-    return ['node', '--import', (ROOT / 'tools/node-env.mjs').as_uri(), str(NN / 'frsim-transfer.mjs'),
-            '--benchmark', '--solo-feed', '--drive', 'analog', '--adaptive-cycles', '--pose=-3.7415,-3.414,-.2803',
-            '--policy', str(ROOT / 'js/nn/shared/all-robot-model.json'),
-            '--adapter', str(NN / 'frsim-4414-transfer-heads.json'), '--seed', str(seed),
-            '--delay-frame', '--hopper-occlusion', '--live',
-            '--brain-weights', json.dumps(weights, separators=(',', ':'))]
+    base = ['node', '--import', (ROOT / 'tools/node-env.mjs').as_uri(), str(NN / 'frsim-transfer.mjs'),
+            '--benchmark', '--solo-feed', '--drive', 'analog']
+    common = ['--pose=-3.7415,-3.414,-.2803', '--policy', str(ROOT / 'js/nn/shared/all-robot-model.json'),
+              '--adapter', str(NN / 'frsim-4414-transfer-heads.json'), '--seed', str(seed),
+              '--delay-frame', '--hopper-occlusion', '--live']
+    if TARGET == 'route':
+        return base + ['--expert-cycles', '--expert-route', str(ROUTE)] + common + [
+            '--params', json.dumps(route_params(weights), separators=(',', ':'))]
+    return base + ['--adaptive-cycles'] + common + ['--brain-weights', json.dumps(weights, separators=(',', ':'))]
 
 
 def play(seed, weights):
@@ -129,21 +191,30 @@ def check(state, weights, workers):
     best = state['best_check']
     if best is None or score > best['score']:
         state['best_check'] = entry
-        SAVED.write_text(json.dumps({
-            'about': 'The seeing AI\'s decision weights, as frsim-learn.py last improved them: the best mean '
-                     'score on its 24 check seeds in live mode. --brain-weights tools/nn/frsim-brain.json plays them.',
-            'generation': entry['generation'], 'check_score': entry['score'], 'check_periods': entry['periods'],
-            'weights': weights}, indent=2) + '\n', encoding='utf-8')
+        if TARGET == 'route':
+            saved = {'about': 'The route\'s settings as frsim-learn.py --target route last improved them: the best '
+                              'mean score on its 24 check seeds in live mode. To play them in live batches, copy '
+                              '"params" into frsim-focus.json.',
+                     'generation': entry['generation'], 'check_score': entry['score'], 'check_periods': entry['periods'],
+                     'params': route_params(weights), 'weights': weights}
+        else:
+            saved = {'about': 'The seeing AI\'s decision weights, as frsim-learn.py last improved them: the best mean '
+                              'score on its 24 check seeds in live mode. --brain-weights tools/nn/frsim-brain.json plays them.',
+                     'generation': entry['generation'], 'check_score': entry['score'], 'check_periods': entry['periods'],
+                     'weights': weights}
+        TARGETS[TARGET]['saved'].write_text(json.dumps(saved, indent=2) + '\n', encoding='utf-8')
     return entry
 
 
 def learn(args):
-    schema = brain_schema()
+    schema = schema_for_target()
+    files = TARGETS[TARGET]
+    STATE, HISTORY = files['state'], files['history']
     state = json.loads(STATE.read_text()) if STATE.exists() and not args.restart else fresh_state(
         schema, json.loads(args.start) if args.start else None)
     STATE.parent.mkdir(parents=True, exist_ok=True)
     if args.restart and HISTORY.exists():
-        HISTORY.rename(HISTORY.with_name(f'learn-history-{time.strftime("%Y%m%d-%H%M%S")}.jsonl'))
+        HISTORY.rename(HISTORY.with_name(f'{HISTORY.stem}-{time.strftime("%Y%m%d-%H%M%S")}.jsonl'))
     rnd = random.Random(args.seed + state['generation'])
     if state['best_check'] is None:
         workers = LIVE_BATCH_WORKERS if live_batch_running() else args.workers
@@ -184,20 +255,22 @@ def learn(args):
 
 
 def report():
+    STATE = TARGETS[TARGET]['state']
     if not STATE.exists():
-        print('Nothing learned yet: py tools/nn/frsim-learn.py --generations 8')
+        print(f'Nothing learned yet: py tools/nn/frsim-learn.py --target {TARGET} --generations 8')
         return 0
     state = json.loads(STATE.read_text())
-    schema = brain_schema()
+    schema = schema_for_target()
     print(f'{state["generation"]} generations.')
     for c in state['checks']:
         print(f'  check after generation {c["generation"]:3}: {c["score"]:6.1f}  ' +
               ' '.join(f'{p} {v}' for p, v in c['periods'].items()))
     best = state['best_check']
     if best:
-        print(f'Saved in frsim-brain.json: generation {best["generation"]}, {best["score"]:.0f} on the check seeds.')
+        print(f'Saved in {TARGETS[TARGET]["saved"].name}: generation {best["generation"]}, {best["score"]:.0f} '
+              f'on the check seeds.')
         moved = sorted(schema, key=lambda n: -abs(best['weights'][n] - schema[n][0]) / (schema[n][2] - schema[n][1]))
-        print('  Furthest from the hand-set weights:')
+        print('  Furthest from the starting weights:')
         for name in moved[:8]:
             print(f'    {name:20} {schema[name][0]:7.3f} -> {best["weights"][name]:7.3f}')
     return 0
@@ -215,7 +288,11 @@ def main(argv=None):
     parser.add_argument('--start', help='JSON weights to start from instead of the hand-set ones')
     parser.add_argument('--restart', action='store_true', help='forget what was learned and start again')
     parser.add_argument('--report', action='store_true')
+    parser.add_argument('--target', choices=sorted(TARGETS), default='brain',
+                        help="brain: the seeing AI's decision weights; route: the focus model's route settings")
     args = parser.parse_args(argv)
+    global TARGET
+    TARGET = args.target
     return report() if args.report else learn(args)
 
 

@@ -67,6 +67,8 @@ SIM_POSE = '-3.7415,-3.414,-.2803'
 SIM_SEEDS = (72601, 72602, 72603, 72604, 72605, 72606, 72607, 72608)
 # `focus --sim`: the focus model in the simulator's live mode (frsim-transfer.mjs --live), on these seeds.
 FOCUS_SIM_SEEDS = tuple(range(72601, 72617))
+# 40 seeds no learner checks on (frsim-learn.py checks on 72601-72624): for settings a learner picked
+HELD_OUT_SEEDS = tuple(range(72625, 72665))
 
 # Approximate personal FUEL by period in the 1,242-point official 4414 solo replay, and a 1,000 plan.
 EXPERT_BY_PERIOD = {'auto': 155, 'transition': 53, 'shift1': 60, 'shift2': 309, 'shift3': 56, 'shift4': 306,
@@ -75,6 +77,20 @@ PLAN_1000 = {'auto': 120, 'transition': 50, 'shift1': 25, 'shift2': 250, 'shift3
              'endgame': 280}
 PERIOD_SECONDS = {'auto': 20, 'transition': 10, 'shift1': 25, 'shift2': 25, 'shift3': 25, 'shift4': 25,
                   'endgame': 30}
+# Our HUB is dark in shifts 1 and 3. FUEL already on its way still scores for 3 s after the light goes
+# off (FRSim books those points in the dark shift), but the live HUD's score can't be read while our
+# HUB is dark: it stands still through the whole shift. So the logs can't split a lit period's points
+# from the grace after it, and per-period comparisons count each dark shift with the lit period before.
+DARK_SHIFTS = {'shift1': 'transition', 'shift3': 'shift2'}
+
+
+def fold_grace(points):
+    """Points per period with shift 1 counted in the transition and shift 3 in shift 2."""
+    out = {period: points.get(period, 0) or 0 for period in PERIOD_SECONDS}
+    for dark, lit in DARK_SHIFTS.items():
+        out[lit] += out[dark]
+        out[dark] = 0
+    return out
 
 
 # ---------------------------------------------------------------- storage
@@ -226,8 +242,9 @@ def period_gaps(rows, cid, kind):
             and r.get('valid') and r.get('fuel_by_period')]
     if not seen:
         return {}
+    seen = [fold_grace(s) for s in seen]
     return {period: max(0., plan - statistics.fmean(s.get(period, 0) or 0 for s in seen))
-            for period, plan in PLAN_1000.items()}
+            for period, plan in fold_grace(PLAN_1000).items()}
 
 
 def mutation_weights(schema, gaps):
@@ -994,7 +1011,7 @@ def focus_sim(args):
     model = focus_model()
     params = json.loads(args.params) if args.params else model['params']
     candidate = {**model, 'params': params}
-    seeds = FOCUS_SIM_SEEDS[:args.seeds]
+    seeds = HELD_OUT_SEEDS if getattr(args, 'held_out', False) else FOCUS_SIM_SEEDS[:args.seeds]
     options = argparse.Namespace(pose=SIM_POSE, delay_frame=True, hopper_occlusion=True, live_flaws=True)
     print(f'Simulating {model["name"]} {params or "{}"} in live mode on {len(seeds)} seed{"s" if len(seeds) != 1 else ""}, {args.workers} at a time.',
           file=sys.stderr, flush=True)
@@ -1038,8 +1055,11 @@ def print_focus(rows=None, target=None):
     latest = versions.get(current) or list(versions.values())[-1]
     seen = [r['fuel_by_period'] for r in latest if r.get('valid') and r.get('fuel_by_period')]
     if seen:
-        print('  by period (this version, mean)   ours  expert')
-        for period, expert in EXPERT_BY_PERIOD.items():
+        print('  by period (this version, mean; each dark shift\'s grace in the lit period before)   ours  expert')
+        seen = [fold_grace(s) for s in seen]
+        for period, expert in fold_grace(EXPERT_BY_PERIOD).items():
+            if period in DARK_SHIFTS:
+                continue
             ours = statistics.fmean(s.get(period, 0) or 0 for s in seen)
             print(f'    {period:10s}                    {ours:5.0f}   {expert:5d}')
     scores = [r['score'] for r in latest if r.get('valid')]
@@ -1087,17 +1107,28 @@ def period_points(frames, result):
     personal = (result or {}).get('personal_score') or {}
     if personal.get('fuel_by_period'):
         return dict(personal['fuel_by_period']), 'personal breakdown'
-    points, last = Counter(), None
+    # The HUD's score stands still while our HUB is dark (DARK_SHIFTS), and the first reading after it
+    # carries the lit period's last seconds and the grace after it: those go to the lit period before.
+    # Against 36 FRSim replays this put shift 2 within 9 points (was 51 too many) and shift 4 within 8 (14).
+    points, last, lit, before_dark, dark = Counter(), None, None, None, False
     for row in frames:
         obs = row['observation']
         score = (obs.get('scores') or {}).get('blue')
         phase = obs.get('phase')
         if phase == 'auto_scoring':
             phase = 'auto'
+        if phase in DARK_SHIFTS:
+            if not dark:
+                before_dark = lit
+            dark = True
+        elif phase in PERIOD_SECONDS:
+            lit = phase
         if score is None:
             continue
         if last is not None and score > last and phase in PERIOD_SECONDS:
-            points[phase] += score - last
+            late = dark and phase not in DARK_SHIFTS and before_dark is not None
+            points[before_dark if late else phase] += score - last
+            dark = phase in DARK_SHIFTS
         last = score
     return dict(points), 'HUD score changes'
 
@@ -1145,18 +1176,20 @@ def analyze(path):
     alliance = ((result or {}).get('final_score') or {}).get('blue')
     print(f'\n{path}')
     print(f'  personal FUEL: {total}   alliance points: {alliance}   reason: {(result or {}).get("reason")}')
-    print(f'  points by period ({source}) vs the 1,000 plan and the 1,242-point expert replay:')
+    print(f'  points by period ({source}; each dark shift\'s grace in the lit period before) vs the 1,000 plan '
+          f'and the 1,242-point expert replay:')
+    points, plan, expert = fold_grace(points), fold_grace(PLAN_1000), fold_grace(EXPERT_BY_PERIOD)
+    lit_periods = [p for p in PERIOD_SECONDS if p not in DARK_SHIFTS]
     gap_total = 0
-    for period in PERIOD_SECONDS:
+    for period in lit_periods:
         got = points.get(period, 0)
-        gap = PLAN_1000[period] - got
+        gap = plan[period] - got
         gap_total += max(0, gap)
         bar = '#' * int(got / 10)
-        print(f'    {period:10s} {got:4d}  plan {PLAN_1000[period]:4d}  expert {EXPERT_BY_PERIOD[period]:4d}  '
+        print(f'    {period:10s} {got:4d}  plan {plan[period]:4d}  expert {expert[period]:4d}  '
               f'{"short " + str(gap) if gap > 0 else "ok":>9s}  {bar}')
     print(f'  biggest gaps to 1,000: ' + ', '.join(
-        f'{p} ({PLAN_1000[p] - points.get(p, 0)})' for p in sorted(PERIOD_SECONDS,
-                                                                    key=lambda p: points.get(p, 0) - PLAN_1000[p])[:3]))
+        f'{p} ({plan[p] - points.get(p, 0)})' for p in sorted(lit_periods, key=lambda p: points.get(p, 0) - plan[p])[:3]))
     leak = leaks(frames)
     print('  time leaks (s): ' + ', '.join(f'{k}={v}' for k, v in sorted(leak.items(), key=lambda kv: -kv[1])))
     rate = 8.0  # FUEL per second the champion scores while it has cargo in a lit window
@@ -1335,6 +1368,8 @@ def main():
                        help='forecast the focus model in the simulator\'s live mode instead of playing FRSim')
     focus.add_argument('--params', help='with --sim: JSON settings to try instead of frsim-focus.json\'s')
     focus.add_argument('--seeds', type=int, default=len(FOCUS_SIM_SEEDS), choices=range(1, len(FOCUS_SIM_SEEDS) + 1))
+    focus.add_argument('--held-out', action='store_true',
+                       help=f'with --sim: the {len(HELD_OUT_SEEDS)} held-out seeds instead (settings a learner picked)')
     focus.add_argument('--workers', type=int, default=4)
     focus.add_argument('--target', type=float, default=700.,
                        help='stop once the matches show this version clearly above or below this average (0: never)')

@@ -1,0 +1,48 @@
+{
+  "about": "The route's settings as frsim-learn.py --target route last improved them: the best mean score on its 24 check seeds in live mode. To play them in live batches, copy \"params\" into frsim-focus.json.",
+  "generation": 10,
+  "check_score": 744.0,
+  "check_periods": {
+    "auto": 105,
+    "transition": 63,
+    "shift1": 23,
+    "shift2": 199,
+    "shift3": 3,
+    "shift4": 189,
+    "endgame": 162
+  },
+  "params": {
+    "full_return": true,
+    "edge_shots": true,
+    "steady_trench": true,
+    "home_by_light": true,
+    "hopper_spikes": true,
+    "endgame_trips": true,
+    "route_lead_s": 0.0791,
+    "delay_comp_max_s": 0.2168,
+    "rejoin_gap_m": 2.3702,
+    "settle_min_fill": 0.0883,
+    "full_fill": 0.8135,
+    "edge_lead_s": 1.4211,
+    "edge_grace_s": 2.4305,
+    "home_lead_s": 0.3746,
+    "alt_trip_delay_s": 1.1281,
+    "endgame_trip_s": 7.3234,
+    "pile_seek": false,
+    "route_retime": true
+  },
+  "weights": {
+    "route_lead_s": 0.0791,
+    "delay_comp_max_s": 0.2168,
+    "rejoin_gap_m": 2.3702,
+    "settle_min_fill": 0.0883,
+    "full_fill": 0.8135,
+    "edge_lead_s": 1.4211,
+    "edge_grace_s": 2.4305,
+    "home_lead_s": 0.3746,
+    "alt_trip_delay_s": 1.1281,
+    "endgame_trip_s": 7.3234,
+    "pile_seek": 0.4744,
+    "route_retime": 0.6776
+  }
+}
