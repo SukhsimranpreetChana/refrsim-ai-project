@@ -21,6 +21,7 @@ function learnedBrain(extra = {}) {
 }
 import { Recirculation } from './frsim-recirc.mjs';
 import { FieldDecisions } from './frsim-decisions.mjs';
+import { FuelWorld } from './frsim-fuel-world.mjs';
 import { WindowEdges } from './frsim-edges.mjs';
 
 const episode = JSON.parse(readFileSync(new URL('./frsim-4414-expert-route.json', import.meta.url)));
@@ -177,7 +178,10 @@ export class ExpertCycles {
     // --option-policy (frsim-ppo.py --base route): every DECIDE_S a learned policy keeps the route or lets the
     // seeing AI drive until the next decision. The AI observes every frame, so it can take over at any time.
     this.selector = policy;
-    this.pilot = policy ? new AdaptiveCycles(this.speed, { weights: learnedBrain() }) : null;
+    this.pilot = policy || this.params.ai_dark ? new AdaptiveCycles(this.speed, { weights: learnedBrain() }) : null;
+    this.darkFrames = 0;
+    // fuel_world: the FUEL world model (frsim-fuel-world.mjs): predicted from the rules, corrected by the camera.
+    this.world = this.params.fuel_world ? new FuelWorld() : null;
     this.pilotState = null;
     this.option = 'route';
     this.nextDecision = -Infinity;
@@ -294,6 +298,12 @@ export class ExpertCycles {
     const state = { ...observation, yaw_rad: yaw ?? estimated?.yaw_rad ?? null,
       yaw_source: estimated?.source ?? observation.yaw_source, trench_open: trenchOpen };
     this.live?.fuel.observe(state, this.guard.previous);
+    if (this.world) {
+      this.world.observe(state, this.guard.previous);
+      const used = !this.params.world_dark_only || input.phase === 'shift1' || input.phase === 'shift3';
+      this.worldPoints = used ? this.world.points() : null;
+      if (this.live) this.live.worldPoints = this.worldPoints;
+    }
     if (this.pilot) this.pilotState = this.pilot.observe(input);
     return state;
   }
@@ -340,7 +350,22 @@ export class ExpertCycles {
     };
   }
 
+  /** ai_dark: whether the seeing AI drives now, from ai_dark_from_s into a dark shift to ai_dark_until_s before it ends. */
+  darkWindow(input) {
+    if (!this.params.ai_dark || (input.phase !== 'shift1' && input.phase !== 'shift3')) return false;
+    const t = this.matchTime(input);
+    return t !== null && t >= phaseStarts[input.phase] + this.params.ai_dark_from_s
+      && t < phaseEnds[input.phase] - this.params.ai_dark_until_s;
+  }
+
   command(robot, model, input) {
+    if (!this.adaptivePilot && this.pilotState && this.darkWindow(input)) {
+      const control = this.pilot.command(robot, model, this.pilotState);
+      control.reasons = ['ai_dark', ...(control.reasons ?? [])];
+      this.guard.previous = control.executed;
+      this.darkFrames += 1;
+      return control;
+    }
     if (this.selector && !this.adaptivePilot && this.chooseOption(robot, input) === 'ai' && this.pilotState) {
       // The route still decides how the robot started: if it only looked after an AI stretch at the start of
       // AUTO, it found the robot off its start and gave up on itself for the match (expert_start_mismatch).
@@ -431,11 +456,13 @@ export class ExpertCycles {
     }
     let control = this.routeCommand(robot, model, input);
     if (this.decisions && this.startedOnRoute) {
-      const plan = this.decisions.update(robot, input, this.live?.fuel.points ?? input.fuel, control,
-        { t: this.matchTime(input), poseAt: this.poseAt });
+      const plan = this.decisions.update(robot, input, this.worldPoints ?? this.live?.fuel.points ?? input.fuel, control,
+        { t: this.matchTime(input), poseAt: this.poseAt, world: this.world });
       if (plan) {
+        const harvest = plan.kind === 'dark_harvest';
         let ctl = keyboardCommand(robot, plan.command, input, { analog: true, keyboardTurnRate: gamepadTurnRate,
-          keepHome: ['zone_sweep', 'full_volley', 'play_sweep', 'play_volley'].includes(plan.kind) });
+          keepHome: ['zone_sweep', 'full_volley', 'play_sweep', 'play_volley'].includes(plan.kind),
+          feed: harvest && plan.command.pass, centerPass: harvest && this.params.center_pass });
         ctl.reasons.unshift(plan.kind);
         ctl.solo_plan = plan;
         if (this.live) ctl = this.live.shape(robot, input, ctl);
@@ -460,7 +487,7 @@ export class ExpertCycles {
     if (plan) {
       control = keyboardCommand(robot, plan.command, input,
         { analog: true, feed: plan.command.pass, keepHome: plan.command.shoot,
-          keyboardTurnRate: gamepadTurnRate, routeClear: plan.reuseMotion });
+          keyboardTurnRate: gamepadTurnRate, routeClear: plan.reuseMotion, centerPass: this.params.center_pass });
       control.reasons.unshift(plan.kind);
       control.solo_plan = plan;
     }
@@ -535,7 +562,7 @@ export class ExpertCycles {
     const { x, z } = robot.pos;
     this.detectStart(robot, input, t);
     const routePose = this.refillPose(input, t);
-    const fuelView = this.live && input.phase === 'endgame' ? { ...input, fuel: this.live.fuel.points } : input;
+    const fuelView = this.live && input.phase === 'endgame' ? { ...input, fuel: this.worldPoints ?? this.live.fuel.points } : input;
     const expertPose = this.adaptiveRefill?.pose(fuelView, t, routePose) ?? routePose;
     let tau = this.routeTime(input, t);
     let target = this.startedOnRoute && t !== null ? expertPose(tau) : null;
@@ -701,8 +728,24 @@ export class ExpertCycles {
       safeDemonstration &&= Math.min(Math.abs(z), Math.abs(predictedZ)) >= guardedWindow[2]
         && z * predictedZ > 0 && predictedX > blueBumperEdge(input.yaw_rad) + .47;
     }
-    const demonstratedPass = gap < 1.35 && !trench && input.inside_blue_zone === false && input.hub_lights.blue === false
-      && input.hub_lights.red === true && feedTime && safeDemonstration;
+    // dark_pass: out in a dark shift, pass whenever the lob is safe, not only inside the recorded match's feed
+    // windows; stop pass_pack_s before the light so the hopper fills for it. The game holds a pass that would
+    // not land, so a held trigger costs nothing.
+    const toLight = (input.phase === 'shift1' || input.phase === 'shift3') && t !== null ? phaseEnds[input.phase] - t : null;
+    let darkPass = false;
+    const passFill = input.bounded_fill ?? input.observed_hopper_fill;
+    const keepsLoad = !(Number.isFinite(passFill) && passFill < this.params.pass_min_fill);
+    if (this.params.dark_pass && toLight !== null && toLight > this.params.pass_pack_s && !trench && keepsLoad
+        && input.inside_blue_zone === false && input.hub_lights.blue === false && input.hub_lights.red === true) {
+      const [driveX, driveZ] = input.velocity_mps ?? [0, 0];
+      const predictedX = x + .42 * Math.min(vx, driveX, 0);
+      const predictedZ = z + .42 * (Math.abs(vz) > Math.abs(driveZ) ? vz : driveZ);
+      const center = this.params.center_pass;
+      darkPass = predictedX > blueBumperEdge(input.yaw_rad) + .50 && z * predictedZ > 0
+        && feedLane(x, z, center) && feedLane(predictedX, predictedZ, center) && Math.abs(omega) < 3.6;
+    }
+    const demonstratedPass = (gap < 1.35 && !trench && input.inside_blue_zone === false && input.hub_lights.blue === false
+      && input.hub_lights.red === true && feedTime && safeDemonstration) || darkPass;
     const intake = !trench;
     const plan = { kind: rejoin ? 'expert_rejoin' : 'expert_cycle', target, reference_time_s: tau, route_error_m: gap,
       ...(this.params.route_retime ? { route_shift_s: +this.retimeShift.toFixed(2), retimes: this.retimes } : {}),

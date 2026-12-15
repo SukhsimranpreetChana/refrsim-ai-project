@@ -20,7 +20,7 @@
 //                the field (50-75 FUEL each) and its wall sweeps through its own stockpile are
 //                hard to beat, so it keeps those. AUTO, the transition and dark shifts stay on it.
 // All are off by default, so the champion is unchanged until a challenger proves them live.
-import { BLUE } from '../../js/constants.js';
+import { BLUE, HALF_L, HALF_W } from '../../js/constants.js';
 import { Field } from '../../js/field.js';
 import { underTrench } from '../../js/nav.js';
 import { fieldNavigation } from './frsim-controls.mjs';
@@ -29,6 +29,7 @@ import { homeSpot } from './frsim-recirc.mjs';
 import { intakeReaches, scoringWindow, sweepCandidates } from './frsim-solo-planner.mjs';
 
 const line = Field.allianceLineX(BLUE);
+const hub = Field.hubCenter(BLUE);
 const clamp = (value, low, high) => Math.max(low, Math.min(high, value));
 const angleError = (a, b) => Math.atan2(Math.sin(a - b), Math.cos(a - b));
 const distance = (a, b) => Math.hypot(a.x - b.x, a.z - b.z);
@@ -446,6 +447,173 @@ export function fuelAlong(pos, fuel, vx, vz, range, width = .53) {
   return count;
 }
 
+// dark_harvest: the FUEL our HUB returns comes to rest 1-3 m past it, in the neutral zone, and builds into piles
+// of 50-80 during every lit shift. The expert's replay spends each dark shift right there: it rakes those piles and
+// passes for about 17 of the 25 s (14 FUEL a second, 4414's whole rate), and stocks our zone with 300+ FUEL. The
+// route passes only inside the recorded match's feed windows and from beside the walls, about 8 s a shift.
+const HARVEST_STARTS = { shift1: 33, shift3: 83 };
+const HARVEST_CELL = .5;
+const HUB_HALF = .5969;
+
+/**
+ * Every 0.3 s, when it has no task: the densest reachable pile past our HUB (1.5 m squares of the FUEL map),
+ * worth the most FUEL per second of driving. A task drives to the home side of the pile, then through it toward
+ * midfield. The robot faces midfield the whole time: 4414's turret is at the back, so it passes home while the
+ * intake rakes. It stops passing harvest_pack_s before the light, so it comes home full; home_by_light then
+ * brings it home.
+ */
+export class DarkHarvest {
+  constructor(params, speed) {
+    this.params = params;
+    this.speed = speed;
+    this.task = null;
+    this.nextLook = -Infinity;
+    this.swept = [];
+    this.moved = null;
+    this.counts = { tasks: 0, frames: 0, idle: 0, stalls: 0 };
+  }
+
+  drop() {
+    this.task = null;
+    return null;
+  }
+
+  update(robot, input, fuel, t, world = null) {
+    this.world = world;
+    const p = this.params;
+    if (!p.dark_harvest || !Object.hasOwn(HARVEST_STARTS, input.phase) || input.hub_lights?.blue !== false
+        || !Number.isFinite(t)) return this.drop();
+    const toLight = PERIOD_ENDS[input.phase] - t;
+    if (t - HARVEST_STARTS[input.phase] < p.harvest_from_s) return this.drop();
+    const { x, z } = robot.pos;
+    if (!Number.isFinite(x) || !Number.isFinite(z)) return this.drop();
+    // From home the route takes the robot out, unless harvest_from_home sends it over the nearer BUMP.
+    if (x < line + .35 && !p.harvest_from_home && !this.task) return this.drop();
+    const now = input.capture_s;
+    this.swept = this.swept.filter(spot => now - spot.at < p.harvest_forget_s);
+    if (this.task && this.finished(this.task, robot, now)) {
+      this.swept.push({ x: this.task.centre.x, z: this.task.centre.z, at: now });
+      this.task = null;
+      this.nextLook = now;
+    }
+    if (!this.task && now >= this.nextLook) {
+      this.nextLook = now + .30;
+      this.task = this.choose(robot, fuel ?? [], now);
+      if (this.task) this.counts.tasks++;
+      else this.counts.idle++;
+    }
+    const task = this.task;
+    if (!task) return null;
+    this.counts.frames++;
+    if (task.phase === 'approach' && distance(robot.pos, task.start) < .40) task.phase = 'rake';
+    const target = task.phase === 'approach' ? task.start : task.end;
+    const speed = task.phase === 'approach' ? p.harvest_speed : Math.min(p.harvest_speed, p.harvest_rake_speed);
+    const nav = fieldNavigation(input.trench_open === true);
+    const drive = steer(robot, target, speed, input, nav);
+    // harvest_face_travel: intake first wherever it drives (the turret passes whenever it can still see home);
+    // otherwise face midfield so the turret always can, and only the rake runs intake first.
+    const travelFirst = p.harvest_face_travel || this.world;
+    const yaw = travelFirst && Math.hypot(drive.vx, drive.vz) > .2 ? Math.atan2(-drive.vz, drive.vx) : 0;
+    return { kind: 'dark_harvest', target, harvest_phase: task.phase, pile_fuel: task.fuel, seconds_to_light: +toLight.toFixed(2),
+      command: { ...idle, ...drive, omega: face(robot, input, yaw), intake: true, pass: toLight > p.harvest_pack_s } };
+  }
+
+  /** A task is over once the robot is through its pile, out of time, or not moving. */
+  finished(task, robot, now) {
+    if (now > task.until) return true;
+    if (task.phase === 'rake') {
+      const [ux, uz] = task.direction ?? [1, 0];
+      if ((robot.pos.x - task.end.x) * ux + (robot.pos.z - task.end.z) * uz >= -.12) return true;
+    }
+    const moved = this.moved;
+    if (!moved || distance(moved, robot.pos) > .20) {
+      this.moved = { x: robot.pos.x, z: robot.pos.z, at: now };
+    } else if (now - moved.at > 1.1) {
+      this.moved = null;
+      this.counts.stalls++;
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * With the FUEL world model: straight sweeps of harvest_sweep_m through the densest 0.5 m squares, in 8
+   * directions, worth the FUEL within the intake's reach of the line per second of driving there and through it.
+   * The robot drives them intake first; one that heads away from home lets the rear turret pass as it goes.
+   */
+  chooseSweep(robot, now) {
+    const p = this.params, world = this.world;
+    const minX = line + .60, maxX = p.harvest_max_x, edgeZ = HALF_W - .45;
+    const centres = [...world.blocks(.5)].filter(([key, amount]) => {
+      if (amount < 1) return false;
+      const [i, j] = key.split(',').map(Number);
+      const x = -HALF_L + (i + .5) * .5, z = -HALF_W + (j + .5) * .5;
+      return x >= minX && x <= maxX && Math.abs(z) <= edgeZ;
+    }).sort((a, b) => b[1] - a[1]).slice(0, 12);
+    const length = p.harvest_sweep_m;
+    let best = null;
+    for (const [key] of centres) {
+      const [i, j] = key.split(',').map(Number);
+      const centre = { x: -HALF_L + (i + .5) * .5, z: -HALF_W + (j + .5) * .5 };
+      for (let k = 0; k < 8; k++) {
+        const angle = k * Math.PI / 4, ux = Math.cos(angle), uz = Math.sin(angle);
+        const start = { x: centre.x - ux * length / 2, z: centre.z - uz * length / 2 };
+        const end = { x: centre.x + ux * length / 2, z: centre.z + uz * length / 2 };
+        if (Math.abs(start.z) > edgeZ || Math.abs(end.z) > edgeZ || start.x < minX - .3 || end.x < minX - .3) continue;
+        if ([start, centre, end].some(q => Math.abs(q.x - hub.x) < HUB_HALF + .55 && Math.abs(q.z) < HUB_HALF + .55)) continue;
+        const fuel = world.alongLine(start, end, .38);
+        if (fuel < p.harvest_min_fuel) continue;
+        const travel = distance(robot.pos, start) / (.8 * p.harvest_speed);
+        const sweep = length / p.harvest_rake_speed;
+        const passes = ux > -.3 ? 1 + p.harvest_pass_bonus : 1;
+        const recent = this.swept.some(spot => distance(spot, centre) < .7);
+        const value = (recent ? .35 : 1) * passes * fuel / (travel + sweep + .4);
+        if (!best || value > best.value) {
+          best = { value, fuel: Math.round(fuel), centre, start, end, phase: 'approach', direction: [ux, uz],
+            until: now + travel * 1.6 + sweep + 1.5 };
+        }
+      }
+    }
+    return best;
+  }
+
+  choose(robot, fuel, now) {
+    const p = this.params;
+    if (this.world) return this.chooseSweep(robot, now);
+    const minX = line + .60, maxX = p.harvest_max_x, edgeZ = HALF_W - .35;
+    const cells = new Map();
+    for (const point of fuel) {
+      const [fx, fz] = point;
+      if (!(fx >= minX && fx <= maxX && Math.abs(fz) <= edgeZ)) continue;
+      if (Math.abs(fx - hub.x) < HUB_HALF + .10 && Math.abs(fz) < HUB_HALF + .10) continue;
+      const key = `${Math.floor(fx / HARVEST_CELL)},${Math.floor(fz / HARVEST_CELL)}`;
+      cells.set(key, (cells.get(key) ?? 0) + 1);
+    }
+    let best = null;
+    for (const key of cells.keys()) {
+      const [i, j] = key.split(',').map(Number);
+      let count = 0;
+      for (let di = -1; di <= 1; di++) for (let dj = -1; dj <= 1; dj++) count += cells.get(`${i + di},${j + dj}`) ?? 0;
+      if (count < p.harvest_min_fuel) continue;
+      const centre = { x: (i + .5) * HARVEST_CELL, z: (j + .5) * HARVEST_CELL };
+      // Rake toward midfield, starting on the home side of the pile and clear of the HUB.
+      const behindHub = Math.abs(centre.z) < HUB_HALF + .45;
+      const back = p.harvest_face_travel ? 0 : p.harvest_approach_m;
+      const startX = Math.max(centre.x - back, behindHub ? hub.x + HUB_HALF + .55 : line + .75);
+      const start = { x: startX, z: centre.z };
+      const end = { x: Math.min(maxX + .5, centre.x + .75), z: centre.z };
+      const travel = distance(robot.pos, start) / (.8 * p.harvest_speed);
+      const rake = (end.x - start.x) / p.harvest_rake_speed;
+      const recent = this.swept.some(spot => distance(spot, centre) < .9);
+      const value = (recent ? .35 : 1) * count / (travel + rake + .5);
+      if (!best || value > best.value) {
+        best = { value, fuel: count, centre, start, end, phase: 'approach', until: now + travel * 1.6 + rake + 1.5 };
+      }
+    }
+    return best;
+  }
+}
+
 export class FieldDecisions {
   constructor(params, speed) {
     this.params = params;
@@ -457,11 +625,12 @@ export class FieldDecisions {
     this.counts = { zone_sweeps: 0, full_returns: 0, light_returns: 0 };
     this.play = params.field_play || params.play_endgame ? new FieldPlay(params, speed) : null;
     this.homing = null;
+    this.harvest = params.dark_harvest ? new DarkHarvest(params, speed) : null;
   }
 
   enabled() {
     const p = this.params;
-    return p.zone_sweep || p.full_return || p.field_play || p.play_endgame || p.home_by_light;
+    return p.zone_sweep || p.full_return || p.field_play || p.play_endgame || p.home_by_light || p.dark_harvest;
   }
 
   /**
@@ -473,6 +642,7 @@ export class FieldDecisions {
     const fill = input.bounded_fill ?? input.observed_hopper_fill ?? input.hopper_fill;
     const left = litSecondsLeft(input);
     return this.lightReturn(robot, input, timeline?.t)
+      ?? this.harvest?.update(robot, input, fuel, timeline?.t, timeline?.world ?? null)
       ?? this.play?.update(robot, input, fuel, left, route, timeline)
       ?? this.fullReturn(robot, input, fill, left, route, timeline?.t)
       ?? this.zoneSweep(robot, input, fuel, left, route, timeline);

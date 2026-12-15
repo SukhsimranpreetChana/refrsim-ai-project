@@ -91,6 +91,8 @@ export class LiveCycles {
     this.repeatPush = params?.always_shoot ?? false;
     this.pushAgainAt = -Infinity;
     this.fuel = new FuelMap();
+    // fuel_world: the route sets this to the FUEL world model's points each frame, in place of the camera map.
+    this.worldPoints = null;
     this.volley = null;
     this.pickup = null;
     this.push = null;
@@ -160,10 +162,10 @@ export class LiveCycles {
     }
     if (!this.pickup && now >= this.pickupAfter) {
       const nav = fieldNavigation(input.trench_open);
-      const visible = { ...input, fuel: this.fuel.points };
+      const visible = { ...input, fuel: (this.worldPoints ?? this.fuel.points) };
       const maxRun = lastPickup ? 1.60 : Math.min(4.15, (seconds - 1.4) * 1.62);
       const best = sweepCandidates(robot, visible, nav, true, -7.70, line - .68, true, { maxRun })[0];
-      const onRoute = fuelAhead(robot.pos, this.fuel.points, replay.executed.vx, replay.executed.vz, maxRun, .53);
+      const onRoute = fuelAhead(robot.pos, (this.worldPoints ?? this.fuel.points), replay.executed.vx, replay.executed.vz, maxRun, .53);
       if (best && best.fuel >= Math.max(lastPickup ? 11 : 21, onRoute + 12)) {
         this.pickup = { ...best, phase, until: now + clamp(byDistance(robot.pos, best) / 1.45 + .45, 1.1, 2.8) };
       }
@@ -193,7 +195,7 @@ export class LiveCycles {
     const plan = this.opening;
     if (plan.mode === 'diagonal' && x >= -1.0 && z * side <= 2.27) {
       // Choose a longitudinal stripe through the main FUEL pile before turning across it.
-      const stripe = [-.72, -.38, -.08].map(column => ({ column, count: this.fuel.points.filter(([bx, bz]) =>
+      const stripe = [-.72, -.38, -.08].map(column => ({ column, count: (this.worldPoints ?? this.fuel.points).filter(([bx, bz]) =>
         Math.abs(bx - column) < .54 && (z - bz) * side >= .17 && bz * side > -2.68).length }));
       plan.column = stripe.reduce((a, b) => a.count > b.count + 5 ? a : b).column;
       plan.mode = 'sweep';
@@ -236,7 +238,7 @@ export class LiveCycles {
     const bank = this.stockpile;
     const planned = replay.solo_plan;
     const gap = planned?.route_error_m ?? Infinity;
-    const visible = { ...input, fuel: this.fuel.points };
+    const visible = { ...input, fuel: (this.worldPoints ?? this.fuel.points) };
     const returnDistance = Math.min(...[-bumpLane, bumpLane].map(lane =>
       Math.hypot(Math.max(0, x - fieldSide), z - lane) + Math.max(0, Math.min(x, fieldSide) - homeSide)));
     const returnTime = returnDistance / (.72 * this.speed) + .52;
@@ -286,7 +288,7 @@ export class LiveCycles {
       const maxRun = bank.reserving ? clamp((seconds - returnTime - .42) * 2.5, .82, 2.5) : 3.85;
       const accept = point => bank.reserving || feedLane(point.x, point.z);
       const best = sweepCandidates(robot, visible, nav, false, fieldSide + .06, 2.65, true, { maxRun, accept })[0];
-      const alongRoute = fuelAhead(robot.pos, this.fuel.points, replay.executed.vx, replay.executed.vz, maxRun, .53);
+      const alongRoute = fuelAhead(robot.pos, (this.worldPoints ?? this.fuel.points), replay.executed.vx, replay.executed.vz, maxRun, .53);
       if (best && best.fuel >= Math.max(bank.reserving ? 15 : this.pile.minFuel,
         alongRoute + (bank.reserving ? 9 : this.pile.margin))) {
         bank.sweep = { ...best, until: now + clamp(byDistance(robot.pos, best) / 2.05 + .33, .90, 2.2) };
@@ -408,7 +410,7 @@ export class LiveCycles {
     if (input.phase === 'auto' && command.vx > 0) {
       command.vx = Math.min(command.vx, Math.max(0, (.06 - robot.pos.x) / .32));
     }
-    const nearby = fuelAhead(robot.pos, this.fuel.points, command.vx, command.vz, 1.6, .61);
+    const nearby = fuelAhead(robot.pos, (this.worldPoints ?? this.fuel.points), command.vx, command.vz, 1.6, .61);
     const actualSpeed = Math.hypot(...(input.velocity_mps ?? [command.vx, command.vz]));
     if (command.intake && !command.outtake) {
       const carryingHome = input.high_hopper_fuel && command.vx < -1.0 && nearby < 3;

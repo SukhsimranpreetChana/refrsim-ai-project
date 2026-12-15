@@ -56,7 +56,8 @@ class LearnTest(unittest.TestCase):
         self.assertEqual(set(schema), set(learn.ROUTE_TUNED) | set(learn.ROUTE_SWITCHES))
         for name, (value, low, high) in schema.items():
             self.assertTrue(low <= value <= high, name)
-        self.assertEqual(schema['pile_seek'], [0, 0, 1])
+        self.assertEqual(schema['pile_seek'], [1, 0, 1])   # on in the focus model since 2026-12-14
+        self.assertEqual(schema['dark_pass'], [0, 0, 1])
 
 
 if __name__ == '__main__':

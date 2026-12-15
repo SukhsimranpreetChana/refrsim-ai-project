@@ -137,9 +137,10 @@ export class ShotTrigger {
   }
 }
 
-export function feedLane(x, z) {
-  // Short or misaligned passes near the center can drop into the HUB.
-  if (Math.abs(z) < 1.12) return false;
+export function feedLane(x, z, center = false) {
+  // Short or misaligned passes near the center can drop into the HUB. With center (center_pass) only the lob's
+  // line past the HUB below decides, and the game refuses a pass that would drop into a HUB anyway.
+  if (Math.abs(z) < (center ? .35 : 1.12)) return false;
   const targetX = -HALF_L + 1.7, targetZ = (z < 0 ? -1 : 1) * (HALF_W - 1.8);
   if (Math.hypot(targetX - x, targetZ - z) > 9.4) return false;
   return [BLUE, RED].every(side => {
@@ -152,7 +153,7 @@ export function feedLane(x, z) {
 
 export function keyboardCommand(robot, command, input,
   { escape = 0, analog = false, feed = false, keepHome = false, scoreTiming = null, keyboardTurnRate,
-    routeClear = false } = {}) {
+    routeClear = false, centerPass = false } = {}) {
   const { x, z } = robot.pos;
   const speed = robot.cfg.drive.maxSpeed;
   const velocity = input.velocity_mps ?? [0, 0];
@@ -237,7 +238,7 @@ export function keyboardCommand(robot, command, input,
   const pass = command.pass && feed && !escape && /^shift[1-4]$/.test(input.phase)
     && input.hub_lights.blue === false && input.hub_lights.red === true
     && input.inside_blue_zone === false && feedX > edge + .48
-    && settledTurret && z * feedZ > 0 && feedLane(x, z) && feedLane(feedX, feedZ);
+    && settledTurret && z * feedZ > 0 && feedLane(x, z, centerPass) && feedLane(feedX, feedZ, centerPass);
   if (command.pass && !pass) reasons.push(feed ? 'feed_window' : 'pass_binding_unavailable');
   const mechanism = [];
   if (command.intake) mechanism.push('f');

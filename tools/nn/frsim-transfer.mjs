@@ -376,7 +376,10 @@ async function main() {
             // to follow single FUEL out of the HUB as tools/nn/frsim_replay_fuel.py does for FRSim replays)
             all: process.env.FRSIM_TRACE_BALLS && Math.floor(state.capture_s * 2) !== tracedHalf
               ? game.fuel.balls.map(b => b.state === 'field' ? [+b.pos.x.toFixed(2), +b.pos.y.toFixed(2), +b.pos.z.toFixed(2)] : null)
-              : undefined }) + '\n');
+              : undefined,
+            // (and the FUEL world model's estimate in 0.5 m squares, when the controller keeps one: fuel_world)
+            world: process.env.FRSIM_TRACE_BALLS && planner?.world && Math.floor(state.capture_s * 2) !== tracedHalf
+              ? [...planner.world.blocks(.5)].map(([key, amount]) => [key, +amount.toFixed(2)]) : undefined }) + '\n');
           tracedPhase = state.phase;
           tracedHalf = Math.floor(state.capture_s * 2);
         }

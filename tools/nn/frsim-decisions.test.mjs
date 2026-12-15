@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { BLUE } from '../../js/constants.js';
 import { ROBOTS } from '../../js/robotConfigs.js';
-import { FieldDecisions, routeOutlook } from './frsim-decisions.mjs';
+import { DarkHarvest, FieldDecisions, routeOutlook } from './frsim-decisions.mjs';
+import { feedLane } from './frsim-controls.mjs';
 import { ExpertCycles } from './frsim-expert-cycles.mjs';
 import { intakeReaches } from './frsim-solo-planner.mjs';
 import { PARAMS, defaultParams, validateParams } from './frsim-params.mjs';
@@ -295,4 +296,37 @@ test('field play stays off in AUTO, the transition and dark shifts', () => {
       openPile, routeControl({ x: -6.6, z: 2.6 }, 0, .1), lingering);
     assert.equal(plan, null, extra.phase);
   }
+});
+
+test('the dark harvest is off by default and rakes the densest pile past the HUB toward midfield', () => {
+  const defaults = defaultParams();
+  assert.equal(defaults.dark_harvest, false);
+  assert.equal(defaults.dark_pass, false);
+  assert.equal(defaults.center_pass, false);
+  const params = validateParams({ dark_harvest: true });
+  const harvest = new DarkHarvest(params, 4.3);
+  // 30 FUEL just past the HUB at z 0.8, 8 scattered further out: the pile wins.
+  const pile = Array.from({ length: 30 }, (_, i) => [-1.2 + .1 * (i % 6), .6 + .1 * Math.floor(i / 6)]);
+  const scattered = Array.from({ length: 8 }, (_, i) => [1.0 + .9 * i, -3.2]);
+  const dark = { phase: 'shift1', hub_lights: { blue: false, red: true }, velocity_mps: [0, 0], frame_age_ms: 0, yaw_rad: 0 };
+  const robot = robotAt(-2.0, 2.5);
+  assert.equal(harvest.update(robot, { ...dark, capture_s: 10 }, [...pile, ...scattered], 34.0), null, 'the route shoots the grace first');
+  const plan = harvest.update(robot, { ...dark, capture_s: 11 }, [...pile, ...scattered], 37.0);
+  assert.equal(plan.kind, 'dark_harvest');
+  // It drives first to the pile's home side (its 1.5 m square holds the whole pile).
+  assert.ok(Math.abs(plan.target.z - .8) < .6 && plan.target.x < -1.5, JSON.stringify(plan.target));
+  assert.equal(plan.command.intake, true);
+  assert.equal(plan.command.pass, true);
+  // Close to the light it keeps raking but stops passing, so the hopper fills.
+  const late = harvest.update(robot, { ...dark, capture_s: 12 }, [...pile, ...scattered], 54.5);
+  assert.equal(late.command.pass, false);
+  // Never in a lit window.
+  assert.equal(harvest.update(robot, { ...dark, phase: 'shift2', hub_lights: { blue: true, red: false }, capture_s: 13 }, pile, 60), null);
+});
+
+test('center_pass allows a pass near the centre line only when the lob still clears the HUB', () => {
+  assert.equal(feedLane(-1.5, .8), false, 'the default keeps 1.12 m from the centre line');
+  assert.equal(feedLane(-1.5, .8, true), true);
+  assert.equal(feedLane(-2.6, .2, true), false, 'right behind the HUB the lob would cross it');
+  assert.equal(feedLane(-1.5, 2.0), feedLane(-1.5, 2.0, true));
 });

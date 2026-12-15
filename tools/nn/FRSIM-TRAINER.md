@@ -1173,6 +1173,59 @@ On failed openings it adds 23-29 AUTO points and the match comes out level (±22
 
 In the simulator, anything that raises AUTO gives part of it back in the transition (the later second trip, the opening cut and the bridge all do), but live the transition scored the same after failed and good openings (98.5 and 98.8). Replaying three live matches with dropouts through the bridged controller answered every frame: dropouts up to 1 s were bridged, the rest fell back to the tag search.
 
+## Where the expert's points come from, and the dark-shift tries (2026-12-14)
+
+The second batch of the learned settings (2c38389b20, 40 more live matches, 79 of 80 counted) averaged 719; its best match scored 848. Read keyframe by keyframe (FUEL positions every 1.3 s), that 848 replay, a simulator trace of the same settings and the expert's 1238 replay show the same flaws the eye sees:
+
+* **Empty wall runs.** At the start of shift 1, shift 3 and End Game the route leaves home along the right TRENCH (z +3.4) and collects 0-15 FUEL on the way, while 55-80 FUEL lie in piles 1-3 m past our HUB (around x -2.2 to -0.8, z ±0.8). Those piles are the FUEL our HUB returns during every lit shift. The simulator builds them too (60-77 by the end of shift 2).
+* **Passing time.** 4414 fires 14 FUEL a second, whether scoring or passing. Over both dark shifts our robot is loaded but not passing for about 24 s a match: about 11 s because the route passes only inside the recorded match's feed windows (shift 1 35.7-54.2 s, shift 3 84.8-103.6 s), and about 5.5 s because a pass within 1.12 m of the centre line is refused (`feedLane`). In shift 3 it sits full (115) for about 9 s.
+* **The expert's economy.** In shift 1 the expert stocks our zone from 52 to 296 FUEL, plus 90 in the hopper at the light (ours: about 150 plus 110). It passes for about 17 of the 25 s, from just past our HUB, while it rakes the piles there. Its passes land along the right wall and corner, and in shift 2 it laps that wall at about 0.5 m/s, clearing about 10 FUEL a second while it shoots at 14 (ours: about 4.5). It scores 322 in shift 2, against our 214-234. The two robots score at the same rate; the expert's lit shifts never run dry.
+
+What I tried on the 40 held-out tracks (base: the focus model with `pose_bridge_s`, 725.9):
+
+| Change | Score | Notes |
+|---|---|---|
+| `ai_dark`: the seeing AI drives the dark shifts | -37 (±24) | It stocks less (249 and 223, against 272 and 267) and heads home 4-5 s early |
+| `dark_harvest`: rake the piles past our HUB, facing midfield, passing | -197 (±26) | Approaching sideways pushes the pile away; the hopper stays at 0-22 |
+| `dark_harvest` with `harvest_face_travel` | -158 to -187 | |
+| `dark_pass`: pass whenever loaded and safe in a dark shift | -7 (±31) | More FUEL in our zone (190 against 160) but less in the hopper (45 against 112) |
+| `dark_pass` with `center_pass` | -27 (±25) | |
+| `dark_pass` with `pass_pack_s` 8, `pass_min_fill` 0.5, or 0.7 with `pass_pack_s` 7 | -1 to -5 | Level |
+
+Why they fail:
+* **The camera map forgets.** It keeps only what it saw in the last 4.8 s, and the camera looks along +x, so a robot in the neutral zone has no record of the piles behind it. In view, live vision detects each FUEL with a chance that falls with range (99% within 2 m, about 50% at 6-8 m, 1% behind a HUB), so a 60-FUEL pile shows as about 20-35. (An earlier note here said 7-9: that compared a 0.5 m square with a 1.5 m one.)
+* **Periods are linked.** FUEL on our carpet at the light is worth far less than FUEL in the hopper, because the lit-shift laps clear it slowly. More passing only pays if the passes land where the lap goes, and the hopper still comes home full.
+
+All of these stay off; `ai_dark`, `dark_harvest`, `dark_pass` and `center_pass` remain as options for the trainer.
+
+### The FUEL world model, `pile_seek`, and the trainer
+
+`fuel_world` keeps a FUEL world model (`frsim-fuel-world.mjs`): a count on every 0.25 m square, predicted from the game's rules and corrected by the camera.
+* It starts from the game's staged slots (400 in the neutral zone, 24 in each DEPOT).
+* It takes away what the intake drives over (unless the hopper is full) and pushes aside what the bumpers hit.
+* It adds every FUEL we score back out of our HUB, from 2001 rests measured in two real replays (a median 2.5 m past the HUB's centre, 0.9 m to the side), and our passes near the alliance wall on the passer's side (254 landings).
+* Each square the camera sees moves toward k / p, where k is the FUEL detected and p the chance live vision detects one there.
+
+Against every true FUEL position in a traced simulator match, it finds the three biggest piles on our side 97% of the time (1.5 m squares, within one square), with counts close to the truth (54 against 57, 65 against 70). It puts about 29% of the FUEL in the wrong square. On its own it changes nothing the robot does (726 with or without it).
+
+Used by the planners, it doesn't help yet. The thresholds were tuned to camera counts, which see about half of each pile, so with full counts the robot detours too often.
+
+| On the 40 held-out tracks, against 725.9 | Score |
+|---|---|
+| `dark_harvest` planning straight sweeps on the world model | -110 to -153 |
+| `fuel_world` feeding the route's own pile choices (LiveCycles, End Game refills) | +0 |
+| ...with `pile_seek` | -9 |
+| ...with `pile_seek`, in the dark shifts only | -9 |
+| ...also with `pile_min_fuel` 40 and `pile_margin` 30 | +9 (±11) |
+| **`pile_seek` on the camera map** | **+16 (±10)**, shift 2 +29 |
+| `pile_seek` on 40 fresh tracks (against 729.0) | **+16 (±12)**, shift 2 +31, shift 4 -11 |
+
+`pile_seek` makes the route leave its path in a dark shift for a pile that holds clearly more than the path ahead. On 80 tracks it gains about 16 (±8), mostly in the shift 2 it stocks for. It is on in the focus model from 2026-12-14. On 2026-12-09, with older code, it scored -5 under live vision, so the next batch decides.
+
+The dark harvest's sweeps turn the robot often, and our controller refuses a pass while the turret swings or the robot crosses the centre line, so it collected but passed little (stock at the light 214 against 272).
+
+The route learner (`frsim-learn.py --target route`) now also searches `pile_min_fuel`, `pile_margin`, `pass_pack_s` and `pass_min_fill`, and switches `dark_pass`, `center_pass`, `fuel_world` and `world_dark_only`, starting from the focus model.
+
 ## Before the first run
 
 Set up FRSim, ViGEmBus, `vgamepad` and Tesseract as described in [frsim-4414-checkpoint.md](frsim-4414-checkpoint.md). Then find the capture rectangle of the FRSim window. The examples use `0,0,2560,1384`.

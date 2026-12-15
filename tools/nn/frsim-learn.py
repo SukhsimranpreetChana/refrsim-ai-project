@@ -50,9 +50,12 @@ ROUTE = NN / 'frsim-4414-live-route.json'
 # The route settings --target route tunes: the focus model's timing and follower settings... (not track_gain: the
 # simulator rates 2.8 level with 3.35, but live it cut AUTO from 74 to 43 and the match from 704 to 602)
 ROUTE_TUNED = ['route_lead_s', 'delay_comp_max_s', 'rejoin_gap_m', 'settle_min_fill', 'full_fill',
-               'edge_lead_s', 'edge_grace_s', 'home_lead_s', 'alt_trip_delay_s', 'endgame_trip_s']
-# ...and two options that tied the focus model on the calibrated simulator (on above 0.5).
-ROUTE_SWITCHES = ['pile_seek', 'route_retime']
+               'edge_lead_s', 'edge_grace_s', 'home_lead_s', 'alt_trip_delay_s', 'endgame_trip_s',
+               # the dark shifts' decisions: how big a pile is worth leaving the route for, and passing
+               'pile_min_fuel', 'pile_margin', 'pass_pack_s', 'pass_min_fill']
+# ...and options (on above 0.5): route_retime tied the focus model; pile_seek gained 16 (+-8) on 80 tracks;
+# dark_pass, center_pass and the FUEL world model tied or lost alone but may pay together.
+ROUTE_SWITCHES = ['pile_seek', 'route_retime', 'dark_pass', 'center_pass', 'fuel_world', 'world_dark_only']
 TARGETS = {
     'brain': {'state': STATE, 'history': HISTORY, 'saved': SAVED},
     'route': {'state': ROOT / 'runs' / 'brain' / 'route-learn-state.json',
@@ -92,12 +95,19 @@ def route_schema():
     return schema
 
 
+_SPECS = {}
+
+
 def route_params(weights):
     """The focus model's settings with the learned ones on top, as frsim-transfer's --params."""
+    if not _SPECS:
+        _SPECS.update(params_schema())
     params = dict(focus_params())
     for name, value in weights.items():
         if name in ROUTE_SWITCHES:
             params[name] = value > .5
+        elif _SPECS.get(name, {}).get('kind') == 'int':
+            params[name] = int(round(value))
         else:
             params[name] = round(value, 4)
     return params
