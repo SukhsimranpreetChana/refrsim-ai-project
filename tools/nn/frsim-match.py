@@ -719,11 +719,11 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
                 turn_sent, turn_until = timestamp + row['frame_age_ms'] / 1000, timestamp + CONTROL_AGE
                 if selected_expert_route and not expert_route_started and action.get('gamepad') is not None:
                     plan = (network['controls'].get('solo_plan') or {}).get('kind')
-                    if plan in ('expert_cycle', 'expert_rejoin'):
+                    if plan in ('expert_cycle', 'expert_rejoin', 'driver'):
                         expert_route_started = True
                         log.emit('expert_route_start', accepted=True, capture_s=round(timestamp, 3), phase=phase,
                                  clock_s=row['clock_s'])
-                        print('Expert route active.', file=sys.stderr, flush=True)
+                        print('Learned driver active.' if plan == 'driver' else 'Expert route active.', file=sys.stderr, flush=True)
                 if 'gamepad_no_motion_keyboard_fallback' in action['events']:
                     print('The starting pose stayed still with Xbox input. Switched to keyboard controls.',
                           file=sys.stderr, flush=True)

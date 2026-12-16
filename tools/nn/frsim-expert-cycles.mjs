@@ -22,6 +22,7 @@ function learnedBrain(extra = {}) {
 import { Recirculation } from './frsim-recirc.mjs';
 import { FieldDecisions } from './frsim-decisions.mjs';
 import { FuelWorld } from './frsim-fuel-world.mjs';
+import { DRIVER_DECIDE_S, DriverPolicy, actionFor, clearAhead, driverCommand, driverObservation, passClear } from './frsim-driver.mjs';
 import { WindowEdges } from './frsim-edges.mjs';
 
 const episode = JSON.parse(readFileSync(new URL('./frsim-4414-expert-route.json', import.meta.url)));
@@ -135,9 +136,13 @@ export function delayedTrip(opening, hz, delay) {
 }
 
 export class ExpertCycles {
-  constructor({ speed = 14.1 * .3048, route = episode, params = defaultParams(), policy = null } = {}) {
+  constructor({ speed = 14.1 * .3048, route = episode, params = defaultParams(), policy = null, driver = null, demo = null } = {}) {
     this.params = validateParams(params);
     this.speed = this.params.speed_mps ?? speed;
+    // learned_driver: the live runner's switch for the saved driver (frsim-driver.py), played greedily.
+    if (!driver && this.params.learned_driver) {
+      driver = new DriverPolicy(JSON.parse(readFileSync(new URL('./frsim-driver-policy.json', import.meta.url), 'utf8')));
+    }
     this.route = route;
     this.poseAt = time => expertPose(time, this.route);
     this.guard = new DrivePlanner({ feed: true, analog: true, crossings: this.params.smooth_crossings,
@@ -181,7 +186,17 @@ export class ExpertCycles {
     this.pilot = policy || this.params.ai_dark ? new AdaptiveCycles(this.speed, { weights: learnedBrain() }) : null;
     this.darkFrames = 0;
     // fuel_world: the FUEL world model (frsim-fuel-world.mjs): predicted from the rules, corrected by the camera.
-    this.world = this.params.fuel_world ? new FuelWorld() : null;
+    // auto_cycles plans on the world model too; only fuel_world hands its points to the other decisions.
+    this.world = this.params.fuel_world || this.params.auto_cycles || driver || demo ? new FuelWorld() : null;
+    // --driver-policy (frsim-driver.py): the learned driver plays the whole match in place of the route.
+    // --record-demo: the route plays and each decision's observation is recorded for the driver to copy.
+    this.driver = driver;
+    this.demo = demo;
+    this.driverAction = null;
+    this.nextDriverDecision = -Infinity;
+    this.routeShaped = null;
+    this.intakeHistory = [];
+    this.scoreHistory = [];
     this.pilotState = null;
     this.option = 'route';
     this.nextDecision = -Infinity;
@@ -300,7 +315,8 @@ export class ExpertCycles {
     this.live?.fuel.observe(state, this.guard.previous);
     if (this.world) {
       this.world.observe(state, this.guard.previous);
-      const used = !this.params.world_dark_only || input.phase === 'shift1' || input.phase === 'shift3';
+      const used = this.params.fuel_world
+        && (!this.params.world_dark_only || input.phase === 'shift1' || input.phase === 'shift3');
       this.worldPoints = used ? this.world.points() : null;
       if (this.live) this.live.worldPoints = this.worldPoints;
     }
@@ -445,7 +461,91 @@ export class ExpertCycles {
     return gamepadControl(ctl, input, robot, this.speed);
   }
 
+  /** The learned driver's observation (frsim-driver.mjs): only what the live robot has, with the FUEL world model. */
+  driverObs(robot, input) {
+    const now = input.capture_s;
+    this.intakeHistory.push([now, this.world.counts.intaken]);
+    while (this.intakeHistory.length > 1 && this.intakeHistory[0][0] < now - 2) this.intakeHistory.shift();
+    if (input.scores?.blue != null) this.scoreHistory.push([now, input.scores.blue]);
+    while (this.scoreHistory.length > 1 && this.scoreHistory[0][0] < now - 3) this.scoreHistory.shift();
+    const [vx, vz] = input.velocity_mps ?? [0, 0];
+    return driverObservation({
+      phase: input.phase, t: this.matchTime(input), lights: input.hub_lights,
+      x: robot.pos.x, z: robot.pos.z, yaw: Number.isFinite(input.yaw_rad) ? robot.yaw : 0, vx, vz,
+      inside: input.inside_blue_zone === true, trenchOpen: input.trench_open === true,
+      fill: input.observed_hopper_fill ?? input.hopper_fill, high: input.high_hopper_fuel === true,
+      intakeRecent: this.world.counts.intaken - this.intakeHistory[0][1],
+      scoreRecent: this.scoreHistory.length ? this.scoreHistory.at(-1)[1] - this.scoreHistory[0][1] : 0,
+      world: this.world,
+    });
+  }
+
+  /** A held driver choice as this frame's sticks, through the same clearance, intake and shot rules as the route. */
+  driverSticks(robot, input, action) {
+    const command = driverCommand(robot, input, action, this.speed, this.guard.previous?.omega);
+    let ctl = keyboardCommand(robot, command, input, { analog: true, keyboardTurnRate: gamepadTurnRate,
+      scoreTiming: this.guard.solo.scoreTiming(robot, input), routeClear: clearAhead(robot, input, command) });
+    if (action[3] === 1 && passClear(robot, input, ctl.executed)) {
+      ctl.keys.push('space');
+      ctl.executed.pass = true;
+    }
+    ctl.reasons.unshift('driver');
+    ctl.solo_plan = { kind: 'driver', target: { x: robot.pos.x + command.vx, z: robot.pos.z + command.vz }, action };
+    if (this.live) ctl = this.live.shape(robot, input, ctl);
+    this.guard.previous = ctl.executed;
+    return gamepadControl(ctl, input, robot, this.speed);
+  }
+
+  /**
+   * The learned driver and its lessons. While recording (--record-demo), or for --driver-policy route, the route
+   * answers every frame, whoever drives: its command is the answer the driver is to learn for that state.
+   */
+  learnedControl(robot, model, input) {
+    const now = input.capture_s, t = this.matchTime(input);
+    let route = null, answer = null;
+    if (this.demo || this.driver.fromRoute) {
+      // The route's answer must not move the live shaping's memory on: only the command that is sent does.
+      const live = this.live, kept = live && { lastFrame: live.lastFrame, lastTurn: live.lastTurn, intakeOn: live.intakeOn,
+        releaseUntil: live.releaseUntil };
+      const previous = this.guard.previous;
+      route = this.routeControl(robot, model, input);
+      answer = actionFor(route, robot.yaw, this.speed);
+      this.routeShaped = live && { lastFrame: live.lastFrame, lastTurn: live.lastTurn, intakeOn: live.intakeOn, releaseUntil: live.releaseUntil };
+      if (live) Object.assign(live, kept);
+      this.guard.previous = previous;
+    }
+    const knock = this.demo?.knockAt(t, now) ?? null;
+    const drives = !knock && this.driver && (!this.demo || this.demo.driverDrives(t, now));
+    const decide = now >= this.nextDriverDecision - .04 || (drives && !this.driverAction);
+    if (decide) {
+      this.nextDriverDecision = now + DRIVER_DECIDE_S;
+      const obs = this.driverObs(robot, input);
+      const step = { t: +now.toFixed(3), match_t: t, obs: obs.map(v => +v.toFixed(4)), score: input.scores?.blue ?? null };
+      if (this.driver) {
+        const { action, logp, value } = this.driver.choose(obs, answer);
+        this.driverAction = action;
+        if (!this.demo) this.driver.steps.push({ ...step, action, logp: +logp.toFixed(5), value: +value.toFixed(4) });
+      }
+      if (this.demo && t !== null) this.demo.decisions.push({ ...step, action: answer, by: knock ? 'knock' : drives ? 'driver' : 'route' });
+    }
+    if (knock) {
+      const ctl = keyboardCommand(robot, { vx: knock.vx, vz: knock.vz, omega: 0, intake: true, shoot: false, pass: false,
+        outtake: false }, input, { analog: true, keyboardTurnRate: gamepadTurnRate });
+      ctl.reasons.unshift('demo_knock');
+      this.guard.previous = ctl.executed;
+      return gamepadControl(ctl, input, robot, this.speed);
+    }
+    if (drives) return this.driverSticks(robot, input, this.driverAction);
+    if (this.live) Object.assign(this.live, this.routeShaped);
+    this.guard.previous = route.executed;
+    return route;
+  }
+
   chooseControl(robot, model, input) {
+    return this.driver || this.demo ? this.learnedControl(robot, model, input) : this.routeControl(robot, model, input);
+  }
+
+  routeControl(robot, model, input) {
     if (this.adaptivePilot) {
       // ai_auto: the route still decides how it started, so it takes over on the right opening.
       if (this.adaptivePilot === this.autoPilot && this.routeState) this.detectStart(robot, this.routeState, this.matchTime(this.routeState));
@@ -461,7 +561,7 @@ export class ExpertCycles {
       if (plan) {
         const harvest = plan.kind === 'dark_harvest';
         let ctl = keyboardCommand(robot, plan.command, input, { analog: true, keyboardTurnRate: gamepadTurnRate,
-          keepHome: ['zone_sweep', 'full_volley', 'play_sweep', 'play_volley'].includes(plan.kind),
+          keepHome: ['zone_sweep', 'full_volley', 'play_sweep', 'play_volley', 'auto_cycle_volley'].includes(plan.kind),
           feed: harvest && plan.command.pass, centerPass: harvest && this.params.center_pass });
         ctl.reasons.unshift(plan.kind);
         ctl.solo_plan = plan;

@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { BLUE } from '../../js/constants.js';
 import { ROBOTS } from '../../js/robotConfigs.js';
-import { DarkHarvest, FieldDecisions, routeOutlook } from './frsim-decisions.mjs';
+import { AutoCycles, DarkHarvest, FieldDecisions, arrivalTime, fireSeconds, routeOutlook } from './frsim-decisions.mjs';
+import { FuelWorld } from './frsim-fuel-world.mjs';
 import { feedLane } from './frsim-controls.mjs';
 import { ExpertCycles } from './frsim-expert-cycles.mjs';
 import { intakeReaches } from './frsim-solo-planner.mjs';
@@ -329,4 +330,33 @@ test('center_pass allows a pass near the centre line only when the lob still cle
   assert.equal(feedLane(-1.5, .8, true), true);
   assert.equal(feedLane(-2.6, .2, true), false, 'right behind the HUB the lob would cross it');
   assert.equal(feedLane(-1.5, 2.0), feedLane(-1.5, 2.0, true));
+});
+
+test('the AUTO cycles are off by default and leave out the post-AUTO gap from their timing', () => {
+  assert.equal(PARAMS.auto_cycles.default, false);
+  assert.equal(new FieldDecisions(defaultParams(), 4).cycles, null);
+  assert.equal(fireSeconds(18, 35), 14, 'robots are disabled from 20 to 23 s');
+  assert.equal(fireSeconds(24, 35), 11);
+  assert.equal(fireSeconds(36, 35), 0);
+  assert.equal(arrivalTime(10, 2), 12);
+  assert.equal(arrivalTime(19, 2), 24, 'a trip across the end of AUTO waits out the gap');
+  assert.equal(arrivalTime(21, 1), 24);
+});
+
+test('an AUTO cycle sweeps the pile in front of our HUB, facing along it from the approach', () => {
+  const params = validateParams({ ...defaultParams(), auto_cycles: true });
+  const cycles = new AutoCycles(params, 4);
+  const world = new FuelWorld();
+  world.d.fill(0);
+  for (let k = 0; k < 40; k++) world.add(-1.6 + (k % 8) * .05, .9 + Math.floor(k / 8) * .05, 1);
+  const robot = robotAt(-4.0, 1.5, 0);
+  const input = { phase: 'auto', capture_s: 14, inside_blue_zone: false, hopper_fill: 0, yaw_rad: 0 };
+  const plan = cycles.update(robot, input, 14, world, { solo_plan: { target: { x: 0, z: 0 } } });
+  assert.equal(plan.kind, 'auto_cycle_trip');
+  assert.ok(plan.pile_fuel >= 20, `the sweep passes through the pile (${plan.pile_fuel})`);
+  const task = cycles.task;
+  assert.ok(Math.hypot(task.centre.x + 1.5, task.centre.z - 1.0) < 1.0, 'the sweep is centred on the pile');
+  const lead = Math.hypot(task.start.x - task.lead.x, task.start.z - task.lead.z);
+  assert.ok(Math.abs(lead - .8) < 1e-6, 'it is driven into from 0.8 m behind its start');
+  assert.equal(cycles.update(robot, { ...input, phase: 'shift2' }, 60, world), null, 'off outside AUTO and the transition');
 });

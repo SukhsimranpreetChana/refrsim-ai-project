@@ -1226,6 +1226,105 @@ The dark harvest's sweeps turn the robot often, and our controller refuses a pas
 
 The route learner (`frsim-learn.py --target route`) now also searches `pile_min_fuel`, `pile_margin`, `pass_pack_s` and `pass_min_fill`, and switches `dark_pass`, `center_pass`, `fuel_world` and `world_dark_only`, starting from the focus model.
 
+Its 16-generation run (2026-12-15) kept generation 10, 757 on its 24 check seeds against the focus model's 726. On tracks it never saw it came out level: +9 (±11) on the 40 held-out tracks (751 against 742) and -8 (±11) on 40 fresh ones (737 against 745). It raised `route_lead_s` to 0.18 and set `pile_min_fuel` 24 and `pile_margin` 22, and left every new switch off. The focus model stays as it was.
+
+### Faster AUTO and transition cycles (`auto_cycles`, 2026-12-15)
+
+Where the shooter's time goes, focus model, 12 held-out tracks, from the first shot (6.3-7.5 s) to 35 s, leaving out the post-AUTO gap (20-23 s, robots disabled; `TIMING.autoGap`):
+
+| Per match | Seconds |
+|---|---|
+| Shooting | 13.3 |
+| Outside the zone with more than 40 aboard | 8.0 |
+| At home, empty | 3.1 |
+| Outside the zone with less | 2.2 |
+| At home, loaded, not shooting | 1.5 |
+
+It shoots 148-223 FUEL by 35 s (about 182). The second trip leaves at 13.5-14 s, collects 60-80 around the middle of the field and is still outside the zone when AUTO ends, so its load is shot at 24-31 s and there is no time for a transition trip.
+
+4414 shoots 14 FUEL a second at best (12-14 in its team's binder), so 100 FUEL take 7 s. With the first shot at 6.5 s and the 3 s gap, AUTO and the transition leave about 25 s of shooting: 350 FUEL if the shooter never stopped. The 300-400 that some players reach in AUTO and the transition fits robots that shoot 23-26 a second (`js/robotConfigs.js`), not 4414.
+
+`auto_cycles` (frsim-decisions.mjs `AutoCycles`, off by default) takes over when the route sets off on its second trip. On the FUEL world model it sweeps the densest 0.5 m squares within `cycles_max_x`, comes home once the load is all it can still shoot by `cycles_until_s` (or `cycles_load`), shoots it, and goes again while a trip can still score `cycles_min_fuel`. It drives into each sweep from 0.8 m behind its start, already facing along it: turning inside a pile under the live lag overshot by 30-50 degrees and missed most of the FUEL.
+
+| 40 held-out tracks, against 741.7 | Match | AUTO + transition |
+|---|---|---|
+| `auto_cycles`, sweeps in front of our HUB (`cycles_max_x` 0.5) | -30 (±11) | -15.5 (±3.3) |
+| ...out to 2 m past the centre line, 3 m sweeps | -15 (±11) | -7.5 (±4.2) |
+
+The FUEL our HUB returns lies thin: 0-10 FUEL per 0.5 m square, spread over 1-4 m past the HUB and 3 m either side (the world model matched it square by square). The trips there collected about 7 FUEL a second, against 16 for the route's midfield trip through the staged rows. A return also stalled 2.5 s against the BUMP's edge. Shorter trips only pay where the FUEL is dense, and in AUTO and the transition that is the middle of the field, where the route already goes.
+
+## The learned driver (`frsim-driver`, 2026-12-15)
+
+A network that plays the whole match from what the robot knows, in place of the route. `learned_driver` (off by default) makes the live runner play it from `tools/nn/frsim-driver-policy.json`.
+
+**What it sees** (207 numbers, `driverObservation`): the period and the time left in it, the HUB lights, the robot's pose and speed, the hopper reading, whether it is home or under a TRENCH, the FUEL taken in the last 2 s and the points scored in the last 3 s, and the FUEL world model's counts: field-wide on a 16 x 8 grid, and close up on 7 x 7 squares of 0.5 m around the robot. Never the route.
+
+**What it chooses**, on every camera frame (about 6 a second), like the Rocket League bots' discrete sticks: field speed along x and along z (13 steps each), one of 32 headings, and whether to fire. Wall and structure clearance, stall recovery, the post-AUTO pause, the intake's unjamming and whether a shot or pass is safe now stay with the live controller (`frsim-expert-cycles.mjs`).
+
+**How it learns** (`frsim-driver.py`):
+
+1. **Copying** (`demos`, `bc`). The route plays live-mode matches and its own command is the answer for every frame. Some matches knock it off its path every 7 s or so.
+2. **Correction rounds** (`dagger`). A copy that drifts gets into states the route never visits. So the newest driver drives about 60% of each match, in turns of 3-10 s, while the route keeps answering; the network retrains on everything recorded so far.
+3. **Playing** (`ppo`). It plays matches itself, sampling its choices, and PPO improves it from the reward: in FUEL, 1 for each scored, 0.25 for each collected and 0.15 more for each beyond 2 in one frame (piles, not singles), 0.1 for each passed, minus 0.15 for pushing the stick without moving. A pull toward the demonstrations fades over the rounds.
+
+The saved driver is replaced only when a greedy check on the 24 check seeds beats the best so far.
+
+### The choices decide what training can reach
+
+The first version chose a 1 m grid cell, one of 3 headings and one of 2 speeds, twice a second, and copied the route's cell within one step 96% of the time. It scored 272 on the held-out tracks (293 with knocked demonstrations). `--driver-policy route` showed why: it plays the route itself through the driver's choices, so it scores the most a perfect copy could.
+
+| Choices (24 held-out tracks, route 741) | The route through them |
+|---|---|
+| 1 m cells, 3 headings, 2 speeds, every 0.5 s | 437 |
+| Speeds, 16 headings, every 0.33 s, headings labelled from the turn the route had *sent* | 373 |
+| ...labelled from the heading the route is *turning to* | 628 |
+| ...and 32 headings | 605 |
+| ...or 41 speeds | 607 |
+| ...or every frame | 711 |
+| **Every frame, 32 headings, 13 speeds** | **733 (-8 ±14)** |
+
+The sent turn ramps up over several frames, so its first frames rounded to "don't turn" and the robot drove through piles sideways. Run this check before training on any new set of choices.
+
+### Results: copying (2026-12-15)
+
+The route scores 725.8 on the 24 check seeds (live mode).
+
+| | Check seeds |
+|---|---|
+| Copied from 180 of the route's matches and 166 knocked ones | 671 |
+| Correction round 1 (+150 shared matches) | 708 |
+| **Correction round 2** | **718** |
+| Correction round 3 | 713 |
+
+On the 40 held-out tracks round 2 scores **715 without the route, against its 742 (-27 ±13)**: AUTO +7, transition +10, shift 2 -7, shift 4 -7, End Game -34. Played through `learned_driver`, as the live runner would, all 40 scores are the same. Copying levels off there, since the route is the answer key; PPO is what can pass it.
+
+### PPO
+
+`ppo` starts from the best copy. Its critic has its own layers: sharing them with the driver, rounds meant to train only the critic changed 20-36% of the driver's choices. Separate, it explains 88-96% of the points to come. Sampling its choices costs the driver about 65 points (653 against 718), and each round moves it at most `--target-kl` from where it was. A round is 64 matches and about 2 minutes.
+
+| | Exploring (new tracks each round) | Check seeds, greedy (route 725.8) |
+|---|---|---|
+| Start (best copy) | 653 | 718 |
+| Round 5 (2 rounds of learning) | 664 | 738 |
+| Round 10 | 679 | 759 |
+| Round 15 | 699 | 781 |
+| Round 20 (learning rate raised from 1e-4 to 2.5e-4 after 15) | 721 | 782 |
+| Round 25 | 745 | 802 |
+
+On 80 tracks no training or saving decision used (40 held-out and 40 fresh), against the route with the focus settings (743.4):
+
+| | Driver | Difference | Better on |
+|---|---|---|---|
+| Round 15 | 767 | +24 (±9) | 49 of 80 |
+| **Round 25** | **812** | **+69 (±8)** | 67 of 80 |
+
+Round 25 scored 728-880. By period, against the route: AUTO 104 (92), transition 91 (76), shift 1 20 (14), shift 2 230 (220), shift 4 205 (178), End Game 158 (160).
+
+**On real camera data.** Four live matches of 2026-12-14 replayed through the driver frame by frame (it answers, but the robot in the log does not follow it): it answered every frame with a position, drove within 45 degrees of the route's direction on 91-92% of the moving frames, fired when the route did on 93-95%, and stood still while the route drove on 1%.
+
+`learned_driver` is on in `frsim-focus.json` from 2026-12-15, so the next focus batch plays it. The trainers (`frsim-driver.py`, `frsim-learn.py --target route`, `frsim-ppo.py --base route`) leave that switch out and keep playing the route. To go back to the route, set it to false.
+
+
 ## Before the first run
 
 Set up FRSim, ViGEmBus, `vgamepad` and Tesseract as described in [frsim-4414-checkpoint.md](frsim-4414-checkpoint.md). Then find the capture rectangle of the FRSim window. The examples use `0,0,2560,1384`.

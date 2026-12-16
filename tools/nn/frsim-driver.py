@@ -1,0 +1,598 @@
+"""Train the learned driver (frsim-driver.mjs): a network that plays FRSim from what the robot knows, without the route.
+
+Like the Rocket League bots that start by copying play and then learn by playing (Seer, Nexto), in two stages.
+
+Copying. The route plays live-mode simulator matches (FRSim's measured flaws: frame delay, noisy hopper, lost
+positions) and its own command is the answer for every frame (demos, bc). A copy that drifts gets into states the
+route never visits, so dagger repeats: the newest driver drives part of each match, the route answers every state it
+gets into, and the network is retrained on everything so far.
+
+Playing. The driver plays matches itself, sampling its choices, and PPO improves it from the points (ppo).
+
+  .venv\\Scripts\\python tools/nn/frsim-driver.py demos --matches 300                # the route, undisturbed
+  .venv\\Scripts\\python tools/nn/frsim-driver.py demos --matches 200 --perturb .15  # knocked off its path
+  .venv\\Scripts\\python tools/nn/frsim-driver.py bc
+  .venv\\Scripts\\python tools/nn/frsim-driver.py dagger --rounds 6 --matches 150
+  .venv\\Scripts\\python tools/nn/frsim-driver.py ppo --rounds 200                   # continues where it stopped
+  .venv\\Scripts\\python tools/nn/frsim-driver.py eval                               # 40 tracks it never trained on
+  .venv\\Scripts\\python tools/nn/frsim-driver.py report
+
+tools/nn/frsim-driver-policy.json is the best driver so far on the 24 check seeds. State: runs/driver/. While a live
+batch (frsim-train.py) runs, it plays 4 matches at a time.
+"""
+import argparse
+import json
+import math
+import os
+import random
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+NN = ROOT / 'tools' / 'nn'
+RUN = ROOT / 'runs' / 'driver'
+DEMOS = RUN / 'demos'
+SAVED = NN / 'frsim-driver-policy.json'
+FOCUS = NN / 'frsim-focus.json'
+# frsim-driver.mjs: DRIVER_OBS_DIM, SPEEDS, and HEADS (speed along x, speed along z, heading, fire).
+OBS_DIM = 207
+SPEEDS = [-1, -.78, -.58, -.40, -.25, -.12, 0, .12, .25, .40, .58, .78, 1]
+HEADS = [13, 13, 32, 2]
+TOP_SPEED = 4.3
+CHECK_SEEDS = list(range(72601, 72625))
+HELD_OUT_SEEDS = list(range(72625, 72665))
+TRAIN_SEEDS = list(range(90001, 99001))
+LIVE_BATCH_WORKERS = 4
+# Reward per decision, in FUEL: scored 1, collected REWARD_INTAKE, more for pickups from piles, passed REWARD_PASS.
+REWARD_INTAKE = .25
+REWARD_PILE = .15
+PILE_STEP = 2
+REWARD_PASS = .10
+STALL_PENALTY = .15
+REWARD_SCALE = .02
+# Copying: how much each choice (speed x, speed z, heading, fire) counts.
+HEAD_WEIGHTS = [1.0, 1.0, .7, .7]
+
+
+def live_batch_running():
+    if os.name != 'nt':
+        return 'frsim-train.py' in subprocess.run(['ps', '-eo', 'args'], capture_output=True, text=True).stdout
+    query = ("Get-CimInstance Win32_Process -Filter \"Name='python.exe' or Name='py.exe' or Name='pythonw.exe'\" "
+             "| ForEach-Object { $_.CommandLine }")
+    out = subprocess.run(['powershell', '-NoProfile', '-Command', query], capture_output=True, text=True).stdout
+    return 'frsim-train.py' in out
+
+
+def workers_now(asked):
+    return LIVE_BATCH_WORKERS if live_batch_running() else asked
+
+
+def focus_params():
+    """The route's settings. Live batches may play the learned driver instead (learned_driver); this trains on the route."""
+    params = json.loads(FOCUS.read_text(encoding='utf-8'))['params']
+    return {name: value for name, value in params.items() if name != 'learned_driver'}
+
+
+def match_cmd(seed, extra):
+    return ['node', '--import', (ROOT / 'tools/node-env.mjs').as_uri(), str(NN / 'frsim-transfer.mjs'),
+            '--benchmark', '--solo-feed', '--drive', 'analog', '--expert-cycles',
+            '--expert-route', str(NN / 'frsim-4414-live-route.json'),
+            '--params', json.dumps(focus_params(), separators=(',', ':')), '--pose=-3.7415,-3.414,-.2803',
+            '--policy', str(ROOT / 'js/nn/shared/all-robot-model.json'),
+            '--adapter', str(NN / 'frsim-4414-transfer-heads.json'), '--seed', str(seed),
+            '--delay-frame', '--hopper-occlusion', '--live', *extra]
+
+
+def step_rewards(steps, final):
+    """Reward after each decision, from what the simulator knew at each (steps[k]['sim']); see the constants above."""
+    out = []
+    for k, s in enumerate(steps):
+        now = s.get('sim') or {}
+        nxt = steps[k + 1].get('sim') if k + 1 < len(steps) else None
+        if not now:
+            out.append(0.)
+            continue
+        if nxt:
+            scored = nxt['fuel'] - now['fuel']
+            took = nxt['intaked'] - now['intaked']
+            passed = nxt['passes'] - now['passes']
+            moved = math.hypot(nxt['x'] - now['x'], nxt['z'] - now['z'])
+        else:
+            scored, took, passed, moved = final - now['fuel'], 0, 0, 1.
+        r = scored + REWARD_INTAKE * took + REWARD_PILE * max(0, took - PILE_STEP) + REWARD_PASS * passed
+        # Standing still with the stick well over: pushing a wall, a BUMP's edge or the HUB.
+        action = s.get('action')
+        if action is not None and moved < .03 and math.hypot(SPEEDS[action[0]], SPEEDS[action[1]]) * TOP_SPEED > 1.2:
+            r -= STALL_PENALTY
+        out.append(r * REWARD_SCALE)
+    return out
+
+
+def returns(rew, gamma):
+    out, running = [0.] * len(rew), 0.
+    for k in reversed(range(len(rew))):
+        running = rew[k] + gamma * running
+        out[k] = running
+    return out
+
+
+def gae(rew, values, gamma, lam):
+    adv = [0.] * len(rew)
+    nxt, running = 0., 0.
+    for k in reversed(range(len(rew))):
+        delta = rew[k] + gamma * nxt - values[k]
+        running = delta + gamma * lam * running
+        adv[k] = running
+        nxt = values[k]
+    return adv, [a + v for a, v in zip(adv, values)]
+
+
+# ---------------------------------------------------------------------------------------------------- demos
+
+def record_demo(seed, out_dir, perturb=0., mix=0., policy=None):
+    """One recorded match: what the robot knew at each frame and the route's answer, as arrays."""
+    import numpy as np
+    out = Path(out_dir) / f'demo{seed}.json'
+    extra = (['--record-demo', str(out)] + (['--demo-perturb', str(perturb)] if perturb else [])
+             + (['--demo-mix', str(mix), '--driver-policy', str(policy)] if mix else []))
+    proc = subprocess.run(match_cmd(seed, extra), cwd=ROOT, capture_output=True, text=True)
+    if proc.returncode or not out.exists():
+        return None
+    data = json.loads(out.read_text())
+    out.unlink(missing_ok=True)
+    steps = [d for d in data['decisions'] if len(d['obs']) == OBS_DIM and d.get('sim')]
+    if len(steps) < 100:
+        return None
+    return {'seed': seed, 'final': data['final'], 'kind': 'shared' if mix else 'knocked' if perturb else 'clean',
+            'obs': np.asarray([d['obs'] for d in steps], dtype=np.float16),
+            'actions': np.asarray([d['action'] for d in steps], dtype=np.uint8),
+            'rewards': np.asarray(step_rewards(steps, data['final']), dtype=np.float32)}
+
+
+def record(matches, workers, perturb=0., mix=0., policy=None, stage='demos'):
+    """Record matches on training tracks not recorded yet; returns their scores."""
+    import numpy as np
+    DEMOS.mkdir(parents=True, exist_ok=True)
+    have = {int(p.stem.split('-')[-1]) for p in DEMOS.glob('*.npz')}
+    seeds = [s for s in TRAIN_SEEDS if s not in have][:matches]
+    scores = []
+    with tempfile.TemporaryDirectory(prefix='frsim-demo-') as tmp, ThreadPoolExecutor(workers_now(workers)) as pool:
+        for demo in pool.map(lambda s: record_demo(s, tmp, perturb, mix, policy), seeds):
+            if not demo:
+                continue
+            # Whole or not at all: a PC crash mid-write once left unreadable files that stopped the training.
+            part = DEMOS / f'part-{demo["seed"]}.tmp'
+            with part.open('wb') as f:
+                np.savez_compressed(f, **demo)
+                f.flush()
+                os.fsync(f.fileno())
+            part.replace(DEMOS / f'{stage}-{demo["kind"]}-{demo["seed"]}.npz')
+            scores.append(demo['final'])
+    return scores
+
+
+def demos(args):
+    started = time.time()
+    scores = record(args.matches, args.workers, args.perturb, args.mix, args.policy or SAVED)
+    print(f'Recorded {len(scores)} matches, mean score {statistics.fmean(scores) if scores else 0:.0f}, '
+          f'{(time.time() - started) / 60:.1f} min.', flush=True)
+    return 0 if scores else 1
+
+
+def load_demos(top):
+    """The best share of the route's own matches, and every knocked or shared one: those are there for their states."""
+    import numpy as np
+    data = []
+    for p in sorted(DEMOS.glob('*.npz')):
+        try:
+            with np.load(p) as z:
+                data.append({'final': int(z['final']), 'kind': str(z['kind']), 'obs': z['obs'], 'actions': z['actions'],
+                             'rewards': z['rewards']})
+        except Exception as error:
+            print(f'Skipping {p.name}: {error}', flush=True)
+    if not data:
+        raise SystemExit('No demonstrations yet: run  frsim-driver.py demos  first.')
+    clean = sorted((d for d in data if d['kind'] == 'clean'), key=lambda d: d['final'], reverse=True)
+    return clean[:max(1, round(len(clean) * top))] + [d for d in data if d['kind'] != 'clean'], data
+
+
+# ---------------------------------------------------------------------------------------------------- network
+
+def build(torch, hidden=384):
+    """The driver and, separately, its critic: fitting the points to come must not move the choices."""
+    nn = torch.nn
+    layers = lambda: nn.Sequential(nn.Linear(OBS_DIM, hidden), nn.Tanh(), nn.Linear(hidden, hidden), nn.Tanh())
+
+    class Net(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.body, self.policy = layers(), nn.Linear(hidden, sum(HEADS))
+            self.critic, self.value = layers(), nn.Linear(hidden, 1)
+
+        def forward(self, x):
+            return self.policy(self.body(x)), self.value(self.critic(x)).squeeze(-1)
+
+        def load(self, weights):
+            """Weights saved before the critic had its own layers start it from the driver's."""
+            if not any(k.startswith('critic.') for k in weights):
+                weights = {**weights, **{'critic.' + k[5:]: v for k, v in weights.items() if k.startswith('body.')}}
+            self.load_state_dict(weights)
+
+    return Net()
+
+
+def split(torch, logits):
+    return torch.split(logits, HEADS, dim=-1)
+
+
+def export(net, path, extra=None):
+    linear = [m for m in net.body if hasattr(m, 'weight')]
+    rounded = lambda v: [round(x, 5) for x in v]
+    dump = lambda m: {'w': [rounded(r) for r in m.weight.detach().cpu().tolist()], 'b': rounded(m.bias.detach().cpu().tolist())}
+    part = Path(str(path) + '.part')
+    part.write_text(json.dumps({'obs_dim': OBS_DIM, 'heads': HEADS, **(extra or {}),
+                                      'hidden': [dump(m) for m in linear], 'policy': dump(net.policy),
+                                      'value': {'w': [[0] * net.policy.in_features], 'b': [0]}}, separators=(',', ':')), encoding='utf-8')
+    part.replace(path)
+
+
+def save(torch, data, path):
+    """Whole or not at all, so a PC crash mid-save leaves the last good checkpoint."""
+    part = Path(str(path) + '.part')
+    with part.open('wb') as f:
+        torch.save(data, f)
+        f.flush()
+        os.fsync(f.fileno())
+    part.replace(path)
+
+
+def device_for(torch, cpu=False):
+    return torch.device('cuda' if torch.cuda.is_available() and not cpu else 'cpu')
+
+
+# ---------------------------------------------------------------------------------------------------- bc
+
+def arrays(torch, matches, gamma, device):
+    """Every decision of these matches on the device: observations (half precision), answers and returns."""
+    import numpy as np
+    obs = torch.from_numpy(np.concatenate([m['obs'] for m in matches])).to(device)
+    act = torch.from_numpy(np.concatenate([m['actions'] for m in matches]).astype(np.int64)).to(device)
+    ret = torch.tensor([r for m in matches for r in returns(m['rewards'].tolist(), gamma)], dtype=torch.float32, device=device)
+    return obs, act, ret
+
+
+def imitation(torch, logits, acts):
+    """The copying loss over the four choices."""
+    return sum(w * torch.nn.functional.cross_entropy(l, acts[:, i])
+               for i, (w, l) in enumerate(zip(HEAD_WEIGHTS, split(torch, logits))))
+
+
+def clone(torch, device, top, epochs, batch, lr, gamma, name='bc', start=None):
+    """Train a copy on the demonstrations so far, keep its best epoch on held-back matches, and export it."""
+    keep, everything = load_demos(top)
+    random.Random(7).shuffle(keep)
+    held = max(1, len(keep) // 12)
+    xo, xa, xr = arrays(torch, keep[held:], gamma, device)
+    vo, va, vr = arrays(torch, keep[:held], gamma, device)
+    kinds = {k: sum(1 for d in keep if d['kind'] == k) for k in ('clean', 'knocked', 'shared')}
+    net = build(torch).to(device)
+    if start is not None:
+        net.load(start)
+    opt = torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=1e-4)
+    n = len(xa)
+    steps = max(1, epochs * math.ceil(n / batch))
+    schedule = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=lr, total_steps=steps, pct_start=.1)
+    best, best_state, line = math.inf, None, ''
+    for _ in range(epochs):
+        net.train()
+        order = torch.randperm(n, device=device)
+        for at in range(0, n, batch):
+            idx = order[at:at + batch]
+            logits, value = net(xo[idx].float())
+            loss = imitation(torch, logits, xa[idx]) + .5 * ((value - xr[idx]) ** 2).mean()
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+            schedule.step()
+        net.eval()
+        with torch.no_grad():
+            logits, value = net(vo.float())
+            total = imitation(torch, logits, va).item()
+            heads = [l.argmax(-1) for l in split(torch, logits)]
+            near = [((heads[i] - va[:, i]).abs() <= 1).float().mean().item() for i in range(2)]
+            turn = (heads[2] - va[:, 2]).abs()
+            near.append((torch.minimum(turn, HEADS[2] - turn) <= 1).float().mean().item())
+            fire = (heads[3] == va[:, 3]).float().mean().item()
+        if total < best:
+            best, best_state = total, {k: v.detach().clone() for k, v in net.state_dict().items()}
+            line = (f'check loss {total:.3f}; within one step: speed x {near[0]:.0%}, speed z {near[1]:.0%}, heading '
+                    f'{near[2]:.0%}; fire {fire:.0%}')
+    net.load_state_dict(best_state)
+    save(torch, {'net': net.state_dict()}, RUN / f'{name}.pt')
+    export(net, RUN / f'{name}-policy.json', {'stage': name})
+    print(f'  copied {n} decisions ({", ".join(f"{v} {k}" for k, v in kinds.items())}; {len(everything)} recorded): {line}',
+          flush=True)
+    return net
+
+
+def check_driver(path, workers, note):
+    """Greedy play on the check seeds; the saved driver is replaced when this one beats it."""
+    result = summary(collect(path, CHECK_SEEDS, False, workers_now(workers)))
+    best = RUN / 'best.json'
+    before = json.loads(best.read_text()).get('check', -math.inf) if best.exists() else -math.inf
+    score = result.get('mean', -math.inf)
+    if score > before:
+        saved = json.loads(Path(path).read_text(encoding='utf-8'))
+        SAVED.write_text(json.dumps({**saved, 'note': note, 'check': score}, separators=(',', ':')), encoding='utf-8')
+        weights = Path(path).with_name(Path(path).stem.removesuffix('-policy') + '.pt')
+        if weights.exists():
+            shutil.copyfile(weights, RUN / 'best.pt')
+        best.write_text(json.dumps({'check': score, 'note': note, 'by_phase': result.get('by_phase')}))
+    print(f'  check, {note}: {score} on {result["n"]} seeds (best {max(score, before)}) {result.get("by_phase")}', flush=True)
+    return score
+
+
+def bc(args):
+    import torch
+    device = device_for(torch, args.cpu)
+    clone(torch, device, args.top, args.epochs, args.batch, args.lr, args.gamma)
+    check_driver(RUN / 'bc-policy.json', args.workers, 'copied the route')
+    return 0
+
+
+def dagger(args):
+    """Correction rounds: the newest driver drives part of each match and the route answers every state it gets into."""
+    import torch
+    device = device_for(torch, args.cpu)
+    log = RUN / 'dagger.jsonl'
+    done = sum(1 for l in log.read_text().splitlines() if l.strip()) if log.exists() else 0
+    for k in range(done + 1, done + args.rounds + 1):
+        started = time.time()
+        last = RUN / f'dagger{k - 1}-policy.json'
+        policy = last if last.exists() else RUN / 'bc-policy.json'
+        scores = record(args.matches, args.workers, 0., args.mix, policy, stage=f'dagger{k}')
+        print(f'Round {k}: {len(scores)} shared matches, mean {statistics.fmean(scores):.0f}', flush=True)
+        clone(torch, device, args.top, args.epochs, args.batch, args.lr, args.gamma, name=f'dagger{k}')
+        score = check_driver(RUN / f'dagger{k}-policy.json', args.workers, f'correction round {k}')
+        with log.open('a') as f:
+            f.write(json.dumps({'round': k, 'shared': round(statistics.fmean(scores), 1), 'check': score,
+                                'minutes': round((time.time() - started) / 60, 1)}) + '\n')
+    return 0
+
+
+# ---------------------------------------------------------------------------------------------------- play
+
+def play(seed, policy_path, explore, out_dir):
+    out = Path(out_dir) / f'r{seed}_{random.randrange(1 << 30)}.json'
+    extra = ['--driver-policy', str(policy_path), '--rollout', str(out)] + (['--explore'] if explore else [])
+    proc = subprocess.run(match_cmd(seed, extra), cwd=ROOT, capture_output=True, text=True)
+    if proc.returncode or not out.exists():
+        return None
+    data = json.loads(out.read_text())
+    out.unlink(missing_ok=True)
+    data['seed'] = seed
+    return data
+
+
+def collect(policy_path, seeds, explore, workers):
+    with tempfile.TemporaryDirectory(prefix='frsim-driver-') as tmp, ThreadPoolExecutor(workers) as pool:
+        return [r for r in pool.map(lambda s: play(s, policy_path, explore, tmp), seeds) if r]
+
+
+def summary(results):
+    if not results:
+        return {'n': 0}
+    phases = results[0].get('by_phase', {}).keys()
+    return {'n': len(results), 'mean': round(statistics.fmean(r['final'] for r in results), 1),
+            'sd': round(statistics.pstdev(r['final'] for r in results), 1),
+            'by_phase': {p: round(statistics.fmean(r['by_phase'][p] for r in results)) for p in phases}}
+
+
+def evaluate(args):
+    seeds = HELD_OUT_SEEDS if args.seeds == 'held-out' else CHECK_SEEDS
+    path = Path(args.policy) if args.policy else SAVED
+    results = collect(path, seeds, False, workers_now(args.workers))
+    s = summary(results)
+    out = RUN / f'eval-{args.seeds}-{path.stem}.json'
+    RUN.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps([{'seed': r['seed'], 'final': r['final'], 'by_phase': r['by_phase']} for r in results]),
+                   encoding='utf-8')
+    print(f'{path.name} on the {len(seeds)} {args.seeds} seeds: {s}')
+    return 0
+
+
+# ---------------------------------------------------------------------------------------------------- ppo
+
+def ppo_update(torch, net, opt, rollouts, args, device, anchor=None, pull=0.):
+    rollouts = [r for r in rollouts if r['steps']]
+    f = torch.nn.functional
+    obs = torch.tensor([s['obs'] for r in rollouts for s in r['steps']], dtype=torch.float32, device=device)
+    acts = torch.tensor([s['action'] for r in rollouts for s in r['steps']], dtype=torch.long, device=device)
+
+    def judge(x, a):
+        """Log-probability of the choices, their spread, and the points to come."""
+        logits, value = net(x)
+        logs = [f.log_softmax(l, -1) for l in split(torch, logits)]
+        logp = sum(l.gather(-1, a[:, i:i + 1]).squeeze(-1) for i, l in enumerate(logs))
+        return logp, sum(-(l.exp() * l).sum(-1) for l in logs).mean(), value
+
+    with torch.no_grad():
+        old_logp, _, values = judge(obs, acts)
+    advs, rets, at = [], [], 0
+    for r in rollouts:
+        n = len(r['steps'])
+        adv, ret = gae(step_rewards(r['steps'], r['final']), values[at:at + n].tolist(), args.gamma, args.lam)
+        advs += adv
+        rets += ret
+        at += n
+    advs = torch.tensor(advs, dtype=torch.float32, device=device)
+    rets = torch.tensor(rets, dtype=torch.float32, device=device)
+    explained = 1 - ((rets - values).var() / (rets.var() + 1e-8)).item()
+    advs = (advs - advs.mean()) / (advs.std() + 1e-8)
+    n, stats, stopped = len(acts), [], args.value_only
+    for _ in range(args.epochs):
+        for idx in torch.randperm(n, device=device).split(args.minibatch):
+            logp, ent, value = judge(obs[idx], acts[idx])
+            loss = args.vf_coef * ((value - rets[idx]) ** 2).mean()
+            ratio = torch.exp(logp - old_logp[idx])
+            kl = ((ratio - 1) - (logp - old_logp[idx])).mean().item()
+            # Once this round has moved the driver far enough, only the critic keeps learning.
+            stopped = stopped or kl > args.target_kl
+            if not stopped:
+                a = advs[idx]
+                loss = loss - torch.min(ratio * a, torch.clamp(ratio, 1 - args.clip, 1 + args.clip) * a).mean() - args.ent_coef * ent
+                if anchor and pull:
+                    # A fading pull toward the demonstrations, so early exploration doesn't unlearn what was copied.
+                    pick = torch.randint(len(anchor[1]), (args.minibatch,), device=device)
+                    loss = loss + pull * imitation(torch, net(anchor[0][pick].float())[0], anchor[1][pick])
+            opt.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(net.parameters(), .5)
+            opt.step()
+            stats.append((ent.item(), kl, ((ratio - 1).abs() > args.clip).float().mean().item()))
+    ent, _, clipped = (statistics.fmean(s[i] for s in stats) for i in range(3))
+    return {'decisions': n, 'entropy': round(ent, 3), 'kl': round(stats[-1][1], 4), 'clipped': round(clipped, 3),
+            'explained': round(explained, 3)}
+
+
+def ppo(args):
+    import torch
+    device = device_for(torch, args.cpu)
+    net = build(torch).to(device)
+    opt = torch.optim.Adam(net.parameters(), lr=args.lr, eps=1e-5)
+    ckpt = RUN / 'ppo.pt'
+    state = {'round': 0}
+    if ckpt.exists() and not args.restart:
+        saved = torch.load(ckpt, map_location=device)
+        net.load_state_dict(saved['net'])
+        opt.load_state_dict(saved['opt'])
+        for group in opt.param_groups:
+            group['lr'] = args.lr  # this run's, not the saved one
+        state = saved['state']
+    else:
+        start = Path(args.start) if args.start else RUN / 'best.pt'
+        net.load(torch.load(start, map_location=device)['net'])
+        print(f'Starting from {start.name}.', flush=True)
+    anchor = None
+    if args.bc_coef:
+        obs, act, _ = arrays(torch, load_demos(args.top)[0], args.gamma, device)
+        anchor = (obs, act)
+    current = RUN / 'ppo-current-policy.json'
+    export(net, current, {'stage': 'ppo'})
+    print(f'PPO on {device}, round {state["round"]}.', flush=True)
+    rnd = random.Random(args.seed + state['round'])
+    for _ in range(args.rounds):
+        started = time.time()
+        state['round'] += 1
+        workers = workers_now(args.workers)
+        rollouts = collect(current, rnd.sample(TRAIN_SEEDS, args.matches), True, workers)
+        if not rollouts:
+            print('No rollouts: check that the simulator runs.', flush=True)
+            return 1
+        args.value_only = state['round'] <= args.value_rounds
+        pull = args.bc_coef * args.bc_fade ** state['round']
+        stats = ppo_update(torch, net, opt, rollouts, args, device, anchor, pull)
+        export(net, current, {'stage': 'ppo', 'round': state['round']})
+        save(torch, {'net': net.state_dict()}, RUN / 'ppo-current.pt')
+        save(torch, {'net': net.state_dict(), 'opt': opt.state_dict(), 'state': state}, ckpt)
+        s = summary(rollouts)
+        line = {'round': state['round'], 'score': s['mean'], 'by_phase': s['by_phase'], 'matches': s['n'],
+                'workers': workers, 'value_only': args.value_only, 'pull': round(pull, 4), **stats}
+        print(f'Round {line["round"]}: exploring {s["mean"]:.0f} over {s["n"]} matches'
+              f'{" (value only)" if args.value_only else ""}; entropy {stats["entropy"]}, moved {stats["kl"]}, '
+              f'critic explains {stats["explained"]:.0%}, {(time.time() - started) / 60:.1f} min', flush=True)
+        if state['round'] % args.eval_every == 0:
+            line['check'] = check_driver(current, workers, f'PPO round {state["round"]}')
+        line['minutes'] = round((time.time() - started) / 60, 1)
+        with (RUN / 'ppo.jsonl').open('a', encoding='utf-8') as f:
+            f.write(json.dumps(line) + '\n')
+    return 0
+
+
+def report(args):
+    best = RUN / 'best.json'
+    if best.exists():
+        b = json.loads(best.read_text())
+        print(f'Best driver: {b["check"]} on the check seeds ({b["note"]}), saved as tools/nn/{SAVED.name}')
+        print(f'  by period {b["by_phase"]}')
+    for name, label in (('dagger.jsonl', 'correction rounds'), ('ppo.jsonl', 'PPO rounds')):
+        path = RUN / name
+        if not path.exists():
+            continue
+        lines = [json.loads(l) for l in path.read_text(encoding='utf-8').splitlines() if l.strip()]
+        print(f'{len(lines)} {label}:')
+        for l in lines[-12:]:
+            print(f'  {l["round"]:4}: ' + (f'shared {l["shared"]:.0f}' if 'shared' in l else f'exploring {l["score"]:.0f}')
+                  + (f', check {l["check"]:.0f}' if 'check' in l else ''))
+    return 0
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest='command', required=True)
+
+    def command(name, text):
+        c = sub.add_parser(name, help=text)
+        c.add_argument('--workers', type=int, default=16)
+        c.add_argument('--cpu', action='store_true')
+        return c
+
+    def copying(c):
+        c.add_argument('--top', type=float, default=.6, help="share of the route's own matches to copy, best first")
+        c.add_argument('--epochs', type=int, default=20)
+        c.add_argument('--batch', type=int, default=4096)
+        c.add_argument('--lr', type=float, default=2e-3)
+        c.add_argument('--gamma', type=float, default=.993, help='per decision (1/6 s): looks about 24 s ahead')
+
+    d = command('demos', 'record matches with the route answering every frame')
+    d.add_argument('--matches', type=int, default=300)
+    d.add_argument('--perturb', type=float, default=0., help='knocks off the route per second')
+    d.add_argument('--mix', type=float, default=0., help='share of each match the learned driver drives')
+    d.add_argument('--policy', default='', help='the driver for --mix (default: the saved one)')
+    copying(command('bc', 'copy the demonstrations'))
+    g = command('dagger', 'correction rounds: the driver drives, the route answers, retrain')
+    copying(g)
+    g.add_argument('--rounds', type=int, default=6)
+    g.add_argument('--matches', type=int, default=150)
+    g.add_argument('--mix', type=float, default=.6, help='share of each match the driver drives')
+    e = command('eval', 'greedy play on unseen tracks')
+    e.add_argument('--seeds', choices=['held-out', 'check'], default='held-out')
+    e.add_argument('--policy', default='')
+    r = command('ppo', 'learn by playing')
+    r.add_argument('--rounds', type=int, default=200)
+    r.add_argument('--matches', type=int, default=64, help='exploring matches a round')
+    r.add_argument('--eval-every', type=int, default=5)
+    r.add_argument('--value-rounds', type=int, default=3, help='first rounds train the value head only')
+    r.add_argument('--start', default='', help='weights to start from (default: runs/driver/best.pt)')
+    r.add_argument('--top', type=float, default=.6)
+    r.add_argument('--lr', type=float, default=2.5e-4)
+    r.add_argument('--gamma', type=float, default=.993, help='per decision (1/6 s): looks about 24 s ahead')
+    r.add_argument('--lam', type=float, default=.97)
+    r.add_argument('--clip', type=float, default=.15)
+    r.add_argument('--epochs', type=int, default=5)
+    r.add_argument('--target-kl', type=float, default=.02, help='how far one round may move the driver')
+    r.add_argument('--minibatch', type=int, default=4096)
+    r.add_argument('--vf-coef', type=float, default=.5)
+    r.add_argument('--ent-coef', type=float, default=.001)
+    r.add_argument('--bc-coef', type=float, default=.1, help='pull toward the demonstrations at the start')
+    r.add_argument('--bc-fade', type=float, default=.98, help='and what is left of it after each round')
+    r.add_argument('--seed', type=int, default=1)
+    r.add_argument('--restart', action='store_true')
+    command('report', 'what has been trained so far')
+    args = p.parse_args(argv)
+    RUN.mkdir(parents=True, exist_ok=True)
+    return {'demos': demos, 'bc': bc, 'dagger': dagger, 'eval': evaluate, 'ppo': ppo, 'report': report}[args.command](args)
+
+
+if __name__ == '__main__':
+    code = main()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    # PyTorch's CUDA teardown segfaults on this Python after everything is saved (exit 139); skip it.
+    os._exit(code or 0)

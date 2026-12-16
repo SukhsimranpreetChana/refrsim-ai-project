@@ -71,7 +71,9 @@ def brain_weights():
 
 
 def focus_params():
-    return json.loads(FOCUS.read_text(encoding='utf-8'))['params']
+    """The route's settings. Live batches may play the learned driver instead (learned_driver); this trains on the route."""
+    params = json.loads(FOCUS.read_text(encoding='utf-8'))['params']
+    return {name: value for name, value in params.items() if name != 'learned_driver'}
 
 
 def use_base(base, extra=None):

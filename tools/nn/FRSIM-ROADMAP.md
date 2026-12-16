@@ -146,6 +146,11 @@ Where it starts, live mode, 24 seeds:
 - [ ] Re-tune the pile thresholds (`pile_min_fuel`, `pile_margin`, the End Game refill picks) for the world model's full counts, then let a policy trained in the simulator choose piles, passes and laps on it. The route learner now searches these.
 - [ ] Confirm `pile_seek` live (on in the focus model from 2026-12-14: +16 ±8 on 80 simulator tracks, shift 2 +30).
 - [ ] Concentrate passes where the lit-shift lap goes: the expert's land along one wall and corner, and its lap clears about 10 FUEL a second against our 4.5. `dark_pass` alone stocks the zone but empties the hopper (level overall).
+- [x] A driver that plays without the route (`frsim-driver`, 2026-12-15): copied from the route with correction rounds, 715 against its 742 on 40 held-out tracks.
+- [x] PPO on the driver (`frsim-driver.py ppo`): after 25 rounds 812 against the route's 743 on 80 unseen tracks (+69 ±8).
+- [ ] A live batch with `learned_driver` on (it is, in the focus model). Keep PPO running.
+- [ ] Train the driver against opponents and from varied starts and FUEL layouts, for competitive play.
+- [x] AUTO and transition cycles on the world model (`auto_cycles`, 2026-12-15): -15 to -30 on 40 held-out tracks. The shooter idles about 12 s of AUTO and the transition, but the FUEL in front of our HUB is too thin to fill a hopper quickly. Next: get the second AUTO trip home before the post-AUTO gap with a part load, so the transition has room for a third trip to the middle of the field.
 - [ ] Confirm `pose_bridge_s` (1.0, in the focus model since 2026-12-14) live: the controller drives through position dropouts on a dead-reckoned position instead of stopping (simulator +5 ±14, AUTO +9, failed openings 32% -> 14%). Check the bridged frames in the logs (`bridged` in each proposal) and whether the robot hits anything while bridging.
 - [ ] Judge `opening_cut_s` live (3.5 s): it rescues the 14 in 80 openings where the hopper never reads full (+23 AUTO there), but the simulator gives the gain back in the transition (-11 ±13 on 120 tracks).
 - [ ] `edge_lead_s`, `edge_grace_s` and `delay_comp_max_s` change nothing in the simulator, so only live play can tune them.

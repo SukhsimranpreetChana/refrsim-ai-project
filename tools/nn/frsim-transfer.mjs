@@ -14,6 +14,7 @@ import { DEFAULT_HEADING_BUDGET, DrivePlanner, FRSIM_HEADING_TURN_RATE } from '.
 import { ExpertCycles, expertPose, loadExpertRoute } from './frsim-expert-cycles.mjs';
 import { AdaptiveCycles } from './frsim-adaptive-cycles.mjs';
 import { OptionPolicy, ROUTE_OBS_DIM, ROUTE_OPTIONS } from './frsim-option-policy.mjs';
+import { DemoRecorder, DriverPolicy, RouteThroughDriver } from './frsim-driver.mjs';
 import { loadParams } from './frsim-params.mjs';
 import { FRSIM_4414, frsim4414 } from './frsim-4414-model.mjs';
 import { detectChance, LiveFlaws, liveFlawSettings } from './frsim-live-flaws.mjs';
@@ -100,6 +101,11 @@ async function main() {
     // A PPO-trained policy over the seeing AI's behaviours (frsim-ppo.py); --explore samples its choices and
     // --rollout writes them, with the score at each, for the learner.
     'option-policy': { type: 'string' },
+    // The learned driver (frsim-driver.py) plays in place of the route; --record-demo records the route for it to copy.
+    'driver-policy': { type: 'string' },
+    'record-demo': { type: 'string' },
+    'demo-perturb': { type: 'string' },
+    'demo-mix': { type: 'string' },
     explore: { type: 'boolean' },
     rollout: { type: 'string' },
     'expert-route': { type: 'string' },
@@ -206,9 +212,18 @@ async function main() {
   const optionPolicy = args['option-policy'] === undefined ? null : new OptionPolicy(
     JSON.parse(readFileSync(args['option-policy'], 'utf8')), { explore: Boolean(args.explore), random: mulberry32(seed * 7919 + 17),
       ...(expert ? { options: ROUTE_OPTIONS, obsDim: ROUTE_OBS_DIM } : {}) });
+  if ((args['driver-policy'] !== undefined || args['record-demo'] !== undefined) && !expert) {
+    throw new Error('--driver-policy and --record-demo run inside the --expert-cycles controller');
+  }
+  const driverPolicy = args['driver-policy'] === undefined ? null
+    : args['driver-policy'] === 'route' ? new RouteThroughDriver() : new DriverPolicy(
+    JSON.parse(readFileSync(args['driver-policy'], 'utf8')), { explore: Boolean(args.explore), random: mulberry32(seed * 7919 + 29) });
+  const demo = args['record-demo'] === undefined ? null : new DemoRecorder(
+    { perturb: Number(args['demo-perturb'] ?? 0), mix: Number(args['demo-mix'] ?? 0), random: mulberry32(seed * 6151 + 3) });
+  let driverSeen = 0, demoSeen = 0;
   const planner = adaptive ? new AdaptiveCycles(ROBOTS['4414'].drive.maxSpeed,
       { teacher: metadata.transfer?.replay_teacher, weights: brain.weights ?? brain, policy: optionPolicy })
-    : expert ? new ExpertCycles({ speed: ROBOTS['4414'].drive.maxSpeed, route, params, policy: optionPolicy }) : args.drive === 'legacy' ? null : new DrivePlanner({
+    : expert ? new ExpertCycles({ speed: ROBOTS['4414'].drive.maxSpeed, route, params, policy: optionPolicy, driver: driverPolicy, demo }) : args.drive === 'legacy' ? null : new DrivePlanner({
     analog: args.drive === 'analog', solo, feed, headingBudget,
   });
   // pose_bridge_s: the live controller's dead reckoning through position dropouts (frsim-live-policy.mjs).
@@ -347,6 +362,17 @@ async function main() {
         if (flaws?.frame(match, state, current, robot.stored.length / robot.cfg.storage.capacity,
           { bridge: Boolean(bridge) })) return;
         const decision = decide(state, policy, planner, bridge);
+        // What the simulator knows at each learned decision, for the trainer's reward (never shown to the driver).
+        const sim = () => ({ fuel: personalFuel, intaked: robot.stats.intaked, passes: robot.stats.passes,
+          x: +robot.pos.x.toFixed(3), z: +robot.pos.z.toFixed(3) });
+        if (driverPolicy && driverPolicy.steps.length > driverSeen) {
+          driverPolicy.steps.at(-1).sim = sim();
+          driverSeen = driverPolicy.steps.length;
+        }
+        if (demo && demo.decisions.length > demoSeen) {
+          demo.decisions.at(-1).sim = sim();
+          demoSeen = demo.decisions.length;
+        }
         if (decision.no_pose) {
           flaws.idle(match.t);
           return;
@@ -447,8 +473,13 @@ async function main() {
   });
   if (process.env.FRSIM_SHOTS && shotLog.length) appendFileSync(process.env.FRSIM_SHOTS, shotLog.map(s => JSON.stringify({ seed, ...s })).join('\n') + '\n');
   if (args.out) await writeFile(args.out, Buffer.concat(rows));
+  if (demo) {
+    await writeFile(args['record-demo'], JSON.stringify({ seed, final: personalFuel, by_phase: robotFuel,
+      turns: demo.turns, decisions: demo.decisions }));
+  }
   if (args.rollout) {
-    await writeFile(args.rollout, JSON.stringify({ seed, final: personalFuel, steps: optionPolicy?.steps ?? [] }));
+    await writeFile(args.rollout, JSON.stringify({ seed, final: personalFuel, by_phase: robotFuel,
+      steps: driverPolicy?.steps ?? optionPolicy?.steps ?? [] }));
   }
   if (args.benchmark) {
     console.log(JSON.stringify({ seed, start: args.start, pose, drive: args.drive, hopper_occlusion: Boolean(args['hopper-occlusion']), shooter: args.shooter,

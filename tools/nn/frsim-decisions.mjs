@@ -20,7 +20,7 @@
 //                the field (50-75 FUEL each) and its wall sweeps through its own stockpile are
 //                hard to beat, so it keeps those. AUTO, the transition and dark shifts stay on it.
 // All are off by default, so the champion is unchanged until a challenger proves them live.
-import { BLUE, HALF_L, HALF_W } from '../../js/constants.js';
+import { BLUE, BUMP, HALF_L, HALF_W } from '../../js/constants.js';
 import { Field } from '../../js/field.js';
 import { underTrench } from '../../js/nav.js';
 import { fieldNavigation } from './frsim-controls.mjs';
@@ -614,6 +614,239 @@ export class DarkHarvest {
   }
 }
 
+// auto_cycles: from the second AUTO trip to the end of the transition. Every FUEL our HUB scores comes back out
+// 1-4 m past it, so by 13 s about 140 FUEL lie within 3 m in front of our HUB. The route's second trip goes on to the
+// middle of the field, comes home after AUTO with 60-115 aboard and shoots it in the transition, with no time left
+// for another trip: in the simulator the robot spends 8 s of AUTO and the transition outside the zone loaded and 3 s
+// at home empty, and shoots for 13 of the 28 s it could. Here each trip sweeps the densest piles in front of our HUB
+// (FUEL world model), comes home once its load is all it can still shoot before cycles_until_s (or cycles_load), shoots
+// it, and goes again while a trip can still score cycles_min_fuel.
+const CYCLE_GAP = [20, 23];              // robots are disabled between AUTO and the transition (TIMING.autoGap)
+const CYCLE_HOPPER = 110;                // the hopper reading's 1.0, live
+const TRENCH_LOAD = 58;                  // past its retracted 58, 4414's hopper extends and no longer fits the TRENCH
+const CYCLE_LEAD_M = .8;                 // a sweep is driven into from this far behind its start, already facing along it
+// The transition's last FUEL still scores for about 2 s after the HUB goes dark, so the cycles run into shift 1.
+const cyclePhases = new Set(['auto', 'transition', 'shift1']);
+const STRUCTURE_HALF_X = BUMP.depth / 2 + .40;
+const STRUCTURE_HALF_Z = HUB_HALF + BUMP.width + .10;
+
+/** Seconds of shooting between from and until, leaving out the post-AUTO gap. */
+export function fireSeconds(from, until) {
+  const span = Math.max(0, until - from);
+  const gap = Math.max(0, Math.min(until, CYCLE_GAP[1]) - Math.max(from, CYCLE_GAP[0]));
+  return Math.max(0, span - gap);
+}
+
+/** Match time after `seconds` of driving from t: no driving happens in the post-AUTO gap. */
+export function arrivalTime(t, seconds) {
+  if (t >= CYCLE_GAP[1] || t + seconds <= CYCLE_GAP[0]) return t + seconds;
+  if (t < CYCLE_GAP[0]) return t + seconds + (CYCLE_GAP[1] - CYCLE_GAP[0]);
+  return CYCLE_GAP[1] + seconds;
+}
+
+export class AutoCycles {
+  constructor(params, speed) {
+    this.params = params;
+    this.speed = speed;
+    this.state = null;
+    this.task = null;
+    this.moved = null;
+    this.swept = [];
+    this.load = 0;
+    this.counts = { trips: 0, sweeps: 0, volleys: 0, frames: 0, stalls: 0, holds: 0 };
+  }
+
+  release() {
+    this.state = null;
+    this.task = null;
+    return null;
+  }
+
+  /**
+   * The load: what was aboard when the trip began plus what the world model saw the intake take since. The hopper
+   * reading jumps to full for a frame at a time (live and in live mode), so it only sets the starting load.
+   */
+  tripLoad(world) {
+    return this.load0 + world.counts.intaken - this.intaken0;
+  }
+
+  update(robot, input, t, world, route = null) {
+    const p = this.params;
+    if (!p.auto_cycles || !world || !Number.isFinite(t) || !cyclePhases.has(input.phase)
+        || t < p.cycles_from_s || t >= p.cycles_until_s) return this.release();
+    const { x, z } = robot.pos;
+    if (!Number.isFinite(x) || !Number.isFinite(z)) return null;
+    const fill = input.bounded_fill ?? input.observed_hopper_fill ?? input.hopper_fill;
+    const reading = Number.isFinite(fill) ? fill * CYCLE_HOPPER : null;
+    const inside = input.inside_blue_zone === true && x < line - .55;
+    if (!this.state) {
+      // The route's opening and first volley are hard to beat: take over once it sets off on its second trip.
+      const target = route?.solo_plan?.target;
+      if (!(target != null && target.x > line + .10) && x < line + .30) return null;
+      if (!this.startTrip(robot, world, reading, t, input.capture_s)) return null;
+    }
+    this.counts.frames++;
+    if (this.state === 'trip') return this.trip(robot, input, t, world, reading);
+    if (this.state === 'return') {
+      if (inside) {
+        this.state = 'volley';
+        this.volley = { load: this.tripLoad(world, reading), from: t, emptySince: null };
+        this.counts.volleys++;
+        return this.shoot(robot, input, t, world, reading);
+      }
+      return this.goHome(robot, input, world, reading);
+    }
+    return this.shoot(robot, input, t, world, reading);
+  }
+
+  startTrip(robot, world, reading, t, now) {
+    this.load0 = clamp(reading ?? 0, 0, 60);
+    this.intaken0 = world.counts.intaken;
+    this.task = this.chooseSweep(robot, world, t, this.load0, now);
+    if (!this.task || this.task.gain < this.params.cycles_min_fuel) {
+      this.task = null;
+      return false;
+    }
+    this.state = 'trip';
+    this.counts.trips++;
+    this.counts.sweeps++;
+    return true;
+  }
+
+  /** What could still be shot if the robot set off home now. */
+  shootable(robot, t, nav) {
+    const spot = homeSpot(robot);
+    const eta = nav.distance(robot.pos.x, robot.pos.z, spot.x, spot.z) / (.75 * this.speed) + TRIP_CROSSING_S;
+    const arrive = arrivalTime(t, Number.isFinite(eta) ? eta : 3);
+    return this.params.cycles_shot_rate * fireSeconds(arrive, this.params.cycles_until_s);
+  }
+
+  trip(robot, input, t, world, reading) {
+    const p = this.params;
+    const load = this.tripLoad(world, reading);
+    const nav = fieldNavigation(input.trench_open !== false && load < TRENCH_LOAD);
+    const now = input.capture_s;
+    const enough = load >= Math.min(p.cycles_load, this.shootable(robot, t, fieldNavigation(false)) - 2);
+    if (enough) return this.turnHome(robot, input, world, reading);
+    let task = this.task;
+    if (task && this.finished(task, robot, now)) {
+      this.swept.push({ x: task.centre.x, z: task.centre.z, at: t });
+      task = this.task = this.chooseSweep(robot, world, t, load, now);
+      if (!task || task.gain < p.cycles_min_fuel / 2) return this.turnHome(robot, input, world, reading);
+      this.counts.sweeps++;
+    }
+    if (task.phase === 'approach' && distance(robot.pos, task.lead) < .35) task.phase = 'rake';
+    const target = task.phase === 'approach' ? task.lead : task.end;
+    const speed = task.phase === 'approach' ? .92 * this.speed : p.cycles_rake_speed;
+    const drive = steer(robot, target, speed, input, nav);
+    // Facing along the sweep from the start of the approach: a swerve robot turns on the way, not in the pile,
+    // where the live lag made it overshoot by 30-50 degrees and miss most of what it drove through.
+    const yaw = Math.atan2(-task.direction[1], task.direction[0]);
+    return { kind: 'auto_cycle_trip', target, cycle_phase: task.phase, pile_fuel: task.fuel, load: Math.round(load),
+      command: { ...idle, ...drive, omega: face(robot, input, yaw), intake: true } };
+  }
+
+  turnHome(robot, input, world, reading) {
+    this.state = 'return';
+    this.task = null;
+    return this.goHome(robot, input, world, reading);
+  }
+
+  goHome(robot, input, world, reading) {
+    const load = this.tripLoad(world, reading);
+    const nav = fieldNavigation(input.trench_open !== false && load < TRENCH_LOAD);
+    const spot = homeSpot(robot);
+    return { kind: 'auto_cycle_return', target: spot, load: Math.round(load),
+      command: { ...idle, ...steer(robot, spot, .92 * this.speed, input, nav),
+        omega: face(robot, input, Math.PI), intake: true, shoot: true } };
+  }
+
+  /** Shoot the load; set off again as soon as it is out, if a trip can still score. */
+  shoot(robot, input, t, world, reading) {
+    const p = this.params;
+    const volley = this.volley;
+    const fired = fireSeconds(volley.from, t);
+    const empty = Number.isFinite(reading) && reading < 6 && input.high_hopper_fuel !== true;
+    volley.emptySince = empty ? volley.emptySince ?? t : null;
+    const done = fired >= volley.load / p.cycles_shot_rate + .3
+      || (fired >= 1.0 && volley.emptySince != null && fireSeconds(volley.emptySince, t) >= .5);
+    if (done && this.state === 'volley') {
+      if (this.startTrip(robot, world, reading, t, input.capture_s)) return this.trip(robot, input, t, world, reading);
+      this.state = 'hold';
+      this.counts.holds++;
+    }
+    return { kind: 'auto_cycle_volley', target: robot.pos, load: Math.round(volley.load),
+      command: { ...idle, shoot: true, intake: true } };
+  }
+
+  /** A sweep is over once the robot is through it, out of time, or not moving. */
+  finished(task, robot, now) {
+    if (now > task.until) return true;
+    if (task.phase === 'rake') {
+      const [ux, uz] = task.direction;
+      if ((robot.pos.x - task.end.x) * ux + (robot.pos.z - task.end.z) * uz >= -.12) return true;
+    }
+    const moved = this.moved;
+    if (!moved || distance(moved, robot.pos) > .20) {
+      this.moved = { x: robot.pos.x, z: robot.pos.z, at: now };
+    } else if (now - moved.at > 1.0) {
+      this.moved = null;
+      this.counts.stalls++;
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Straight sweeps of cycles_sweep_m through the densest 0.5 m squares in front of our HUB, in 8 directions. Each is
+   * worth the FUEL it can add to the load that can still be shot after driving there, through it and home, per
+   * second of that.
+   */
+  chooseSweep(robot, world, t, load, now) {
+    const p = this.params;
+    const minX = hub.x + STRUCTURE_HALF_X, maxX = p.cycles_max_x, edgeZ = HALF_W - .45;
+    const reach = fieldNavigation(load < TRENCH_LOAD), back = fieldNavigation(false);
+    const centres = [...world.blocks(.5)].filter(([key, amount]) => {
+      if (amount < 1) return false;
+      const [i, j] = key.split(',').map(Number);
+      const cx = -HALF_L + (i + .5) * .5, cz = -HALF_W + (j + .5) * .5;
+      return cx >= minX && cx <= maxX && Math.abs(cz) <= edgeZ;
+    }).sort((a, b) => b[1] - a[1]).slice(0, 14);
+    const length = p.cycles_sweep_m, room = p.cycles_load - load;
+    const recent = t - 4;
+    let best = null;
+    for (const [key] of centres) {
+      const [i, j] = key.split(',').map(Number);
+      const centre = { x: -HALF_L + (i + .5) * .5, z: -HALF_W + (j + .5) * .5 };
+      for (let k = 0; k < 8; k++) {
+        const angle = k * Math.PI / 4, ux = Math.cos(angle), uz = Math.sin(angle);
+        const start = { x: centre.x - ux * length / 2, z: centre.z - uz * length / 2 };
+        const end = { x: centre.x + ux * length / 2, z: centre.z + uz * length / 2 };
+        const lead = { x: start.x - ux * CYCLE_LEAD_M, z: start.z - uz * CYCLE_LEAD_M };
+        if ([start, end].some(q => Math.abs(q.z) > edgeZ || q.x < minX - .2 || q.x > maxX + .6)) continue;
+        if (Math.abs(lead.z) > HALF_W - .40) continue;
+        if ([lead, start, centre, end].some(q => Math.abs(q.x - hub.x) < STRUCTURE_HALF_X && Math.abs(q.z) < STRUCTURE_HALF_Z)) continue;
+        const fuel = world.alongLine(start, end, .38);
+        const turn = Math.abs(angleError(Math.atan2(-uz, ux), robot.yaw ?? 0)) / 2.5;
+        const out = Math.max(reach.distance(robot.pos.x, robot.pos.z, lead.x, lead.z) / (.8 * this.speed), turn) + .3;
+        const spot = homeSpot({ pos: end });
+        const home = back.distance(end.x, end.z, spot.x, spot.z) / (.75 * this.speed) + TRIP_CROSSING_S;
+        if (!Number.isFinite(out) || !Number.isFinite(home)) continue;
+        const rake = length / p.cycles_rake_speed;
+        const shootable = p.cycles_shot_rate * fireSeconds(arrivalTime(t, out + rake + home), p.cycles_until_s);
+        const gain = Math.max(0, Math.min(.8 * fuel, room, shootable - load));
+        const again = this.swept.some(spot => spot.at > recent && distance(spot, centre) < .7);
+        const value = (again ? .35 : 1) * gain / (out + rake + home);
+        if (!best || value > best.value) {
+          best = { value, gain: Math.round(gain), fuel: Math.round(fuel), centre, lead, start, end, phase: 'approach',
+            direction: [ux, uz], until: now + out * 1.6 + rake + 1.5 };
+        }
+      }
+    }
+    return best;
+  }
+}
+
 export class FieldDecisions {
   constructor(params, speed) {
     this.params = params;
@@ -626,11 +859,12 @@ export class FieldDecisions {
     this.play = params.field_play || params.play_endgame ? new FieldPlay(params, speed) : null;
     this.homing = null;
     this.harvest = params.dark_harvest ? new DarkHarvest(params, speed) : null;
+    this.cycles = params.auto_cycles ? new AutoCycles(params, speed) : null;
   }
 
   enabled() {
     const p = this.params;
-    return p.zone_sweep || p.full_return || p.field_play || p.play_endgame || p.home_by_light || p.dark_harvest;
+    return p.zone_sweep || p.full_return || p.field_play || p.play_endgame || p.home_by_light || p.dark_harvest || p.auto_cycles;
   }
 
   /**
@@ -641,7 +875,8 @@ export class FieldDecisions {
     // The bounded reading cannot jump to full as the robot drives into a pile.
     const fill = input.bounded_fill ?? input.observed_hopper_fill ?? input.hopper_fill;
     const left = litSecondsLeft(input);
-    return this.lightReturn(robot, input, timeline?.t)
+    return this.cycles?.update(robot, input, timeline?.t, timeline?.world ?? null, route)
+      ?? this.lightReturn(robot, input, timeline?.t)
       ?? this.harvest?.update(robot, input, fuel, timeline?.t, timeline?.world ?? null)
       ?? this.play?.update(robot, input, fuel, left, route, timeline)
       ?? this.fullReturn(robot, input, fill, left, route, timeline?.t)
