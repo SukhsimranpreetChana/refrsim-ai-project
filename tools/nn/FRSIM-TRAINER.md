@@ -1434,7 +1434,65 @@ Two runs of 24 rounds from the same driver (round 60), 11 matches of 1,056-1,333
 | **Without lessons** | **887** (+145 ±11 on the route, better on 40 of 40) | **794** | 1,002 |
 | With lessons (0.05) | 812 | 765 | 907 |
 
-With them it picked up less (994 FUEL a match against 1,060) and its worst match was 440. Single moves from another player's line do not fit the line the driver is on. The replays stay in use as places to start practice from, where it finds its own way on. `--lesson-coef` is 0 by default.
+(These lessons were backwards: see the next section for the fair test.) With them it picked up less (994 FUEL a match against 1,060) and its worst match was 440. Single moves from another player's line do not fit the line the driver is on. The replays stay in use as places to start practice from, where it finds its own way on. `--lesson-coef` is 0 by default.
+
+### The simulator's intake and heading were wrong, and the lessons were backwards (2026-12-16)
+
+**Not what it sees.** Round 84 with perfect information, 40 held-out tracks (882.8 as it is): the true FUEL map 857, the true hopper 879, both 857. It has learned to play with its own map.
+
+**From the same spot.** Started from 11 players' own moments (1,056-1,333 points), round 84 picked up far less than they did from there: 173 FUEL against 273 in shift 2, 158 against 279 in shift 4, 150 against 265 in End Game.
+
+**`--driver-policy player:LESSONS.json`** drives our robot along a player's recorded path from that player's moment, so it measures the simulator and not the driver. It showed two mistakes:
+
+1. **The replays count 4414's shooter end as its front**, this game its intake end: in 18 replays all of the 26,000 pickups were behind the robot. The lessons of 2026-12-16 therefore taught the driver to turn its intake *away* from the FUEL, and replay moments started it facing the wrong way. Both are turned round now.
+2. **The simulator's intake was too weak.** FRSim takes any FUEL whose centre is in a box reaching 0.71 m ahead of the robot's centre, 0.52 m to either side and 0.21 m up, one a tick (99% of 7,677 pickups in 5 replays, ours the same as the players'). This game's has to touch it with a 30 in roller. The benchmark's 4414 now has FRSim's box (`FRSIM_INTAKE`).
+
+| Along the players' own paths | FUEL in the first 8 s | Shift 2 points | Shift 4 points |
+|---|---|---|---|
+| The players | 87-92 | 305 | 314 |
+| Roller intake | 48 | | |
+| FRSim's box | 69 | | |
+| FRSim's box, no live lag | 78 | 310 | 303 |
+
+Along our own live match's path it takes 135 FUEL a period where the live robot took 151 (97 with the roller).
+
+**The live heading.** With the right intake the route scored 896, about 150 more than live, so the weak intake had hidden another error. Lined up with their replays, live matches know the position to 0.12 m, but half their headings are estimated from the turns sent, and 15-22% of all headings are off by over 20 degrees, for about a second at a time and up to 8 s. The simulator added a small new error every frame. `live_heading` (frsim-live-flaws.mjs) plays back the errors of three live matches frame by frame (`frsim-live-heading.json`).
+
+| 40 held-out tracks | Roller intake | FRSim's intake | ...and live headings | Live |
+|---|---|---|---|---|
+| The route | 742 | 896 | 835 | 719 (79 matches), 737 (the last 8) |
+| Round 84 | 887 | 924 | 902 | not played |
+
+What is left of the route's gap is even over the periods (about 12%). The robot's answer to its sticks (0.3-0.4 s late) and its rate of fire at every speed match live. The players fire 13 a second while they drive, our robot 11.
+
+Scores from before 2026-12-16 03:00 are from the old simulator and don't compare with later ones. New baselines on the 24 check seeds: round 84 scores 892 on our field and 878 on practice fields.
+
+**Lessons again, the right way round.** Two runs of 24 rounds from the same driver (round 114) in the corrected simulator:
+
+| Round 138, 40 held-out tracks | Our field | Practice FUEL and start | Best match |
+|---|---|---|---|
+| **Without lessons** | **936** | **919** | 1,039 |
+| With lessons (`--lesson-coef` 0.03) | 898 | 902 | 991 |
+
+So they stay off. The replays go on as places to start practice from.
+
+From the players' own moments, round 138 scores 283 in shift 2 (round 84: 258; the players 305), 266 in shift 4 (230; 314) and 192 in End Game (156; 270).
+
+**Without the turns at a pile.** They began when the driver only knew the route's path. By round 138 it found piles by itself, only a third of the turns paid, and they took 10% of its practice. Two runs of 24 rounds from round 138:
+
+| Round 162, 40 held-out tracks | Our field | Practice FUEL and start | Exploring, our field |
+|---|---|---|---|
+| With a turn about every 28 s | 948 | 947 | 814 |
+| **Without (`--seek` 0, the default now)** | **975**, worst 841, best 1,062 | **963** | 913 |
+
+**Round 204 averages over 1,000 in the corrected simulator** (40 held-out tracks, the route 835):
+
+| | Mean | Worst-best | Matches of 1,000 or more |
+|---|---|---|---|
+| Our field | **1,015 (±7)**, ahead of the route on 40 of 40 | 898-1,094 | 29 of 40 |
+| Practice FUEL and start | **1,005 (±8)** | 877-1,114 | 22 of 40 |
+
+By period: AUTO 108, transition 88, shift 1 28, shift 2 278, shift 3 9, shift 4 254, End Game 250. From the players' own moments: 303 in shift 2 (they 305), 255 in shift 4 (314), 207 in End Game (270). The corrected intake is worth about 20-40 of the points gained since round 84's 887; the rest is learned (round 84 scores 902 in the same simulator). The same simulator puts the route about 12% above its live scores, so expect less than 1,015 live. It has not played live yet.
 
 ## Before the first run
 

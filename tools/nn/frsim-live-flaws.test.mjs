@@ -93,3 +93,26 @@ test('with a pose bridge, a pose gap hides the position and leaves the decision 
   flaws.idle(63);
   assert.equal(flaws.due(63).vx, 0);
 });
+
+test('the live heading is off as it was in real matches: usually a little, sometimes a lot and for a while', () => {
+  const match = { t: 60, isAuto: false, phaseTime: 40 }, off = [];
+  for (let seed = 1; seed <= 12; seed++) {
+    const flaws = new LiveFlaws(liveFlawSettings('on'), seed);
+    for (let k = 0; k < 600; k++) {
+      const current = { capture_s: k / 6, phase: 'shift2', clock_s: 90, position_x_m: -6, hopper_fill: .5, yaw_rad: 1, true_yaw: 1 };
+      const state = { ...current };
+      flaws.frame(match, state, current, .5);
+      off.push(state.yaw_rad == null ? null : Math.abs(Math.atan2(Math.sin(state.yaw_rad - 1), Math.cos(state.yaw_rad - 1))));
+      assert.ok(['turn_estimate', 'rear_rail', 'violet_rear_rail', 'unknown'].includes(state.yaw_source));
+    }
+  }
+  const known = off.filter(v => v != null).sort((a, b) => a - b), share = known.filter(v => v > .35).length / known.length;
+  assert.ok(known[Math.floor(known.length / 2)] < .15, 'within 9 degrees half the time');
+  assert.ok(share > .1 && share < .3, `${(100 * share).toFixed(0)}% over 20 degrees`);
+  let long = 0;
+  for (let k = 3; k < off.length; k++) if (off[k] > .35 && off[k - 1] > .35 && off[k - 2] > .35 && off[k - 3] > .35) long++;
+  assert.ok(long > 100, 'often for over half a second at a time');
+  const calm = new LiveFlaws(liveFlawSettings('{"live_heading":0}'), 1), state = { capture_s: 0, phase: 'shift2', clock_s: 90, position_x_m: -6, hopper_fill: .5, yaw_rad: 1.1, true_yaw: 1 };
+  calm.frame(match, state, { ...state }, .5);
+  assert.equal(state.yaw_rad, 1.1, 'and it can be switched off');
+});

@@ -115,6 +115,7 @@ function fuelAction(before, after, robot, evidence) {
   if (state !== 0 || next !== 2) return;
   evidence.pickups++;
   const dx = before[1] / POSITION_SCALE - robot.pos.x, dz = before[3] / POSITION_SCALE - robot.pos.z;
+  evidence.spots?.push([dx, dz, before[2] / POSITION_SCALE, robot.yaw]);
   const distance = Math.hypot(dx, dz);
   if (distance < .24 || distance > 1.01 || before[2] > .35 * POSITION_SCALE) return;
   const direction = (dx * Math.cos(robot.yaw) - dz * Math.sin(robot.yaw)) / distance;
@@ -162,9 +163,11 @@ function applyDelta(frame, state, entry, evidence) {
   requireLayout(offset === frame.length, 'Unexpected bytes after replay FUEL deltas');
 }
 
-const noActions = () => ({ pickups: 0, launches: 0, forward: 0, reverse: 0 });
+const NO_ACTIONS = { pickups: 0, launches: 0, forward: 0, reverse: 0 };
 
-export function* snapshots({ buffer, header, roster, fuelCount, count, offset }, { step = null } = {}) {
+/** spots: also list where each FUEL lay, from the robot, when it was picked up ([dx, dz, height, yaw]). */
+export function* snapshots({ buffer, header, roster, fuelCount, count, offset }, { step = null, spots = false } = {}) {
+  const noActions = () => ({ ...NO_ACTIONS, ...(spots ? { spots: [] } : {}) });
   const dense = step != null;
   requireLayout(!dense || (roster.length === 1 && Number.isSafeInteger(step) && step > 0),
     'Replay delta sampling requires a solo replay and a positive frame step');

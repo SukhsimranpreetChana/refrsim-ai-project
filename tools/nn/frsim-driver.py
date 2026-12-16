@@ -19,8 +19,8 @@ own recent matches and from replays, such as an expert's with 300 FUEL waiting a
 counts at once (STOCK), not only when it is shot a minute later. Practice runs the physics at 48 steps a second
 (PRACTICE_HZ), which plays the same 65% faster; every check runs at the game's 120.
 
-Other players' matches are places to start practice from (moments), and can be lessons too (--lesson-coef, off: at .05 it
-scored 812 on unseen tracks where the same 24 rounds without them scored 887). From each moment of a replay the driver's own critic says what the
+Other players' matches are places to start practice from (moments), and can be lessons too (--lesson-coef, off: at .03 it
+scored 898 on unseen tracks where the same 24 rounds without them scored 936). From each moment of a replay the driver's own critic says what the
 driver would expect to score; only where the player did better is the driver drawn toward what the player did there, the
 more the better they did. Where it already plays better than them a replay teaches nothing, so as it improves the
 lessons switch themselves off. They are also weak beside its own play and fade.
@@ -528,7 +528,9 @@ def moments(args):
             qx, qy, qz, qw = words[3:7]
             size = math.hypot(qx, qy, qz, qw) or 1.
             qx, qy, qz, qw = (v / size for v in (qx, qy, qz, qw))
-            yaw = math.atan2(2 * (qw * qy + qx * qz), 1 - 2 * (qy * qy + qx * qx))
+            # The replays count 4414's shooter end as its front; this game, its intake end (frsim-lessons.mjs).
+            yaw = math.atan2(2 * (qw * qy + qx * qz), 1 - 2 * (qy * qy + qx * qx)) + math.pi
+            yaw = math.atan2(math.sin(yaw), math.cos(yaw))
             out.append({'t': round(at, 2), 'phase': phase, 'x': round(words[0] / 2000, 2), 'z': round(words[2] / 2000, 2),
                         'yaw': round(yaw, 2), 'hopper': int(words[13]),
                         'fuel': [[round(x, 2), round(z, 2)] for x, y, z in fuel if y < .12 and abs(x) < 8.3 and abs(z) < 4.1]})
@@ -807,9 +809,9 @@ def main(argv=None):
     r.add_argument('--start', default='', help='weights to start from (default: runs/driver/best.pt)')
     r.add_argument('--first-round', type=int, default=0, help='with --start: the round those weights had reached')
     r.add_argument('--practice', type=float, default=.5, help='share of the matches on practice fields')
-    r.add_argument('--seek', type=float, default=28, help='seconds between turns at a pile of its choosing (0: none)')
+    r.add_argument('--seek', type=float, default=0, help='seconds between turns at a pile of its choosing (0: none; 28 until round 138, when it found piles by itself and they cost more than they taught)')
     r.add_argument('--seek-coef', type=float, default=.08, help='how strongly a turn that paid is learned')
-    r.add_argument('--lesson-coef', type=float, default=0., help="how strongly players' better moments draw it (0: not at all; .05 cost 75 points)")
+    r.add_argument('--lesson-coef', type=float, default=0., help="how strongly players' better moments draw it (0: not at all; .03 cost 38 points)")
     r.add_argument('--lesson-fade', type=float, default=.99, help='what is left of that after each round')
     r.add_argument('--lesson-from', type=int, default=0, help='the round the fading starts from')
     r.add_argument('--shape-fade', type=float, default=.985, help='what is left of every reward but the points, per round')

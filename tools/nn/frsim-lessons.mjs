@@ -36,7 +36,9 @@ export function lessons(buffer, { mirror = false } = {}) {
     const dark = s.meta.hubs[own].active === false;
     intaked += s.evidence.pickups;
     if (dark) passes += s.evidence.launches;
-    const yaw = angleError(flip * (robot.yaw + (side < 0 ? Math.PI : 0)), 0);
+    // FRSim's replays count 4414's shooter end as its front: in 18 replays every one of 26,000 pickups was behind it.
+    // This game counts its intake end.
+    const yaw = angleError(flip * (robot.yaw + (side < 0 ? 0 : Math.PI)), 0);
     frames.push({ phase: s.meta.phase, t: s.meta.phase === 'auto' ? s.phaseTime : s.phaseTime + TIMING.auto + TIMING.autoGap,
       x: side * robot.pos.x, z: flip * side * robot.pos.z, vx: side * robot.vel.x, vz: flip * side * robot.vel.z, yaw,
       inside: robot.inAllianceZone(), hopper: robot.stored.length, score: s.meta.score[own].total, launched: s.evidence.launches,
@@ -64,6 +66,32 @@ export function lessons(buffer, { mirror = false } = {}) {
   if (!mirror) return { final, cut: false, steps };
   const opening = steps.filter(s => s.match_t < TIMING.auto);
   return { final: opening.at(-1)?.sim.fuel ?? 0, cut: true, steps: opening };
+}
+
+/**
+ * --driver-policy player:LESSONS.json: our robot drives a player's recorded path in the simulator, always free to fire.
+ * From one of that player's moments (--moment) it has their FUEL and their driving, so what it picks up and scores
+ * against what they did shows how far the simulator's robot matches FRSim's, whatever the driver has learned.
+ */
+export class PlayerPath {
+  constructor([{ steps }]) {
+    this.path = steps;
+    this.steps = [];
+  }
+
+  at(t) {
+    let k = this.path.findIndex(s => s.match_t >= t);
+    if (k < 0) k = this.path.length - 1;
+    return this.path[k];
+  }
+
+  choose(obs) {
+    const t = obs[8] * 163, x = obs[17] * 8.3, z = obs[18] * 4.1, yaw = Math.atan2(obs[19], obs[20]);
+    const goal = this.at(t + .40).sim, facing = this.at(t + .30).action[2];
+    const executed = { vx: (goal.x - x) / .40, vz: (goal.z - z) / .40, omega: 0, shoot: true };
+    const action = actionFor({ executed }, yaw, ROBOTS['4414'].drive.maxSpeed);
+    return { action: [action[0], action[1], facing, 1], logp: 0, value: 0 };
+  }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

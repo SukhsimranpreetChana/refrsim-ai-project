@@ -1066,7 +1066,8 @@ export class Robot {
     this.full = this.stallT > FULL_T;
     // the rollers hold about a row of FUEL across
     const row = Math.max(2, Math.floor(ic.width / (2 * R)));
-    if (running && !this.stalled && this.captured.length < row && this.stored.length < this.maxCapacity() * 2 + 10) {
+    if (ic.zone) this._takeFromZone(ic.zone, running, dt);
+    else if (running && !this.stalled && this.captured.length < row && this.stored.length < this.maxCapacity() * 2 + 10) {
       this.intakeTokens = Math.min(Math.max(4, 2 * ic.rate * dt), this.intakeTokens + ic.rate * dt);
       const rol = this._frontRoller();
       const touch = R + rol.r + rol.grip;
@@ -1108,6 +1109,36 @@ export class Robot {
         if (!this._startOuttake()) break;
       }
     } else this.outtakeTimer = 0;
+  }
+
+  // An intake that takes whatever FUEL is inside a box in front of it, nearest first, straight into the hopper
+  // (FRSim's rule: tools/nn/frsim-4414-model.mjs; no robot of this game has one). zone: how far ahead of the
+  // robot's center and to either side a FUEL's center can be, how high, and how many it takes a second.
+  _takeFromZone(zone, running, dt) {
+    if (!running) { this.intakeTokens = 0; return; }
+    this.intakeTokens = Math.min(Math.max(1, zone.rate * dt), (this.intakeTokens || 0) + zone.rate * dt);
+    while (this.intakeTokens >= 1 && this.stored.length < this.cfg.storage.capacity) {
+      let best = null, at = null, near = Infinity;
+      for (const b of this.fuel.balls) {
+        if (b.state !== 'field' || b.captor || b.inFlight && b.ignoring) continue;
+        const dx = b.pos.x - this.pos.x, dz = b.pos.z - this.pos.z;
+        if (Math.abs(dx) > 1 || Math.abs(dz) > 1 || b.pos.y - this.pos.y > zone.height) continue;
+        const l = this.worldToLocal3(b.pos);
+        if (l.x < 0 || l.x > zone.ahead || Math.abs(l.z) > zone.side || l.x >= near) continue;
+        near = l.x; best = b; at = l;
+      }
+      if (!best) return;
+      this.intakeTokens -= 1;
+      const hz = this.cfg.bay.hw - R - 0.01, z = clamp(at.z, -hz, hz), path = this._intakePath(z);
+      best.hubFresh = best.inFlight = best.ignoring = false;
+      best.launch = null;
+      this.fuel.toRobot(best, this);
+      this.stored.push(best);
+      this.stats.intaked++;
+      const e = this.hopper.add(best, new THREE.Vector3(path.entryX, path.entryY, z), new THREE.Vector3(-1.5, 0, 0));
+      e.push = this.intakePush;
+      e.pushT = 0.4;
+    }
   }
 
   // Grabbed FUEL that reached the hopper joins it; FUEL the intake lets go of is released.

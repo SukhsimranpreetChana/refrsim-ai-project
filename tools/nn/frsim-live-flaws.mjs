@@ -4,6 +4,7 @@
 // times refit to its replay every 10 s by matching the live pose to the true one (FRSim's clock slips
 // up to ~1 s against the capture clock within a match). `frsim-transfer.mjs --live` plays with them,
 // so the simulator's score can be held against FRSim's before anything is tried live.
+import { readFileSync } from 'node:fs';
 import { mulberry32 } from '../headless.mjs';
 import { viewBlocker } from './frsim-fuel-map.mjs';
 
@@ -56,7 +57,16 @@ export const LIVE_FLAWS = Object.freeze({
   hopper_missing: .01,
   // 1: FUEL detections as live vision makes them (detectChance); 0: the simulator's camera.
   live_vision: 1,
+  // 1: the heading as far off as it was in real live matches (HEADINGS below); 0: the simulator's small noise.
+  live_heading: 1,
 });
+
+// 1: the heading errors of real live matches, frame by frame. Live, half the headings are estimated from the turns sent.
+// The heading was off by a median 5.5 degrees but by over 20 in 15-22% of frames, for about a second at a time and up
+// to 8 s, so the robot drove through piles with its intake pointed aside. The simulator's own error is new every frame
+// and small, and the route scored 896 with it and FRSim's intake (frsim-4414-model.mjs), about 150 more than live.
+const HEADINGS = JSON.parse(readFileSync(new URL('./frsim-live-heading.json', import.meta.url), 'utf8')).matches;
+const HEADING_SOURCES = { t: 'turn_estimate', r: 'rear_rail', v: 'violet_rear_rail' };
 
 const IDLE = Object.freeze({ vx: 0, vz: 0, omega: 0, intake: false, shoot: false, outtake: false, pass: false });
 
@@ -78,6 +88,8 @@ export class LiveFlaws {
     this.pending = [];
     this.hud = [];
     this.gap = 0;
+    this.headings = HEADINGS[Math.floor(this.rnd() * HEADINGS.length)];
+    this.headingAt = Math.floor(this.rnd() * this.headings.length);
     this.counts = { late_start_frames: 0, pose_gap_frames: 0, hud_wait_frames: 0, false_high_frames: 0 };
   }
 
@@ -109,6 +121,11 @@ export class LiveFlaws {
     state.clock_age_s = Math.min(f.clock_age_s, f.hud_lag_s);
     if (state.hopper_fill == null && this.rnd() >= f.hopper_missing / .20) {
       state.hopper_fill = Math.max(0, Math.min(1, fill * (1 + .36 * (this.rnd() - .5)) + .08 * (this.rnd() - .5)));
+    }
+    if (f.live_heading && Number.isFinite(state.true_yaw)) {
+      const [off, source] = this.headings[this.headingAt++ % this.headings.length];
+      state.yaw_rad = off == null ? null : Math.atan2(Math.sin(state.true_yaw + off), Math.cos(state.true_yaw + off));
+      state.yaw_source = off == null ? 'unknown' : HEADING_SOURCES[source];
     }
     const x = current.position_x_m;
     const neutral = Math.abs(x) < 3.0;

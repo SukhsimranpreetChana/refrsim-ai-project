@@ -20,7 +20,15 @@
 // was let go 0.3 s or 3 s before, and the rate is up within a second. The simple flywheel is ready about
 // 0.35 s after the benchmark's one-frame-late command.
 
-export const FRSIM_4414 = { bps: 14, capacity: 115 };
+//
+// Its intake takes any FUEL whose centre is inside a box in front of it: up to 0.71 m ahead of the robot's centre, 0.52 m
+// to either side and 0.21 m high, at most one a tick (60 a second). In five replays (four players' and our own live
+// match, 7,677 pickups) 99% lay inside that box, and FUEL 0.1 m outside it was never taken. This game's own intake has to
+// touch a FUEL with a 30 in roller. Driven along the players' own paths from their own positions it took 48 FUEL in 8 s
+// where they took 92, so until 2026-12-16 the benchmark undervalued every pickup.
+
+export const FRSIM_INTAKE = { zone: { ahead: .71, side: .52, height: .21, rate: 60 } };
+export const FRSIM_4414 = { bps: 14, capacity: 115, intake: FRSIM_INTAKE };
 
 export function frsim4414(cfg, model = FRSIM_4414) {
   return { ...cfg, physical: undefined, storage: { ...cfg.storage, capacity: model.capacity },

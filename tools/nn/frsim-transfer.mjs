@@ -15,6 +15,7 @@ import { ExpertCycles, expertPose, loadExpertRoute } from './frsim-expert-cycles
 import { AdaptiveCycles } from './frsim-adaptive-cycles.mjs';
 import { OptionPolicy, ROUTE_OBS_DIM, ROUTE_OPTIONS } from './frsim-option-policy.mjs';
 import { DemoRecorder, DriverPolicy, RouteThroughDriver } from './frsim-driver.mjs';
+import { PlayerPath } from './frsim-lessons.mjs';
 import { practiceField, SeekTurns, startMoment, takeMoment } from './frsim-practice.mjs';
 import { stagedFuel } from './frsim-fuel-world.mjs';
 import { loadParams } from './frsim-params.mjs';
@@ -50,6 +51,7 @@ function observedState(game, rnd, occlusion, vision = null) {
     score_age_s: 0,
     position_x_m: x + noise(.10), position_z_m: z + noise(.10),
     yaw_rad: rnd() < .06 ? null : robot.yaw + noise(.25),
+    true_yaw: robot.yaw, // for the live flaws; taken out before the controller sees the frame
     omega_rad_s: rnd() < .12 ? null : robot.omega + noise(.20),
     velocity_mps: rnd() < .10 ? null : [robot.vel.x + noise(.22), robot.vel.z + noise(.22)],
     hopper_fill: rnd() < .20 ? null : Math.max(0, Math.min(1, fill * (1 + noise(.18)) + noise(.04))),
@@ -228,7 +230,8 @@ async function main() {
     throw new Error('--driver-policy and --record-demo run inside the --expert-cycles controller');
   }
   const driverPolicy = args['driver-policy'] === undefined ? null
-    : args['driver-policy'] === 'route' ? new RouteThroughDriver() : new DriverPolicy(
+    : args['driver-policy'] === 'route' ? new RouteThroughDriver()
+    : args['driver-policy'].startsWith('player:') ? new PlayerPath(JSON.parse(readFileSync(args['driver-policy'].slice(7), 'utf8'))) : new DriverPolicy(
     JSON.parse(readFileSync(args['driver-policy'], 'utf8')), { explore: Boolean(args.explore), random: mulberry32(seed * 7919 + 29) });
   const demo = args['record-demo'] === undefined ? null : new DemoRecorder(
     { perturb: Number(args['demo-perturb'] ?? 0), mix: Number(args['demo-mix'] ?? 0), random: mulberry32(seed * 6151 + 3) });
@@ -403,6 +406,7 @@ async function main() {
         pushed = false;
         if (flaws?.frame(match, state, current, robot.stored.length / robot.cfg.storage.capacity,
           { bridge: Boolean(bridge) })) return;
+        delete state.true_yaw;
         const decision = decide(state, policy, planner, bridge);
         // What the simulator knows at each learned decision, for the trainer's reward (never shown to the driver).
         const sim = () => ({ fuel: personalFuel, intaked: robot.stats.intaked, passes: robot.stats.passes,
@@ -424,7 +428,7 @@ async function main() {
         if (process.env.FRSIM_TRACE) {
           // Opt-in per-step trace for debugging a controller: FRSIM_TRACE=path/to/trace.jsonl
           const plan = controls.solo_plan;
-          appendFileSync(process.env.FRSIM_TRACE, JSON.stringify({ t: +state.capture_s.toFixed(2), phase: state.phase,
+          appendFileSync(process.env.FRSIM_TRACE, JSON.stringify({ t: +state.capture_s.toFixed(2), now: +match.t.toFixed(3), cmd: ['vx', 'vz', 'omega'].map(k => +(controls?.executed?.[k] ?? 0).toFixed(2)), phase: state.phase,
             clock: state.clock_s, lit: state.hub_lights.blue, x: +robot.pos.x.toFixed(2), z: +robot.pos.z.toFixed(2),
             cargo: robot.stored.length, fill: state.hopper_fill, fuel: personalFuel, reasons: controls.reasons.slice(0, 3),
             plan: plan && { kind: plan.kind, x: plan.target?.x && +plan.target.x.toFixed(2),
