@@ -4,7 +4,7 @@
 // once keeps working, and a driver trained only there learns the path instead of looking for FUEL. A practice field
 // (frsim-transfer.mjs --vary SEED) moves FUEL into piles at random places, starts the robot anywhere along the line
 // and changes how far and how wide the HUB rolls FUEL back out.
-import { BLUE, HALF_L, HALF_W } from '../../js/constants.js';
+import { BLUE, HALF_L, HALF_W, TIMING } from '../../js/constants.js';
 import { Field } from '../../js/field.js';
 import { NavGrid } from '../../js/nav.js';
 import { HEADINGS, SPEEDS } from './frsim-driver.mjs';
@@ -14,6 +14,7 @@ const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 const carpet = new NavGrid(.12);
 const robots = new NavGrid(.43);
 const PITCH = .156;
+const ROBOT_CLEAR = .68;
 const HUB_X = Math.abs(Field.hubCenter(BLUE).x);
 // Robot centres on the starting line: under a TRENCH (4414's usual start), beside a BUMP, in front of the HUB.
 const STARTS = [[-3.7415, -3.414], [-3.7415, 3.414], [-4.66, -1.524], [-4.66, 1.524], [-4.66, 0]];
@@ -26,7 +27,11 @@ export function practiceField(random, count, real = []) {
   const taken = new Set();
   const key = (x, z) => `${Math.round(x / PITCH)},${Math.round(z / PITCH)}`;
   const points = [];
+  const [sx, sz] = random() < .4 ? STARTS[0] : STARTS[Math.floor(STARTS.length * random())];
+  const start = [sx, sz + (Math.abs(sz) < 3 ? .3 * (random() - .5) : 0), .5 * (random() - .5)];
   const put = (x, z) => {
+    // Not under the robot either: a pile there wedged it for a whole match.
+    if (Math.hypot(x - start[0], z - start[1]) < ROBOT_CLEAR) return false;
     // Not on the BUMPs' slopes or under a TRENCH, either side.
     if (points.length >= count || taken.has(key(x, z)) || !carpet.free(x, z) || Math.abs(Math.abs(x) - HUB_X) < .75) return false;
     taken.add(key(x, z));
@@ -53,9 +58,41 @@ export function practiceField(random, count, real = []) {
     for (const [x, z] of spots) if (placed < size && put(Math.round((cx + x) / PITCH) * PITCH, Math.round((cz + z) / PITCH) * PITCH)) placed++;
     n++;
   }
-  const [x, z] = random() < .4 ? STARTS[0] : STARTS[Math.floor(STARTS.length * random())];
-  return { points, start: [x, z + (Math.abs(z) < 3 ? .3 * (random() - .5) : 0), .5 * (random() - .5)],
-    exitScale: .8 + .4 * random(), exitSpread: 30 * (random() - .3) };
+  return { points, start, exitScale: .8 + .4 * random(), exitSpread: 30 * (random() - .3) };
+}
+
+// Match time (AUTO 0-20 s, the pause to 23, the transition to 33...) against the game's TELEOP clock.
+const TELEOP_FROM = TIMING.auto + TIMING.autoGap;
+
+/** A moment of a match a later one can start from: where our robot and the FUEL are, and how much it holds. */
+export function takeMoment(game) {
+  const { robot, match, fuel } = game, round = v => +v.toFixed(2);
+  return { t: round(match.phaseTime + TELEOP_FROM), x: round(robot.pos.x), z: round(robot.pos.z), yaw: round(robot.yaw),
+    hopper: robot.stored.length, fuel: fuel.balls.filter(b => b.state === 'field' && b.pos.y < .3).map(b => [round(b.pos.x), round(b.pos.z)]) };
+}
+
+/**
+ * Start the match from a moment: one of ours (--moments), or of an expert's replay (frsim-driver.py moments). The robot
+ * is already at its pose with min(8, hopper) preloaded. Blue won AUTO, as our matches go, so it is dark in shift 1.
+ */
+export function startMoment(game, moment) {
+  const { robot, match, fuel } = game;
+  robot.intakeDeploy = 1;
+  const loose = fuel.balls.filter(b => b.state === 'field');
+  robot.loadFuel(loose.splice(0, Math.max(0, moment.hopper - robot.stored.length)));
+  // FUEL that was in the air or inside a HUB then comes to rest where our HUB returns it.
+  const carpetFuel = moment.fuel.filter(([x, z]) => Math.hypot(x - moment.x, z - moment.z) >= ROBOT_CLEAR);
+  loose.forEach((ball, k) => {
+    const [x, z] = carpetFuel[k] ?? [-1.2 + .16 * ((k * 7) % 10 - 5), .16 * ((k * 3) % 14 - 7)];
+    fuel._place(ball, clamp(x, -HALF_L + .08, HALF_L - .08), .077, clamp(z, -HALF_W + .08, HALF_W - .08));
+  });
+  match.phase = 'teleop';
+  match.phaseTime = moment.t - TELEOP_FROM;
+  match.t = moment.t + TIMING.preMatch;
+  match.firstInactive = 'blue';
+  match.score.blue.autoFuel = 100;
+  match.lastShift = match.shiftIndex();
+  match.prevActive = { blue: match.hubActive('blue'), red: match.hubActive('red') };
 }
 
 /**

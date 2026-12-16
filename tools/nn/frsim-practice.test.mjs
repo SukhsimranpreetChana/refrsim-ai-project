@@ -5,7 +5,7 @@ import { NavGrid } from '../../js/nav.js';
 import { mulberry32 } from '../headless.mjs';
 import { HEADINGS, SPEEDS } from './frsim-driver.mjs';
 import { FuelWorld, stagedFuel } from './frsim-fuel-world.mjs';
-import { practiceField, SeekTurns } from './frsim-practice.mjs';
+import { practiceField, SeekTurns, startMoment, takeMoment } from './frsim-practice.mjs';
 
 const rows = stagedFuel().slice(0, -48);
 
@@ -17,6 +17,7 @@ test('a practice field holds the same FUEL in other places, none inside a struct
     assert.ok(field.points.every(([x, z]) => Math.abs(x) < HALF_L && Math.abs(z) < HALF_W && carpet.free(x, z)));
     const cells = new Set(field.points.map(([x, z]) => `${x.toFixed(2)},${z.toFixed(2)}`));
     assert.equal(cells.size, field.points.length, 'no two FUEL in one place');
+    assert.ok(field.points.every(([x, z]) => Math.hypot(x - field.start[0], z - field.start[1]) > .6), 'none under the robot');
     starts.add(`${field.start[0]},${Math.sign(Math.round(field.start[1]))}`);
     spreads.push(field.points.filter(([x]) => Math.abs(x) > 1).length);
   }
@@ -43,4 +44,26 @@ test('a turn at a pile drives intake first to dense FUEL and then hands back', (
   const perMatch = rare.turns / 20;
   assert.ok(perMatch > 5 && perMatch < 14, `${perMatch} turns a match`);
   assert.ok(frames / rare.turns / 6 > 2 && frames / rare.turns / 6 < 5.2, 'each lasts 2-5 s');
+});
+
+test('a match can start from a saved moment, with its FUEL, hopper and clock, and end when told', async () => {
+  const { runGame } = await import('../headless.mjs');
+  const { ROBOTS } = await import('../../js/robotConfigs.js'), { frsim4414 } = await import('./frsim-4414-model.mjs');
+  ROBOTS['4414'] = frsim4414(ROBOTS['4414']); // the robot training plays, as FRSim's
+  const moment = { t: 57, x: -5.5, z: 1.5, yaw: 3.1, hopper: 60,
+    fuel: Array.from({ length: 430 }, (_, k) => [-7.9 + (k % 40) * .17, -3.6 + Math.floor(k / 40) * .5]) };
+  let first = null, later = null, again = null;
+  await runGame({ alliance: 'blue', robot: '4414', matchMode: 'practice', driver: 'external', auto: 'none', start: 'leftBump',
+    playerPose: { x: moment.x, z: moment.z, yaw: moment.yaw }, preload: 8 }, { seed: 1,
+    configure(game) { startMoment(game, moment); },
+    trace(game, step) {
+      if (step === 0) first = { t: game.match.phaseTime + 23, lit: game.match.hubActive('blue'), hopper: game.robot.stored.length };
+      if (step === 180) { later = { lit: game.match.hubActive('blue'), hopper: game.robot.stored.length }; again = takeMoment(game); }
+      if (step === 181) game.match._go('done');
+    } });
+  assert.ok(Math.abs(first.t - 57) < .05 && first.lit === false, 'a second before our HUB lights');
+  assert.equal(first.hopper, 60);
+  assert.ok(later.lit && later.hopper >= 58, 'it lights on time, and the load stays aboard');
+  assert.ok(again.fuel.length > 350 && Math.abs(again.t - 58.5) < .1, `and it can be saved again (${again.fuel.length} FUEL at ${again.t})`);
+  assert.ok(again.fuel.every(([x, z]) => Math.hypot(x - moment.x, z - moment.z) > .35), 'no FUEL under the robot');
 });

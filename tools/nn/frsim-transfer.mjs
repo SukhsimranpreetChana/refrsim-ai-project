@@ -15,7 +15,7 @@ import { ExpertCycles, expertPose, loadExpertRoute } from './frsim-expert-cycles
 import { AdaptiveCycles } from './frsim-adaptive-cycles.mjs';
 import { OptionPolicy, ROUTE_OBS_DIM, ROUTE_OPTIONS } from './frsim-option-policy.mjs';
 import { DemoRecorder, DriverPolicy, RouteThroughDriver } from './frsim-driver.mjs';
-import { practiceField, SeekTurns } from './frsim-practice.mjs';
+import { practiceField, SeekTurns, startMoment, takeMoment } from './frsim-practice.mjs';
 import { stagedFuel } from './frsim-fuel-world.mjs';
 import { loadParams } from './frsim-params.mjs';
 import { FRSIM_4414, frsim4414 } from './frsim-4414-model.mjs';
@@ -113,6 +113,11 @@ async function main() {
     vary: { type: 'string' },
     'vary-fuel': { type: 'boolean' },
     seek: { type: 'string' },
+    // --moments OUT writes a moment every 4 s from the transition on; --moment FILE#N starts from the Nth moment of
+    // one, and --until T ends the match at match time T (the rollout says it was cut, so the trainer looks past it).
+    moments: { type: 'string' },
+    moment: { type: 'string' },
+    until: { type: 'string' },
     explore: { type: 'boolean' },
     rollout: { type: 'string' },
     'expert-route': { type: 'string' },
@@ -266,12 +271,18 @@ async function main() {
     const [x, z, yaw] = practice.start;
     playerPose = { x, z, yaw };
   }
+  const [momentFile, momentIndex] = (args.moment ?? '').split('#');
+  const moment = momentFile ? JSON.parse(readFileSync(momentFile, 'utf8')).moments[Number(momentIndex)] : null;
+  if (moment) playerPose = { x: moment.x, z: moment.z, yaw: moment.yaw };
+  const until = args.until === undefined ? Infinity : Number(args.until);
+  const moments = [];
+  let cut = false;
   // Place the robot before it is loaded so physical preload FUEL stays in its hopper.
   const opponent = args.opponent ?? null;
   if (opponent && !['scorer', 'defense', 'hybrid'].includes(opponent)) throw new Error('--opponent is scorer, defense or hybrid');
   const result = await runGame({ alliance: BLUE, robot: '4414', matchMode: opponent ? '1v1' : 'practice',
     driver: args.benchmark ? 'external' : args.teacher, driverSkill: 'champs', auto: 'none',
-    start: args.start, playerPose,
+    start: args.start, playerPose, ...(moment ? { preload: Math.min(8, moment.hopper) } : {}),
     ...(opponent ? { opponent, oppRobot: args['opp-robot'], oppSkill: 'champs' } : {}) },
   {
     seed,
@@ -283,6 +294,10 @@ async function main() {
         game.fuel.hubExitSpread = Math.max(0, Math.min(90, hubExitSpread + practice.exitSpread)) * Math.PI / 180;
         const neutral = game.fuel.balls.filter(b => b.state === 'field' && Math.abs(b.pos.x) < 2);
         practice.points.forEach(([x, z], k) => { if (neutral[k]) game.fuel._place(neutral[k], x, neutral[k].pos.y, z); });
+        planner?.world?.restage(game.fuel.balls.filter(b => b.state === 'field').map(b => [b.pos.x, b.pos.z]));
+      }
+      if (moment) {
+        startMoment(game, moment);
         planner?.world?.restage(game.fuel.balls.filter(b => b.state === 'field').map(b => [b.pos.x, b.pos.z]));
       }
       if (args.benchmark && process.env.FRSIM_SHOTS) {
@@ -338,6 +353,12 @@ async function main() {
         const arrived = flaws.due(game.match.t);
         if (arrived) Object.assign(game.robot.cmd, arrived);
       }
+      if (args.moments && game.match.isTeleop && step % Math.round(4 / PHYSICS_DT) === 0 && game.match.phaseTime < TIMING.teleop - 4) moments.push(takeMoment(game));
+      if (game.match.isTeleop && game.match.phaseTime + TIMING.auto + TIMING.autoGap >= until) {
+        cut = true;
+        game.match._go('done');
+        return;
+      }
       if (step % interval || !(game.match.isAuto || game.match.isTeleop)) return;
       const current = observedState(game, rnd, args['hopper-occlusion'], liveFlaws?.live_vision ? detectChance : null);
       let state = delayedFrame && priorObservation?.phase === current.phase ? priorObservation : current;
@@ -385,6 +406,7 @@ async function main() {
         const decision = decide(state, policy, planner, bridge);
         // What the simulator knows at each learned decision, for the trainer's reward (never shown to the driver).
         const sim = () => ({ fuel: personalFuel, intaked: robot.stats.intaked, passes: robot.stats.passes,
+          hopper: robot.stored.length, home: game.fuel.balls.filter(b => b.state === 'field' && b.pos.x < blueLineX).length,
           x: +robot.pos.x.toFixed(3), z: +robot.pos.z.toFixed(3) });
         if (driverPolicy && driverPolicy.steps.length > driverSeen) {
           driverPolicy.steps.at(-1).sim = sim();
@@ -494,12 +516,13 @@ async function main() {
   });
   if (process.env.FRSIM_SHOTS && shotLog.length) appendFileSync(process.env.FRSIM_SHOTS, shotLog.map(s => JSON.stringify({ seed, ...s })).join('\n') + '\n');
   if (args.out) await writeFile(args.out, Buffer.concat(rows));
+  if (args.moments) await writeFile(args.moments, JSON.stringify({ seed, final: personalFuel, moments }));
   if (demo) {
     await writeFile(args['record-demo'], JSON.stringify({ seed, final: personalFuel, by_phase: robotFuel,
       turns: demo.turns, decisions: demo.decisions }));
   }
   if (args.rollout) {
-    await writeFile(args.rollout, JSON.stringify({ seed, final: personalFuel, by_phase: robotFuel,
+    await writeFile(args.rollout, JSON.stringify({ seed, final: personalFuel, cut, by_phase: robotFuel,
       steps: driverPolicy?.steps ?? optionPolicy?.steps ?? [] }));
   }
   if (args.benchmark) {

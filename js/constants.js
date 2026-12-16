@@ -311,7 +311,8 @@ export const GROUP = {
 };
 export const groups = (member, filter) => ((member & 0xffff) << 16) | ((filter & GROUP.STATIC ? filter | GROUP.TRENCH_ARM : filter) & 0xffff);
 
-export const PHYSICS_DT = 1 / 120;
+// (headless training can take longer steps: SIM_HZ, tools/nn/frsim-driver.py. The game itself always steps at 120.)
+export const PHYSICS_DT = 1 / (globalThis.process?.env?.SIM_HZ ?? 120);
 
 // ---------------------------------------------------------------- APRILTAGS
 // The 2026 field's AprilTags (36h11, 6.5in black square), as WPILib ships them for the welded field

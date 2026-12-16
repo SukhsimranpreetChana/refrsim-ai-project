@@ -13,10 +13,17 @@ and we always start under the same TRENCH, so there it could go on repeating the
 are therefore on practice fields (frsim-practice.mjs): FUEL in random piles, other starts, another HUB roll-out. Now
 and then it tries a pile it wouldn't have gone to, and learns from that only if it paid.
 
+What it lacks is FUEL to shoot: in round 35 it was home with an empty hopper for 17 of the 110 s our HUB was lit. So
+about half of the playing starts from saved moments (moments): just before a dark shift, a light or End Game, from its
+own recent matches and from replays, such as an expert's with 300 FUEL waiting at home. FUEL brought home or aboard
+counts at once (STOCK), not only when it is shot a minute later. Practice runs the physics at 48 steps a second
+(PRACTICE_HZ), which plays the same 65% faster; every check runs at the game's 120.
+
   .venv\\Scripts\\python tools/nn/frsim-driver.py demos --matches 300                # the route, undisturbed
   .venv\\Scripts\\python tools/nn/frsim-driver.py demos --matches 200 --perturb .15  # knocked off its path
   .venv\\Scripts\\python tools/nn/frsim-driver.py bc
   .venv\\Scripts\\python tools/nn/frsim-driver.py dagger --rounds 6 --matches 150
+  .venv\\Scripts\\python tools/nn/frsim-driver.py moments REPLAY.frcreplay ...        # moments from replays
   .venv\\Scripts\\python tools/nn/frsim-driver.py ppo --rounds 200                   # continues where it stopped
   .venv\\Scripts\\python tools/nn/frsim-driver.py eval                               # 40 tracks it never trained on
   .venv\\Scripts\\python tools/nn/frsim-driver.py report
@@ -42,6 +49,8 @@ ROOT = Path(__file__).resolve().parents[2]
 NN = ROOT / 'tools' / 'nn'
 RUN = ROOT / 'runs' / 'driver'
 DEMOS = RUN / 'demos'
+MOMENTS = RUN / 'moments'
+PERIOD_STARTS = {'auto': 0, 'transition': 23, 'shift1': 33, 'shift2': 58, 'shift3': 83, 'shift4': 108, 'endgame': 133}
 SAVED = NN / 'frsim-driver-policy.json'
 FOCUS = NN / 'frsim-focus.json'
 # frsim-driver.mjs: DRIVER_OBS_DIM, SPEEDS, and HEADS (speed along x, speed along z, heading, fire).
@@ -54,14 +63,19 @@ HELD_OUT_SEEDS = list(range(72625, 72665))
 TRAIN_SEEDS = list(range(90001, 99001))
 LIVE_BATCH_WORKERS = 4
 PRACTICE_WEIGHT = .25
-# Reward per decision, in FUEL: scored 1, collected REWARD_INTAKE, more for pickups from piles, passed REWARD_PASS.
-REWARD_INTAKE = .25
+# Reward per decision, in FUEL: 1 for each scored, and STOCK for each brought home or aboard that can still be shot,
+# paid back when it is shot or lost (potential-based, so it only moves credit earlier: the best play stays the same).
+# The rest fades out: more for pickups from piles, less for pushing a wall or driving around empty-handed.
+STOCK = .35
+SHOTS_PER_S = 13
 REWARD_PILE = .15
 PILE_STEP = 2
-REWARD_PASS = .10
 STALL_PENALTY = .15
 EMPTY_PENALTY = .15
 ZONE_LINE = -4.2
+PRACTICE_HZ = 48
+# When our HUB is lit, in match time: AUTO, the transition, shifts 2 and 4 and End Game.
+LIT = [(0, 20), (23, 33), (58, 83), (108, 163)]
 REWARD_SCALE = .02
 # Copying: how much each choice (speed x, speed z, heading, fire) counts.
 HEAD_WEIGHTS = [1.0, 1.0, .7, .7]
@@ -96,10 +110,24 @@ def match_cmd(seed, extra):
             '--delay-frame', '--hopper-occlusion', '--live', *extra]
 
 
-def step_rewards(steps, final, shape=1.):
-    """Reward after each decision, from what the simulator knew at each (steps[k]['sim']): the points scored, plus
-    shape times the rest (pickups, piles, passes, stalls and driving around empty-handed), which fades as it learns."""
+def stock(step, sim):
+    """What the FUEL at home and aboard is worth before it is shot: no more than can still be shot."""
+    t = step.get('match_t')
+    if t is None or 'home' not in sim:
+        return None
+    left = sum(max(0., b - max(a, t)) for a, b in LIT)
+    return STOCK * min(sim['home'] + sim['hopper'], SHOTS_PER_S * left)
+
+
+def step_rewards(steps, final, shape=1., gamma=1., cut=False):
+    """Reward after each decision, from what the simulator knew at each (steps[k]['sim']): the points scored and the
+    change in stock, plus shape times the rest (piles, stalls, driving around empty-handed), which fades as it learns.
+    cut: the match was stopped, not over, so the stock left at its end isn't lost."""
     sims = [s.get('sim') or {} for s in steps]
+    worth, last = [], 0.
+    for s, sim in zip(steps, sims):
+        last = last if (w := stock(s, sim)) is None else w
+        worth.append(last)
     out = []
     for k, now in enumerate(sims):
         nxt = sims[k + 1] if k + 1 < len(sims) else None
@@ -107,18 +135,18 @@ def step_rewards(steps, final, shape=1.):
             out.append(0.)
             continue
         if not nxt:
-            out.append((final - now['fuel']) * REWARD_SCALE)
+            out.append((final - now['fuel'] + (0 if cut else -worth[k])) * REWARD_SCALE)
             continue
-        took, passed = nxt['intaked'] - now['intaked'], nxt['passes'] - now['passes']
+        took = nxt['intaked'] - now['intaked']
         moved = math.hypot(nxt['x'] - now['x'], nxt['z'] - now['z'])
-        extra = REWARD_INTAKE * took + REWARD_PILE * max(0, took - PILE_STEP) + REWARD_PASS * passed
+        extra = REWARD_PILE * max(0, took - PILE_STEP)
         # Standing still with the stick well over: pushing a wall, a BUMP's edge or the HUB.
         action = steps[k].get('action')
         if action is not None and moved < .03 and math.hypot(SPEEDS[action[0]], SPEEDS[action[1]]) * TOP_SPEED > 1.2:
             extra -= STALL_PENALTY
         if empty_drive(sims, k):
             extra -= EMPTY_PENALTY
-        out.append((nxt['fuel'] - now['fuel'] + shape * extra) * REWARD_SCALE)
+        out.append((nxt['fuel'] - now['fuel'] + gamma * worth[k + 1] - worth[k] + shape * extra) * REWARD_SCALE)
     return out
 
 
@@ -139,9 +167,10 @@ def returns(rew, gamma):
     return out
 
 
-def gae(rew, values, gamma, lam):
+def gae(rew, values, gamma, lam, after=0.):
+    """Advantages and returns. after: what a match that was cut short was still worth."""
     adv = [0.] * len(rew)
-    nxt, running = 0., 0.
+    nxt, running = after, 0.
     for k in reversed(range(len(rew))):
         delta = rew[k] + gamma * nxt - values[k]
         running = delta + gamma * lam * running
@@ -401,17 +430,21 @@ def dagger(args):
 # ---------------------------------------------------------------------------------------------------- play
 
 def play(job, policy_path, explore, out_dir, seek=0.):
-    """One match. job: a track, or (track, True) for the same track on a practice field."""
-    seed, vary = job if isinstance(job, tuple) else (job, False)
+    """One match. job: a track; (track, True) for it on a practice field; or { seed, vary, moment, until, save, hz }."""
+    job = job if isinstance(job, dict) else dict(zip(('seed', 'vary'), job)) if isinstance(job, tuple) else {'seed': job}
+    seed, vary = job['seed'], job.get('vary', False)
     out = Path(out_dir) / f'r{seed}_{random.randrange(1 << 30)}.json'
     extra = (['--driver-policy', str(policy_path), '--rollout', str(out)] + (['--explore'] if explore else [])
-             + (['--vary', str(seed)] if vary else []) + (['--seek', str(seek)] if seek else []))
-    proc = subprocess.run(match_cmd(seed, extra), cwd=ROOT, capture_output=True, text=True)
+             + (['--vary', str(seed)] if vary else []) + (['--seek', str(seek)] if seek else [])
+             + (['--moment', job['moment'], '--until', str(job['until'])] if job.get('moment') else [])
+             + (['--moments', str(job['save'])] if job.get('save') else []))
+    proc = subprocess.run(match_cmd(seed, extra), cwd=ROOT, capture_output=True, text=True,
+                          env={**os.environ, 'SIM_HZ': str(job['hz'])} if job.get('hz') else None)
     if proc.returncode or not out.exists():
         return None
     data = json.loads(out.read_text())
     out.unlink(missing_ok=True)
-    data.update(seed=seed, vary=vary)
+    data.update(seed=seed, vary=vary, clip=bool(job.get('moment')))
     sims = [s.get('sim') or {} for s in data['steps']]
     data['empty_s'] = round(sum(empty_drive(sims, k) for k in range(len(sims))) / 6, 1)
     data['intaked'] = sims[-1].get('intaked', 0) if sims else 0
@@ -447,6 +480,65 @@ def evaluate(args):
     return 0
 
 
+# ---------------------------------------------------------------------------------------------------- moments
+
+def moments(args):
+    """Moments from FRSim replays of blue 4414: the robot, its hopper and every FUEL, at each keyframe."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('replay_fuel', NN / 'frsim_replay_fuel.py')
+    replay = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(replay)
+    MOMENTS.mkdir(parents=True, exist_ok=True)
+    for path in args.replays:
+        out, frames, starts = [], list(replay.read_keyframes(path)), {}
+        for t, phase, *_ in frames:
+            starts.setdefault(phase, t)
+        # Some replays begin with the 3 s countdown. A period's first keyframe comes up to 1.3 s into it, so the
+        # promptest one gives the replay's clock.
+        lead = min(starts[phase] - at for phase, at in PERIOD_STARTS.items() if phase in starts)
+        for t, phase, score, words, fuel in frames:
+            at = t - lead
+            if phase not in ('transition', 'shift1', 'shift2', 'shift3', 'shift4', 'endgame') or at < 24:
+                continue
+            qx, qy, qz, qw = words[3:7]
+            size = math.hypot(qx, qy, qz, qw) or 1.
+            qx, qy, qz, qw = (v / size for v in (qx, qy, qz, qw))
+            yaw = math.atan2(2 * (qw * qy + qx * qz), 1 - 2 * (qy * qy + qx * qx))
+            out.append({'t': round(at, 2), 'phase': phase, 'x': round(words[0] / 2000, 2), 'z': round(words[2] / 2000, 2),
+                        'yaw': round(yaw, 2), 'hopper': int(words[13]),
+                        'fuel': [[round(x, 2), round(z, 2)] for x, y, z in fuel if y < .12 and abs(x) < 8.3 and abs(z) < 4.1]})
+        (MOMENTS / f'replay-{Path(path).stem}.json').write_text(json.dumps({'replay': Path(path).name, 'moments': out}))
+        home = lambda m: sum(x < ZONE_LINE for x, _ in m['fuel'])
+        print(f'{Path(path).name}: {len(out)} moments; ' + ', '.join(
+            f'{m["phase"]} {m["t"]:.0f} s: {home(m)} FUEL at home, {m["hopper"]} aboard' for m in out[::max(1, len(out) // 8)]))
+    return 0
+
+
+def clips(rnd, count):
+    """Practice from saved moments: a dark shift and the light after it, a light, or End Game. A quarter from replays."""
+    banks = {kind: [] for kind in ('own', 'replay')}
+    for path in sorted(MOMENTS.glob('*.json')) if MOMENTS.exists() else []:
+        try:
+            times = [m['t'] for m in json.loads(path.read_text())['moments']]
+        except ValueError:
+            continue  # being written
+        if times:
+            banks['replay' if path.name.startswith('replay-') else 'own'].append((path, times))
+    if not banks['own'] and not banks['replay']:
+        return []
+    jobs = []
+    for _ in range(count):
+        kind = rnd.random()
+        lit = rnd.choice((58, 108))
+        start, until = ((lit - 25 + 3 * rnd.random(), lit + 27) if kind < .45 else (lit - 4 * rnd.random(), lit + 27)
+                        if kind < .6 else (126 + 8 * rnd.random(), 163))
+        bank = banks['replay'] if banks['replay'] and (rnd.random() < .25 or not banks['own']) else banks['own']
+        path, times = rnd.choice(bank)
+        index = min(range(len(times)), key=lambda k: abs(times[k] - start))
+        jobs.append({'seed': rnd.choice(TRAIN_SEEDS), 'moment': f'{path}#{index}', 'until': until, 'hz': PRACTICE_HZ})
+    return jobs
+
+
 # ---------------------------------------------------------------------------------------------------- ppo
 
 def ppo_update(torch, net, opt, rollouts, args, device, shape=1.):
@@ -468,7 +560,8 @@ def ppo_update(torch, net, opt, rollouts, args, device, shape=1.):
     advs, rets, at = [], [], 0
     for r in rollouts:
         n = len(r['steps'])
-        adv, ret = gae(step_rewards(r['steps'], r['final'], shape), values[at:at + n].tolist(), args.gamma, args.lam)
+        adv, ret = gae(step_rewards(r['steps'], r['final'], shape, args.gamma, r['cut']), values[at:at + n].tolist(),
+                       args.gamma, args.lam, values[at + n - 1].item() if r['cut'] else 0.)
         advs += adv
         rets += ret
         at += n
@@ -532,9 +625,14 @@ def ppo(args):
         started = time.time()
         state['round'] += 1
         workers = workers_now(args.workers)
-        tracks = rnd.sample(TRAIN_SEEDS, args.matches)
+        # Whole matches, some on practice fields; ours also save the moments later clips start from (a ring of 60).
+        MOMENTS.mkdir(parents=True, exist_ok=True)
         practice = round(args.matches * args.practice)
-        rollouts = collect(current, [(s, k < practice) for k, s in enumerate(tracks)], True, workers, args.seek)
+        jobs = [{'seed': s, 'vary': k < practice, 'hz': PRACTICE_HZ,
+                 **({} if k < practice else {'save': MOMENTS / f'own-{(state["round"] * args.matches + k) % 60}.json'})}
+                for k, s in enumerate(rnd.sample(TRAIN_SEEDS, args.matches))]
+        jobs += clips(rnd, args.clips)
+        rollouts = collect(current, jobs, True, workers, args.seek)
         if not rollouts:
             print('No rollouts: check that the simulator runs.', flush=True)
             return 1
@@ -544,9 +642,9 @@ def ppo(args):
         export(net, current, {'stage': 'ppo', 'round': state['round']})
         save(torch, {'net': net.state_dict()}, RUN / 'ppo-current.pt')
         save(torch, {'net': net.state_dict(), 'opt': opt.state_dict(), 'state': state}, ckpt)
-        normal, varied = (summary([r for r in rollouts if r['vary'] == v]) for v in (False, True))
+        normal, varied = (summary([r for r in rollouts if r['vary'] == v and not r['clip']]) for v in (False, True))
         line = {'round': state['round'], 'score': normal.get('mean'), 'practice': varied.get('mean'),
-                'empty_s': normal.get('empty_s'), 'matches': len(rollouts), 'workers': workers,
+                'empty_s': normal.get('empty_s'), 'matches': len(rollouts), 'clips': sum(r['clip'] for r in rollouts), 'workers': workers,
                 'value_only': args.value_only, 'shape': round(shape, 3), **stats}
         print(f'Round {line["round"]}: exploring {line["score"]} on our field, {line["practice"]} on practice fields'
               f'{" (value only)" if args.value_only else ""}; moved {stats["kl"]}, critic explains {stats["explained"]:.0%}, '
@@ -612,17 +710,20 @@ def main(argv=None):
     e.add_argument('--seeds', choices=['held-out', 'check'], default='held-out')
     e.add_argument('--practice', action='store_true', help='the same tracks on practice fields')
     e.add_argument('--policy', default='')
+    m = command('moments', 'take practice moments from FRSim replays of blue 4414')
+    m.add_argument('replays', nargs='+')
     r = command('ppo', 'learn by playing')
     r.add_argument('--rounds', type=int, default=200)
-    r.add_argument('--matches', type=int, default=64, help='exploring matches a round')
-    r.add_argument('--eval-every', type=int, default=5)
+    r.add_argument('--matches', type=int, default=48, help='whole matches a round')
+    r.add_argument('--clips', type=int, default=72, help='and clips from saved moments')
+    r.add_argument('--eval-every', type=int, default=12, help='rounds between checks (a check takes as long as two rounds)')
     r.add_argument('--value-rounds', type=int, default=3, help='first rounds train the value head only')
     r.add_argument('--start', default='', help='weights to start from (default: runs/driver/best.pt)')
-    r.add_argument('--practice', type=float, default=.6, help='share of the matches on practice fields')
+    r.add_argument('--practice', type=float, default=.5, help='share of the matches on practice fields')
     r.add_argument('--seek', type=float, default=28, help='seconds between turns at a pile of its choosing (0: none)')
     r.add_argument('--seek-coef', type=float, default=.08, help='how strongly a turn that paid is learned')
     r.add_argument('--shape-fade', type=float, default=.985, help='what is left of every reward but the points, per round')
-    r.add_argument('--lr', type=float, default=2e-4)
+    r.add_argument('--lr', type=float, default=3.5e-4)
     r.add_argument('--gamma', type=float, default=.997, help='per decision (1/6 s): looks about 55 s ahead, a dark shift and the lit one after')
     r.add_argument('--lam', type=float, default=.97)
     r.add_argument('--clip', type=float, default=.15)
@@ -636,7 +737,7 @@ def main(argv=None):
     command('report', 'what has been trained so far')
     args = p.parse_args(argv)
     RUN.mkdir(parents=True, exist_ok=True)
-    return {'demos': demos, 'bc': bc, 'dagger': dagger, 'eval': evaluate, 'ppo': ppo, 'report': report}[args.command](args)
+    return {'demos': demos, 'bc': bc, 'dagger': dagger, 'eval': evaluate, 'moments': moments, 'ppo': ppo, 'report': report}[args.command](args)
 
 
 if __name__ == '__main__':

@@ -1359,6 +1359,59 @@ Round 15 on the 40 held-out tracks, against round 35 of the earlier run:
 | Practice FUEL, our start | 716 | 753 | +37 (±13) |
 | Practice FUEL and start | 682 | 695 | +13 (±23), one match stuck at 23 points |
 
+### What 1,000 takes, and faster training (2026-12-15)
+
+Round 35 in 8 simulated matches: 99% of its shots at the HUB score, from 2 to 5 m, moving or not. What it lacks is time spent shooting: 61 of the 110 s our HUB is lit. 1,000 points take about 74.
+
+| Seconds of each lit period | Shooting | Away | Home, empty | Home, loaded, not shooting |
+|---|---|---|---|---|
+| AUTO (20) | 7.9 | 11.2 | 0.0 | 0.4 |
+| Transition (10) | 8.0 | 1.0 | 0.1 | 0.7 |
+| Shift 2 (25) | 17.4 | 0.0 | 5.9 | 1.6 |
+| Shift 4 (25) | 16.3 | 0.3 | 4.4 | 3.9 |
+| End Game (30) | 11.4 | 10.8 | 6.5 | 0.9 |
+
+Empty at home does not mean there is nothing there: 60-100 FUEL still lay in our zone when its hopper ran dry. Started where the expert stood as our HUB lit (295-304 FUEL at home, 81-90 aboard), round 20 scored 253 and 206 in shifts 2 and 4; the expert scored over 300. So it is slow at clearing a full zone as well as short of stock.
+
+**Practice from moments.** `startMoment` (frsim-practice.mjs) starts a match anywhere from the transition on, with a saved moment's FUEL, robot, hopper and clock. `ppo` saves moments from its own matches (the last 60) and `frsim-driver.py moments REPLAY...` takes them from replays: the expert's, and our 848 match of 2026-12-14. 72 clips a round: 45% a dark shift and the light after it, 15% a light, 40% End Game; a quarter start from a replay. A clip that is cut short is credited with what the critic thinks it was still worth. (FUEL must not be placed under the robot: the replays list the hopper's FUEL too, and it wedged the robot. A practice pile on the start did the same: the 23-point match.)
+
+**Credit for stock.** FUEL at home or aboard that can still be shot counts 0.35 at once and is paid back when it is shot or lost, so over a match only points add up. It replaces the fading rewards for pickups and passes.
+
+**Longer physics steps.** 60% of a match's time is the physics step. `SIM_HZ` sets its rate (js/constants.js; the game always runs at 120). 36 held-out tracks, round 20:
+
+| Steps a second | Matches a minute | Score |
+|---|---|---|
+| 120 | 24.7 | 835 |
+| 80 | 29.0 | 854 |
+| 60 | 35.5 | 833 |
+| **48** | **40.8** | **834** |
+| 40 | 47.5 | 814 |
+
+Practice runs at 48; every check runs at 120. Fewer solver iterations, no continuous collision detection and 24 matches at once made no difference.
+
+With the learning rate up from 2e-4 to 3.5e-4, a round (48 matches and 72 clips) takes 1.3 minutes, was 3.3 (80 matches).
+
+| Round of this run | Our field | Practice fields |
+|---|---|---|
+| Before (round 20 of the last run) | 831 | 700-718 |
+| 5 | 831 | 727 |
+| 10 | 855 | 729 |
+| 15 | 845 | 755 |
+| 20 | 859 | 723 |
+
+Round 20 on the 40 held-out tracks:
+
+| | Our field | Practice FUEL and start |
+|---|---|---|
+| The route | 742 | |
+| Copied run, round 35 | 828 | 682 |
+| First route-free run, round 15 | 840 | 695 |
+| **This run, round 20** | **841** (+100 ±9 on the route, better on 38 of 40, best match 951) | **748** |
+
+It drives around empty for 6.7 s a match (8.3 in round 35). From the expert's positions at the light it scores 245 and 197, no better yet. Leaving the intake on while it shoots slowly (the live shaping turns it off for about 24 s a match) and lifting the 2.9 m/s limit while shooting changed nothing beyond noise: 847, 856, 845 and 859 over 36 matches, 221-227 from the expert's positions.
+
+From round 20 the checks come every 12 rounds: every 5, they took a third of the time.
+
 ## Before the first run
 
 Set up FRSim, ViGEmBus, `vgamepad` and Tesseract as described in [frsim-4414-checkpoint.md](frsim-4414-checkpoint.md). Then find the capture rectangle of the FRSim window. The examples use `0,0,2560,1384`.

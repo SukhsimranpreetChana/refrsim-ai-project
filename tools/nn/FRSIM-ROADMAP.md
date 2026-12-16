@@ -150,6 +150,8 @@ Where it starts, live mode, 24 seeds:
 - [x] PPO on the driver (`frsim-driver.py ppo`): after 25 rounds 812 against the route's 743 on 80 unseen tracks (+69 ±8).
 - [ ] A live batch with `learned_driver` on (it is, in the focus model). Keep PPO running.
 - [ ] Train the driver without the route on practice fields (`frsim-driver.py ppo`, running from 2026-12-15) until it finds FUEL wherever it lies.
+- [x] Faster training: clips from saved and expert moments, credit for stock, 48 Hz physics. 1.3 minutes a round, was 3.3.
+- [ ] Clear a full zone as fast as the expert: 253 and 206 from its positions at the light, against over 300.
 - [ ] Train the driver against opponents, for competitive play.
 - [x] AUTO and transition cycles on the world model (`auto_cycles`, 2026-12-15): -15 to -30 on 40 held-out tracks. The shooter idles about 12 s of AUTO and the transition, but the FUEL in front of our HUB is too thin to fill a hopper quickly. Next: get the second AUTO trip home before the post-AUTO gap with a part load, so the transition has room for a third trip to the middle of the field.
 - [ ] Confirm `pose_bridge_s` (1.0, in the focus model since 2026-12-14) live: the controller drives through position dropouts on a dead-reckoned position instead of stopping (simulator +5 ±14, AUTO +9, failed openings 32% -> 14%). Check the bridged frames in the logs (`bridged` in each proposal) and whether the robot hits anything while bridging.
