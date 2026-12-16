@@ -1325,6 +1325,40 @@ Round 25 scored 728-880. By period, against the route: AUTO 104 (92), transition
 `learned_driver` is on in `frsim-focus.json` from 2026-12-15, so the next focus batch plays it. The trainers (`frsim-driver.py`, `frsim-learn.py --target route`, `frsim-ppo.py --base route`) leave that switch out and keep playing the route. To go back to the route, set it to false.
 
 
+### It had learned the route's path, not to look for FUEL (2026-12-15)
+
+Round 35 (843 on the check seeds) played side by side with the route on 8 tracks was a mean 0.3-0.9 m from it at the same moment in every period, and drove outside our zone without picking FUEL up for as long (9.1 s a match against 8.0). It scored more by making the same trips better. FRSim stages the same FUEL in the same rows and we always start under the same TRENCH, so a path that worked once keeps working, and PPO still pulled the driver toward the route's answers.
+
+Practice fields (`frsim-practice.mjs`, `--vary SEED`) show it. They put the FUEL in 4-11 piles at random places (70-370 of the 392 FUEL leave the middle rows), start the robot anywhere along the line and change how far and wide the HUB rolls FUEL back out. The FUEL world model starts from the new layout, as it knows FRSim's own.
+
+| 40 held-out tracks | Our field | Practice FUEL, our start | Practice FUEL and start |
+|---|---|---|---|
+| The route | 742 | 671 | |
+| Driver, round 35 | 828 | 716 | 682 |
+
+From here `ppo` trains **without the route**: no copying, no pull toward its answers, none of its matches.
+
+- 60% of the matches are on practice fields, the rest on ours.
+- **Turns at a pile** (`SeekTurns`, `--seek`): about every 28 s of exploring, for 2-5 s, the robot drives through a pile picked from the world model. Small random changes to the sticks six times a second cancel out, so on its own the driver only tries its usual path a little to the left or right. Such a turn teaches only where it did better than the critic expected (about 40% do). At first these lessons were six times stronger and twice as frequent; two rounds took the check from 843 to 801.
+- Driving outside our zone without picking up FUEL costs 0.15 FUEL a frame. Every reward but the points fades by 1.5% a round, so in the end only the score counts.
+- Discount 0.997 a decision (about 55 s ahead, was 24 s), so FUEL passed home in a dark shift is credited for the lit shift after it.
+- The saved driver is the best on the 24 check seeds by three parts our field (the one FRSim plays) and one part practice fields.
+
+| Round | Our field | Practice fields | Drives empty, our field |
+|---|---|---|---|
+| Before (round 35 of the earlier run) | 843 | 660 | 7.9 s |
+| 5 (2 rounds of learning) | 835 | 680 | 8.1 s |
+| 10 | 816 | 696 | 8.0 s |
+| 15 | 841 | 715 | 7.2 s |
+
+Round 15 on the 40 held-out tracks, against round 35 of the earlier run:
+
+| | Before | Round 15 | Change |
+|---|---|---|---|
+| Our field | 828 | 840 | +13 (±9) |
+| Practice FUEL, our start | 716 | 753 | +37 (±13) |
+| Practice FUEL and start | 682 | 695 | +13 (±23), one match stuck at 23 points |
+
 ## Before the first run
 
 Set up FRSim, ViGEmBus, `vgamepad` and Tesseract as described in [frsim-4414-checkpoint.md](frsim-4414-checkpoint.md). Then find the capture rectangle of the FRSim window. The examples use `0,0,2560,1384`.

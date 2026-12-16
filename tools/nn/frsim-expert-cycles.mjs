@@ -523,8 +523,12 @@ export class ExpertCycles {
       const step = { t: +now.toFixed(3), match_t: t, obs: obs.map(v => +v.toFixed(4)), score: input.scores?.blue ?? null };
       if (this.driver) {
         const { action, logp, value } = this.driver.choose(obs, answer);
-        this.driverAction = action;
-        if (!this.demo) this.driver.steps.push({ ...step, action, logp: +logp.toFixed(5), value: +value.toFixed(4) });
+        // Exploring, some turns go to a pile instead (frsim-practice.mjs SeekTurns); whether to fire stays the driver's.
+        const seek = this.driver.seek?.choose(this.world, { x: robot.pos.x, z: robot.pos.z, fill: input.bounded_fill
+          ?? input.observed_hopper_fill ?? 0, t, now }, this.speed) ?? null;
+        this.driverAction = seek ? [...seek, action[3]] : action;
+        if (!this.demo) this.driver.steps.push({ ...step, action: this.driverAction, logp: +logp.toFixed(5),
+          value: +value.toFixed(4), ...(seek ? { by: 'seek' } : {}) });
       }
       if (this.demo && t !== null) this.demo.decisions.push({ ...step, action: answer, by: knock ? 'knock' : drives ? 'driver' : 'route' });
     }

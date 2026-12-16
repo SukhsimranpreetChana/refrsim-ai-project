@@ -7,7 +7,11 @@ positions) and its own command is the answer for every frame (demos, bc). A copy
 route never visits, so dagger repeats: the newest driver drives part of each match, the route answers every state it
 gets into, and the network is retrained on everything so far.
 
-Playing. The driver plays matches itself, sampling its choices, and PPO improves it from the points (ppo).
+Playing. The route has no part in this: no copying, no pull toward it, no matches of its own. The driver plays matches
+itself, sampling its choices, and PPO improves it from the points (ppo). FRSim stages the same FUEL in the same rows
+and we always start under the same TRENCH, so there it could go on repeating the path it copied. Most of its matches
+are therefore on practice fields (frsim-practice.mjs): FUEL in random piles, other starts, another HUB roll-out. Now
+and then it tries a pile it wouldn't have gone to, and learns from that only if it paid.
 
   .venv\\Scripts\\python tools/nn/frsim-driver.py demos --matches 300                # the route, undisturbed
   .venv\\Scripts\\python tools/nn/frsim-driver.py demos --matches 200 --perturb .15  # knocked off its path
@@ -49,12 +53,15 @@ CHECK_SEEDS = list(range(72601, 72625))
 HELD_OUT_SEEDS = list(range(72625, 72665))
 TRAIN_SEEDS = list(range(90001, 99001))
 LIVE_BATCH_WORKERS = 4
+PRACTICE_WEIGHT = .25
 # Reward per decision, in FUEL: scored 1, collected REWARD_INTAKE, more for pickups from piles, passed REWARD_PASS.
 REWARD_INTAKE = .25
 REWARD_PILE = .15
 PILE_STEP = 2
 REWARD_PASS = .10
 STALL_PENALTY = .15
+EMPTY_PENALTY = .15
+ZONE_LINE = -4.2
 REWARD_SCALE = .02
 # Copying: how much each choice (speed x, speed z, heading, fire) counts.
 HEAD_WEIGHTS = [1.0, 1.0, .7, .7]
@@ -89,29 +96,39 @@ def match_cmd(seed, extra):
             '--delay-frame', '--hopper-occlusion', '--live', *extra]
 
 
-def step_rewards(steps, final):
-    """Reward after each decision, from what the simulator knew at each (steps[k]['sim']); see the constants above."""
+def step_rewards(steps, final, shape=1.):
+    """Reward after each decision, from what the simulator knew at each (steps[k]['sim']): the points scored, plus
+    shape times the rest (pickups, piles, passes, stalls and driving around empty-handed), which fades as it learns."""
+    sims = [s.get('sim') or {} for s in steps]
     out = []
-    for k, s in enumerate(steps):
-        now = s.get('sim') or {}
-        nxt = steps[k + 1].get('sim') if k + 1 < len(steps) else None
+    for k, now in enumerate(sims):
+        nxt = sims[k + 1] if k + 1 < len(sims) else None
         if not now:
             out.append(0.)
             continue
-        if nxt:
-            scored = nxt['fuel'] - now['fuel']
-            took = nxt['intaked'] - now['intaked']
-            passed = nxt['passes'] - now['passes']
-            moved = math.hypot(nxt['x'] - now['x'], nxt['z'] - now['z'])
-        else:
-            scored, took, passed, moved = final - now['fuel'], 0, 0, 1.
-        r = scored + REWARD_INTAKE * took + REWARD_PILE * max(0, took - PILE_STEP) + REWARD_PASS * passed
+        if not nxt:
+            out.append((final - now['fuel']) * REWARD_SCALE)
+            continue
+        took, passed = nxt['intaked'] - now['intaked'], nxt['passes'] - now['passes']
+        moved = math.hypot(nxt['x'] - now['x'], nxt['z'] - now['z'])
+        extra = REWARD_INTAKE * took + REWARD_PILE * max(0, took - PILE_STEP) + REWARD_PASS * passed
         # Standing still with the stick well over: pushing a wall, a BUMP's edge or the HUB.
-        action = s.get('action')
+        action = steps[k].get('action')
         if action is not None and moved < .03 and math.hypot(SPEEDS[action[0]], SPEEDS[action[1]]) * TOP_SPEED > 1.2:
-            r -= STALL_PENALTY
-        out.append(r * REWARD_SCALE)
+            extra -= STALL_PENALTY
+        if empty_drive(sims, k):
+            extra -= EMPTY_PENALTY
+        out.append((nxt['fuel'] - now['fuel'] + shape * extra) * REWARD_SCALE)
     return out
+
+
+def empty_drive(sims, k):
+    """Whether the robot is driving out of our zone and takes no more than one FUEL in the second either side."""
+    now, nxt = sims[k], sims[k + 1] if k + 1 < len(sims) else None
+    if not now or not nxt or now['x'] < ZONE_LINE or math.hypot(nxt['x'] - now['x'], nxt['z'] - now['z']) < .16:
+        return False
+    before, after = sims[max(0, k - 6)], sims[min(len(sims) - 1, k + 6)]
+    return bool(before and after) and after['intaked'] - before['intaked'] <= 1
 
 
 def returns(rew, gamma):
@@ -321,21 +338,36 @@ def clone(torch, device, top, epochs, batch, lr, gamma, name='bc', start=None):
     return net
 
 
+def blend(ours, practice):
+    """What a driver is kept for: mostly our field, which is the one FRSim plays, and partly finding FUEL that lies
+    elsewhere. Live FUEL never rolls just as the simulator's does, and one lucky check on our field alone (843, 828 on
+    unseen tracks) would have shut out every driver that had learned to look for it."""
+    return round((1 - PRACTICE_WEIGHT) * ours + PRACTICE_WEIGHT * practice, 1)
+
+
 def check_driver(path, workers, note):
-    """Greedy play on the check seeds; the saved driver is replaced when this one beats it."""
-    result = summary(collect(path, CHECK_SEEDS, False, workers_now(workers)))
+    """Greedy play on the check seeds, on our field and on practice fields; the saved driver is replaced when this one
+    beats it. Returns both scores."""
+    workers = workers_now(workers)
+    result, other = (summary(collect(path, [(s, vary) for s in CHECK_SEEDS], False, workers)) for vary in (False, True))
+    if not result['n'] or not other['n']:
+        print(f'  check, {note}: no matches finished', flush=True)
+        return None, None
     best = RUN / 'best.json'
     before = json.loads(best.read_text()).get('check', -math.inf) if best.exists() else -math.inf
-    score = result.get('mean', -math.inf)
+    score = blend(result['mean'], other['mean'])
     if score > before:
         saved = json.loads(Path(path).read_text(encoding='utf-8'))
-        SAVED.write_text(json.dumps({**saved, 'note': note, 'check': score}, separators=(',', ':')), encoding='utf-8')
+        about = {'note': note, 'check': score, 'ours': result['mean'], 'practice': other['mean']}
+        SAVED.write_text(json.dumps({**saved, **about}, separators=(',', ':')), encoding='utf-8')
         weights = Path(path).with_name(Path(path).stem.removesuffix('-policy') + '.pt')
         if weights.exists():
             shutil.copyfile(weights, RUN / 'best.pt')
-        best.write_text(json.dumps({'check': score, 'note': note, 'by_phase': result.get('by_phase')}))
-    print(f'  check, {note}: {score} on {result["n"]} seeds (best {max(score, before)}) {result.get("by_phase")}', flush=True)
-    return score
+        best.write_text(json.dumps({**about, 'by_phase': result['by_phase']}))
+    print(f'  check, {note}: {result["mean"]} on our field, {other["mean"]} on practice fields, together {score} '
+          f'(best {max(score, before)}{", saved" if score > before else ""}); takes {result["intaked"]} FUEL, drives empty '
+          f'{result["empty_s"]} s a match; {result["by_phase"]}', flush=True)
+    return result['mean'], other['mean']
 
 
 def bc(args):
@@ -359,7 +391,7 @@ def dagger(args):
         scores = record(args.matches, args.workers, 0., args.mix, policy, stage=f'dagger{k}')
         print(f'Round {k}: {len(scores)} shared matches, mean {statistics.fmean(scores):.0f}', flush=True)
         clone(torch, device, args.top, args.epochs, args.batch, args.lr, args.gamma, name=f'dagger{k}')
-        score = check_driver(RUN / f'dagger{k}-policy.json', args.workers, f'correction round {k}')
+        score, _ = check_driver(RUN / f'dagger{k}-policy.json', args.workers, f'correction round {k}')
         with log.open('a') as f:
             f.write(json.dumps({'round': k, 'shared': round(statistics.fmean(scores), 1), 'check': score,
                                 'minutes': round((time.time() - started) / 60, 1)}) + '\n')
@@ -368,21 +400,27 @@ def dagger(args):
 
 # ---------------------------------------------------------------------------------------------------- play
 
-def play(seed, policy_path, explore, out_dir):
+def play(job, policy_path, explore, out_dir, seek=0.):
+    """One match. job: a track, or (track, True) for the same track on a practice field."""
+    seed, vary = job if isinstance(job, tuple) else (job, False)
     out = Path(out_dir) / f'r{seed}_{random.randrange(1 << 30)}.json'
-    extra = ['--driver-policy', str(policy_path), '--rollout', str(out)] + (['--explore'] if explore else [])
+    extra = (['--driver-policy', str(policy_path), '--rollout', str(out)] + (['--explore'] if explore else [])
+             + (['--vary', str(seed)] if vary else []) + (['--seek', str(seek)] if seek else []))
     proc = subprocess.run(match_cmd(seed, extra), cwd=ROOT, capture_output=True, text=True)
     if proc.returncode or not out.exists():
         return None
     data = json.loads(out.read_text())
     out.unlink(missing_ok=True)
-    data['seed'] = seed
+    data.update(seed=seed, vary=vary)
+    sims = [s.get('sim') or {} for s in data['steps']]
+    data['empty_s'] = round(sum(empty_drive(sims, k) for k in range(len(sims))) / 6, 1)
+    data['intaked'] = sims[-1].get('intaked', 0) if sims else 0
     return data
 
 
-def collect(policy_path, seeds, explore, workers):
+def collect(policy_path, jobs, explore, workers, seek=0.):
     with tempfile.TemporaryDirectory(prefix='frsim-driver-') as tmp, ThreadPoolExecutor(workers) as pool:
-        return [r for r in pool.map(lambda s: play(s, policy_path, explore, tmp), seeds) if r]
+        return [r for r in pool.map(lambda j: play(j, policy_path, explore, tmp, seek), jobs) if r]
 
 
 def summary(results):
@@ -391,15 +429,17 @@ def summary(results):
     phases = results[0].get('by_phase', {}).keys()
     return {'n': len(results), 'mean': round(statistics.fmean(r['final'] for r in results), 1),
             'sd': round(statistics.pstdev(r['final'] for r in results), 1),
+            'empty_s': round(statistics.fmean(r.get('empty_s', 0) for r in results), 1),
+            'intaked': round(statistics.fmean(r.get('intaked', 0) for r in results)),
             'by_phase': {p: round(statistics.fmean(r['by_phase'][p] for r in results)) for p in phases}}
 
 
 def evaluate(args):
     seeds = HELD_OUT_SEEDS if args.seeds == 'held-out' else CHECK_SEEDS
     path = Path(args.policy) if args.policy else SAVED
-    results = collect(path, seeds, False, workers_now(args.workers))
+    results = collect(path, [(s, args.practice) for s in seeds], False, workers_now(args.workers))
     s = summary(results)
-    out = RUN / f'eval-{args.seeds}-{path.stem}.json'
+    out = RUN / f'eval-{args.seeds}{"-practice" if args.practice else ""}-{path.stem}.json'
     RUN.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps([{'seed': r['seed'], 'final': r['final'], 'by_phase': r['by_phase']} for r in results]),
                    encoding='utf-8')
@@ -409,25 +449,26 @@ def evaluate(args):
 
 # ---------------------------------------------------------------------------------------------------- ppo
 
-def ppo_update(torch, net, opt, rollouts, args, device, anchor=None, pull=0.):
+def ppo_update(torch, net, opt, rollouts, args, device, shape=1.):
     rollouts = [r for r in rollouts if r['steps']]
     f = torch.nn.functional
     obs = torch.tensor([s['obs'] for r in rollouts for s in r['steps']], dtype=torch.float32, device=device)
     acts = torch.tensor([s['action'] for r in rollouts for s in r['steps']], dtype=torch.long, device=device)
+    tried = torch.tensor([s.get('by') == 'seek' for r in rollouts for s in r['steps']], device=device)
 
     def judge(x, a):
         """Log-probability of the choices, their spread, and the points to come."""
         logits, value = net(x)
         logs = [f.log_softmax(l, -1) for l in split(torch, logits)]
         logp = sum(l.gather(-1, a[:, i:i + 1]).squeeze(-1) for i, l in enumerate(logs))
-        return logp, sum(-(l.exp() * l).sum(-1) for l in logs).mean(), value
+        return logp, sum(-(l.exp() * l).sum(-1) for l in logs), value
 
     with torch.no_grad():
         old_logp, _, values = judge(obs, acts)
     advs, rets, at = [], [], 0
     for r in rollouts:
         n = len(r['steps'])
-        adv, ret = gae(step_rewards(r['steps'], r['final']), values[at:at + n].tolist(), args.gamma, args.lam)
+        adv, ret = gae(step_rewards(r['steps'], r['final'], shape), values[at:at + n].tolist(), args.gamma, args.lam)
         advs += adv
         rets += ret
         at += n
@@ -439,26 +480,28 @@ def ppo_update(torch, net, opt, rollouts, args, device, anchor=None, pull=0.):
     for _ in range(args.epochs):
         for idx in torch.randperm(n, device=device).split(args.minibatch):
             logp, ent, value = judge(obs[idx], acts[idx])
+            own, pile = ~tried[idx], tried[idx]
             loss = args.vf_coef * ((value - rets[idx]) ** 2).mean()
             ratio = torch.exp(logp - old_logp[idx])
-            kl = ((ratio - 1) - (logp - old_logp[idx])).mean().item()
+            kl = ((ratio - 1) - (logp - old_logp[idx]))[own].mean().item()
             # Once this round has moved the driver far enough, only the critic keeps learning.
             stopped = stopped or kl > args.target_kl
             if not stopped:
                 a = advs[idx]
-                loss = loss - torch.min(ratio * a, torch.clamp(ratio, 1 - args.clip, 1 + args.clip) * a).mean() - args.ent_coef * ent
-                if anchor and pull:
-                    # A fading pull toward the demonstrations, so early exploration doesn't unlearn what was copied.
-                    pick = torch.randint(len(anchor[1]), (args.minibatch,), device=device)
-                    loss = loss + pull * imitation(torch, net(anchor[0][pick].float())[0], anchor[1][pick])
+                gain = torch.min(ratio * a, torch.clamp(ratio, 1 - args.clip, 1 + args.clip) * a)
+                loss = loss - gain[own].mean() - args.ent_coef * ent[own].mean()
+                if pile.any():
+                    # A turn at a pile wasn't the driver's choice, so it only teaches what turned out better than expected.
+                    loss = loss - args.seek_coef * (a.clamp(0, 3) * logp)[pile].sum() / len(idx)
             opt.zero_grad()
             loss.backward()
             torch.nn.utils.clip_grad_norm_(net.parameters(), .5)
             opt.step()
-            stats.append((ent.item(), kl, ((ratio - 1).abs() > args.clip).float().mean().item()))
+            stats.append((ent.mean().item(), kl, ((ratio - 1).abs() > args.clip)[own].float().mean().item()))
     ent, _, clipped = (statistics.fmean(s[i] for s in stats) for i in range(3))
     return {'decisions': n, 'entropy': round(ent, 3), 'kl': round(stats[-1][1], 4), 'clipped': round(clipped, 3),
-            'explained': round(explained, 3)}
+            'explained': round(explained, 3), 'tried': round(tried.float().mean().item(), 3),
+            'paid': round((advs[tried] > 0).float().mean().item(), 3) if tried.any() else None}
 
 
 def ppo(args):
@@ -479,36 +522,38 @@ def ppo(args):
         start = Path(args.start) if args.start else RUN / 'best.pt'
         net.load(torch.load(start, map_location=device)['net'])
         print(f'Starting from {start.name}.', flush=True)
-    anchor = None
-    if args.bc_coef:
-        obs, act, _ = arrays(torch, load_demos(args.top)[0], args.gamma, device)
-        anchor = (obs, act)
     current = RUN / 'ppo-current-policy.json'
     export(net, current, {'stage': 'ppo'})
     print(f'PPO on {device}, round {state["round"]}.', flush=True)
+    if state['round'] == 0:
+        check_driver(current, args.workers, 'before')
     rnd = random.Random(args.seed + state['round'])
     for _ in range(args.rounds):
         started = time.time()
         state['round'] += 1
         workers = workers_now(args.workers)
-        rollouts = collect(current, rnd.sample(TRAIN_SEEDS, args.matches), True, workers)
+        tracks = rnd.sample(TRAIN_SEEDS, args.matches)
+        practice = round(args.matches * args.practice)
+        rollouts = collect(current, [(s, k < practice) for k, s in enumerate(tracks)], True, workers, args.seek)
         if not rollouts:
             print('No rollouts: check that the simulator runs.', flush=True)
             return 1
         args.value_only = state['round'] <= args.value_rounds
-        pull = args.bc_coef * args.bc_fade ** state['round']
-        stats = ppo_update(torch, net, opt, rollouts, args, device, anchor, pull)
+        shape = args.shape_fade ** state['round']
+        stats = ppo_update(torch, net, opt, rollouts, args, device, shape)
         export(net, current, {'stage': 'ppo', 'round': state['round']})
         save(torch, {'net': net.state_dict()}, RUN / 'ppo-current.pt')
         save(torch, {'net': net.state_dict(), 'opt': opt.state_dict(), 'state': state}, ckpt)
-        s = summary(rollouts)
-        line = {'round': state['round'], 'score': s['mean'], 'by_phase': s['by_phase'], 'matches': s['n'],
-                'workers': workers, 'value_only': args.value_only, 'pull': round(pull, 4), **stats}
-        print(f'Round {line["round"]}: exploring {s["mean"]:.0f} over {s["n"]} matches'
-              f'{" (value only)" if args.value_only else ""}; entropy {stats["entropy"]}, moved {stats["kl"]}, '
-              f'critic explains {stats["explained"]:.0%}, {(time.time() - started) / 60:.1f} min', flush=True)
+        normal, varied = (summary([r for r in rollouts if r['vary'] == v]) for v in (False, True))
+        line = {'round': state['round'], 'score': normal.get('mean'), 'practice': varied.get('mean'),
+                'empty_s': normal.get('empty_s'), 'matches': len(rollouts), 'workers': workers,
+                'value_only': args.value_only, 'shape': round(shape, 3), **stats}
+        print(f'Round {line["round"]}: exploring {line["score"]} on our field, {line["practice"]} on practice fields'
+              f'{" (value only)" if args.value_only else ""}; moved {stats["kl"]}, critic explains {stats["explained"]:.0%}, '
+              f'piles tried {stats["tried"]:.0%} of the time, {stats["paid"] or 0:.0%} of it paid; '
+              f'{(time.time() - started) / 60:.1f} min', flush=True)
         if state['round'] % args.eval_every == 0:
-            line['check'] = check_driver(current, workers, f'PPO round {state["round"]}')
+            line['check'], line['check_practice'] = check_driver(current, workers, f'PPO round {state["round"]}')
         line['minutes'] = round((time.time() - started) / 60, 1)
         with (RUN / 'ppo.jsonl').open('a', encoding='utf-8') as f:
             f.write(json.dumps(line) + '\n')
@@ -519,7 +564,8 @@ def report(args):
     best = RUN / 'best.json'
     if best.exists():
         b = json.loads(best.read_text())
-        print(f'Best driver: {b["check"]} on the check seeds ({b["note"]}), saved as tools/nn/{SAVED.name}')
+        print(f'Best driver ({b["note"]}): {b.get("ours", b["check"])} on our field, {b.get("practice", "-")} on practice fields; '
+              f'saved as tools/nn/{SAVED.name}')
         print(f'  by period {b["by_phase"]}')
     for name, label in (('dagger.jsonl', 'correction rounds'), ('ppo.jsonl', 'PPO rounds')):
         path = RUN / name
@@ -528,8 +574,9 @@ def report(args):
         lines = [json.loads(l) for l in path.read_text(encoding='utf-8').splitlines() if l.strip()]
         print(f'{len(lines)} {label}:')
         for l in lines[-12:]:
-            print(f'  {l["round"]:4}: ' + (f'shared {l["shared"]:.0f}' if 'shared' in l else f'exploring {l["score"]:.0f}')
-                  + (f', check {l["check"]:.0f}' if 'check' in l else ''))
+            print(f'  {l["round"]:4}: ' + (f'shared {l["shared"]:.0f}' if 'shared' in l else f'exploring {l["score"]:.0f}' + (f', practice {l["practice"]:.0f}' if l.get('practice') else ''))
+                  + (f', check {l["check"]:.0f}' if l.get('check') else '')
+                  + (f' (practice {l["check_practice"]:.0f})' if l.get('check_practice') else ''))
     return 0
 
 
@@ -563,6 +610,7 @@ def main(argv=None):
     g.add_argument('--mix', type=float, default=.6, help='share of each match the driver drives')
     e = command('eval', 'greedy play on unseen tracks')
     e.add_argument('--seeds', choices=['held-out', 'check'], default='held-out')
+    e.add_argument('--practice', action='store_true', help='the same tracks on practice fields')
     e.add_argument('--policy', default='')
     r = command('ppo', 'learn by playing')
     r.add_argument('--rounds', type=int, default=200)
@@ -570,9 +618,12 @@ def main(argv=None):
     r.add_argument('--eval-every', type=int, default=5)
     r.add_argument('--value-rounds', type=int, default=3, help='first rounds train the value head only')
     r.add_argument('--start', default='', help='weights to start from (default: runs/driver/best.pt)')
-    r.add_argument('--top', type=float, default=.6)
-    r.add_argument('--lr', type=float, default=2.5e-4)
-    r.add_argument('--gamma', type=float, default=.993, help='per decision (1/6 s): looks about 24 s ahead')
+    r.add_argument('--practice', type=float, default=.6, help='share of the matches on practice fields')
+    r.add_argument('--seek', type=float, default=28, help='seconds between turns at a pile of its choosing (0: none)')
+    r.add_argument('--seek-coef', type=float, default=.08, help='how strongly a turn that paid is learned')
+    r.add_argument('--shape-fade', type=float, default=.985, help='what is left of every reward but the points, per round')
+    r.add_argument('--lr', type=float, default=2e-4)
+    r.add_argument('--gamma', type=float, default=.997, help='per decision (1/6 s): looks about 55 s ahead, a dark shift and the lit one after')
     r.add_argument('--lam', type=float, default=.97)
     r.add_argument('--clip', type=float, default=.15)
     r.add_argument('--epochs', type=int, default=5)
@@ -580,8 +631,6 @@ def main(argv=None):
     r.add_argument('--minibatch', type=int, default=4096)
     r.add_argument('--vf-coef', type=float, default=.5)
     r.add_argument('--ent-coef', type=float, default=.001)
-    r.add_argument('--bc-coef', type=float, default=.1, help='pull toward the demonstrations at the start')
-    r.add_argument('--bc-fade', type=float, default=.98, help='and what is left of it after each round')
     r.add_argument('--seed', type=int, default=1)
     r.add_argument('--restart', action='store_true')
     command('report', 'what has been trained so far')

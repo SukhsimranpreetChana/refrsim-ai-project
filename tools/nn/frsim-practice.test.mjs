@@ -1,0 +1,46 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { HALF_L, HALF_W } from '../../js/constants.js';
+import { NavGrid } from '../../js/nav.js';
+import { mulberry32 } from '../headless.mjs';
+import { HEADINGS, SPEEDS } from './frsim-driver.mjs';
+import { FuelWorld, stagedFuel } from './frsim-fuel-world.mjs';
+import { practiceField, SeekTurns } from './frsim-practice.mjs';
+
+const rows = stagedFuel().slice(0, -48);
+
+test('a practice field holds the same FUEL in other places, none inside a structure or another FUEL', () => {
+  const carpet = new NavGrid(.12), starts = new Set(), spreads = [];
+  for (let seed = 1; seed <= 40; seed++) {
+    const field = practiceField(mulberry32(seed), 392, rows);
+    assert.ok(field.points.length >= 380 && field.points.length <= 392, `${field.points.length} FUEL`);
+    assert.ok(field.points.every(([x, z]) => Math.abs(x) < HALF_L && Math.abs(z) < HALF_W && carpet.free(x, z)));
+    const cells = new Set(field.points.map(([x, z]) => `${x.toFixed(2)},${z.toFixed(2)}`));
+    assert.equal(cells.size, field.points.length, 'no two FUEL in one place');
+    starts.add(`${field.start[0]},${Math.sign(Math.round(field.start[1]))}`);
+    spreads.push(field.points.filter(([x]) => Math.abs(x) > 1).length);
+  }
+  assert.ok(starts.size >= 4, 'it starts all along the line');
+  assert.ok(Math.min(...spreads) < 150 && Math.max(...spreads) > 240, `from mostly the real rows to mostly piles elsewhere (${Math.min(...spreads)}-${Math.max(...spreads)})`);
+  assert.deepEqual(practiceField(mulberry32(5), 392, rows), practiceField(mulberry32(5), 392, rows), 'one seed, one field');
+});
+
+test('a turn at a pile drives intake first to dense FUEL and then hands back', () => {
+  const world = new FuelWorld();
+  const pile = Array.from({ length: 40 }, (_, k) => [1 + (k % 8) * .1, -2 + Math.floor(k / 8) * .1]);
+  world.restage(pile);
+  assert.ok(Math.abs(world.total() - 40) < 1e-3, 'the world model starts from the practice layout');
+  const seek = new SeekTurns(mulberry32(3), .001);
+  const at = (x, z, now, fill = 0) => seek.choose(world, { x, z, yaw: 0, fill, t: now, now }, 4.3);
+  at(-1, -2, 10);
+  const go = at(-1, -2, 10.17);
+  assert.ok(SPEEDS[go[0]] > .7 && Math.abs(SPEEDS[go[1]]) < .3, 'straight at it');
+  assert.ok(Math.min(go[2], HEADINGS - go[2]) <= 2, 'facing it');
+  assert.equal(at(-1, -2, 10.34, .97), null, 'not with a full hopper');
+  const rare = new SeekTurns(mulberry32(4), 14);
+  let frames = 0;
+  for (let k = 0; k < 6 * 160 * 20; k++) if (rare.choose(world, { x: -1, z: -2, yaw: 0, fill: 0, t: 10 + k / 6, now: k / 6 }, 4.3)) frames++;
+  const perMatch = rare.turns / 20;
+  assert.ok(perMatch > 5 && perMatch < 14, `${perMatch} turns a match`);
+  assert.ok(frames / rare.turns / 6 > 2 && frames / rare.turns / 6 < 5.2, 'each lasts 2-5 s');
+});

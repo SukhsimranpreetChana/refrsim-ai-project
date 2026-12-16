@@ -15,6 +15,8 @@ import { ExpertCycles, expertPose, loadExpertRoute } from './frsim-expert-cycles
 import { AdaptiveCycles } from './frsim-adaptive-cycles.mjs';
 import { OptionPolicy, ROUTE_OBS_DIM, ROUTE_OPTIONS } from './frsim-option-policy.mjs';
 import { DemoRecorder, DriverPolicy, RouteThroughDriver } from './frsim-driver.mjs';
+import { practiceField, SeekTurns } from './frsim-practice.mjs';
+import { stagedFuel } from './frsim-fuel-world.mjs';
 import { loadParams } from './frsim-params.mjs';
 import { FRSIM_4414, frsim4414 } from './frsim-4414-model.mjs';
 import { detectChance, LiveFlaws, liveFlawSettings } from './frsim-live-flaws.mjs';
@@ -106,6 +108,11 @@ async function main() {
     'record-demo': { type: 'string' },
     'demo-perturb': { type: 'string' },
     'demo-mix': { type: 'string' },
+    // A practice field (frsim-practice.mjs): --vary SEED moves the FUEL, the start and the HUB's roll-out;
+    // --vary-fuel keeps our usual start. --seek S: while exploring, a turn at a pile about every S seconds.
+    vary: { type: 'string' },
+    'vary-fuel': { type: 'boolean' },
+    seek: { type: 'string' },
     explore: { type: 'boolean' },
     rollout: { type: 'string' },
     'expert-route': { type: 'string' },
@@ -220,6 +227,7 @@ async function main() {
     JSON.parse(readFileSync(args['driver-policy'], 'utf8')), { explore: Boolean(args.explore), random: mulberry32(seed * 7919 + 29) });
   const demo = args['record-demo'] === undefined ? null : new DemoRecorder(
     { perturb: Number(args['demo-perturb'] ?? 0), mix: Number(args['demo-mix'] ?? 0), random: mulberry32(seed * 6151 + 3) });
+  if (driverPolicy && args.seek !== undefined) driverPolicy.seek = new SeekTurns(mulberry32(seed * 4073 + 11), Number(args.seek));
   let driverSeen = 0, demoSeen = 0;
   const planner = adaptive ? new AdaptiveCycles(ROBOTS['4414'].drive.maxSpeed,
       { teacher: metadata.transfer?.replay_teacher, weights: brain.weights ?? brain, policy: optionPolicy })
@@ -252,6 +260,12 @@ async function main() {
     const [x, z, yaw] = pose;
     playerPose = { x, z, yaw };
   }
+  // Drawn before the match so the start pose is known; the FUEL is moved once the game has staged it.
+  const practice = args.vary === undefined ? null : practiceField(mulberry32(Number(args.vary) * 9176 + 5), 400, stagedFuel().slice(0, -48));
+  if (practice && !args['vary-fuel']) {
+    const [x, z, yaw] = practice.start;
+    playerPose = { x, z, yaw };
+  }
   // Place the robot before it is loaded so physical preload FUEL stays in its hopper.
   const opponent = args.opponent ?? null;
   if (opponent && !['scorer', 'defense', 'hybrid'].includes(opponent)) throw new Error('--opponent is scorer, defense or hybrid');
@@ -264,6 +278,13 @@ async function main() {
     configure(game) {
       game.fuel.hubExitScale = hubExitScale;
       game.fuel.hubExitSpread = hubExitSpread * Math.PI / 180;
+      if (practice) {
+        game.fuel.hubExitScale *= practice.exitScale;
+        game.fuel.hubExitSpread = Math.max(0, Math.min(90, hubExitSpread + practice.exitSpread)) * Math.PI / 180;
+        const neutral = game.fuel.balls.filter(b => b.state === 'field' && Math.abs(b.pos.x) < 2);
+        practice.points.forEach(([x, z], k) => { if (neutral[k]) game.fuel._place(neutral[k], x, neutral[k].pos.y, z); });
+        planner?.world?.restage(game.fuel.balls.filter(b => b.state === 'field').map(b => [b.pos.x, b.pos.z]));
+      }
       if (args.benchmark && process.env.FRSIM_SHOTS) {
         const launch = game.fuel.launch.bind(game.fuel);
         game.fuel.launch = (b, pos, vel, info = {}) => {

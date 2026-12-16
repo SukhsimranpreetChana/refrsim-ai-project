@@ -77,6 +77,12 @@ export class FuelWorld {
     this.counts = { scored: 0, passed: 0, intaken: 0, camera_frames: 0 };
   }
 
+  /** Start from another layout: a practice field's FUEL ([x, z] each), known at the start as the game's own is. */
+  restage(points) {
+    this.d.fill(0);
+    for (const [x, z] of points) this.add(x, z, 1);
+  }
+
   add(x, z, amount) {
     const index = cellOf(x, z);
     if (index >= 0) this.d[index] += amount;
