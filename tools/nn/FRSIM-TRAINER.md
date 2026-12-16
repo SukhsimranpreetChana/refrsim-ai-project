@@ -1412,6 +1412,30 @@ It drives around empty for 6.7 s a match (8.3 in round 35). From the expert's po
 
 From round 20 the checks come every 12 rounds: every 5, they took a third of the time.
 
+Round 60 checked at 879 on our field and 767 on practice fields.
+
+**More replays (2026-12-16).** `frsim-driver.py moments FOLDER` adds every solo blue 4414 replay in a folder that scored at least `--least` (800). Seven more went in: 945 to 1,331 points. The seven matches over 1,000, by period, against round 60's check:
+
+| | AUTO | Transition | Shift 1 | Shift 2 | Shift 3 | Shift 4 | End Game |
+|---|---|---|---|---|---|---|---|
+| Matches over 1,000 (mean of 7) | 164 | 44 | 58 | 284 | 58 | 283 | 292 |
+| Our driver, round 60 (simulator) | 108 | 91 | 26 | 262 | 6 | 213 | 174 |
+
+(The HUD books the shots just after a HUB goes dark to the dark shift.) In End Game these players are away for 11 of the 30 s and home with an empty hopper for 0.2; our exploring driver is away for 16 and empty at home for 4.
+
+### Learning from players' moves: tried, off (2026-12-16)
+
+`frsim-lessons.mjs` turns a solo 4414 replay into steps in the shape of the driver's own rollouts: what it would have known, what the player did (retraced to a median 5 cm a step) and what came of it. `ppo --lesson-coef` then drew the driver toward a player's action only where the player did better than the driver's own critic expected, and only at the 40% of moments that made the most difference. Unaided, that picked End Game (55% of its moments), shift 4 (53%), the transition and AUTO, and little of shift 1. A driver that expects to do better than the players learns nothing from them.
+
+Two runs of 24 rounds from the same driver (round 60), 11 matches of 1,056-1,333 points as lessons:
+
+| Round 84, 40 held-out tracks | Our field | Practice FUEL and start | Best match |
+|---|---|---|---|
+| **Without lessons** | **887** (+145 ±11 on the route, better on 40 of 40) | **794** | 1,002 |
+| With lessons (0.05) | 812 | 765 | 907 |
+
+With them it picked up less (994 FUEL a match against 1,060) and its worst match was 440. Single moves from another player's line do not fit the line the driver is on. The replays stay in use as places to start practice from, where it finds its own way on. `--lesson-coef` is 0 by default.
+
 ## Before the first run
 
 Set up FRSim, ViGEmBus, `vgamepad` and Tesseract as described in [frsim-4414-checkpoint.md](frsim-4414-checkpoint.md). Then find the capture rectangle of the FRSim window. The examples use `0,0,2560,1384`.

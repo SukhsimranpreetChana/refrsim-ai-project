@@ -59,6 +59,30 @@ class DriverTest(unittest.TestCase):
         self.assertNotIn('learned_driver', driver.focus_params())
         self.assertIn('full_return', driver.focus_params())
 
+    @unittest.skipUnless(importlib.util.find_spec('torch'), 'needs the PyTorch environment')
+    def test_players_teach_only_where_they_did_better(self):
+        import types
+        import torch
+
+        class Expects:
+            """A driver that expects `level` FUEL more from every moment on."""
+            def __init__(self, level):
+                self.level = level
+
+            def __call__(self, obs):
+                return None, torch.full((len(obs),), self.level * driver.REWARD_SCALE)
+
+        steps = [{'match_t': 140 + k / 6, 'obs': [0.] * driver.OBS_DIM, 'action': [6, 6, 0, 0],
+                  'sim': {'fuel': 5 * max(0, k - 50), 'intaked': 0, 'passes': 0, 'x': -6., 'z': 0., 'home': 0, 'hopper': 0}} for k in range(100)]
+        match = [{'steps': steps, 'final': 250, 'cut': False}]
+        args = types.SimpleNamespace(gamma=1., lam=.9)
+        judge = lambda level: driver.judge_lessons(torch, Expects(level), match, args, 'cpu', 0., torch.tensor(.02))[2]
+        worse, better = judge(0), judge(10000)
+        self.assertGreater(worse.max().item(), 0)
+        self.assertLessEqual((worse > 0).float().mean().item(), driver.LESSON_SHARE + .01, msg='only the standout moments')
+        self.assertLessEqual(worse.max().item(), driver.LESSON_CAP)
+        self.assertEqual((better[:-1] > 0).sum().item(), 0, msg='a driver that expects to do better learns nothing from them')
+
     def test_the_saved_driver_is_mostly_for_our_field(self):
         self.assertEqual(driver.blend(800, 600), 750)
         self.assertGreater(driver.blend(841.1, 715.4), driver.blend(842.9, 659.9))

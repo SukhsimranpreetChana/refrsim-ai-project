@@ -19,11 +19,17 @@ own recent matches and from replays, such as an expert's with 300 FUEL waiting a
 counts at once (STOCK), not only when it is shot a minute later. Practice runs the physics at 48 steps a second
 (PRACTICE_HZ), which plays the same 65% faster; every check runs at the game's 120.
 
+Other players' matches are places to start practice from (moments), and can be lessons too (--lesson-coef, off: at .05 it
+scored 812 on unseen tracks where the same 24 rounds without them scored 887). From each moment of a replay the driver's own critic says what the
+driver would expect to score; only where the player did better is the driver drawn toward what the player did there, the
+more the better they did. Where it already plays better than them a replay teaches nothing, so as it improves the
+lessons switch themselves off. They are also weak beside its own play and fade.
+
   .venv\\Scripts\\python tools/nn/frsim-driver.py demos --matches 300                # the route, undisturbed
   .venv\\Scripts\\python tools/nn/frsim-driver.py demos --matches 200 --perturb .15  # knocked off its path
   .venv\\Scripts\\python tools/nn/frsim-driver.py bc
   .venv\\Scripts\\python tools/nn/frsim-driver.py dagger --rounds 6 --matches 150
-  .venv\\Scripts\\python tools/nn/frsim-driver.py moments REPLAY.frcreplay ...        # moments from replays
+  .venv\\Scripts\\python tools/nn/frsim-driver.py moments REPLAY.frcreplay ...        # moments and lessons from replays
   .venv\\Scripts\\python tools/nn/frsim-driver.py ppo --rounds 200                   # continues where it stopped
   .venv\\Scripts\\python tools/nn/frsim-driver.py eval                               # 40 tracks it never trained on
   .venv\\Scripts\\python tools/nn/frsim-driver.py report
@@ -38,6 +44,7 @@ import os
 import random
 import shutil
 import statistics
+import struct
 import subprocess
 import sys
 import tempfile
@@ -50,6 +57,10 @@ NN = ROOT / 'tools' / 'nn'
 RUN = ROOT / 'runs' / 'driver'
 DEMOS = RUN / 'demos'
 MOMENTS = RUN / 'moments'
+LESSONS = RUN / 'lessons'
+LESSON_CAP = 2.
+LESSON_SHARE = .4  # at most this share of the players' moments: the ones that made the most difference
+LESSON_LEAST = 1000  # points a match needs to be worth learning from
 PERIOD_STARTS = {'auto': 0, 'transition': 23, 'shift1': 33, 'shift2': 58, 'shift3': 83, 'shift4': 108, 'endgame': 133}
 SAVED = NN / 'frsim-driver-policy.json'
 FOCUS = NN / 'frsim-focus.json'
@@ -489,8 +500,22 @@ def moments(args):
     replay = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(replay)
     MOMENTS.mkdir(parents=True, exist_ok=True)
-    for path in args.replays:
-        out, frames, starts = [], list(replay.read_keyframes(path)), {}
+    paths = [p for given in args.replays for p in (sorted(Path(given).glob('*.frcreplay')) if Path(given).is_dir() else [Path(given)])]
+    added = 0
+    for path in paths:
+        if not path.exists():
+            print(f'{path}: no such file. Give the path of a replay you saved, or a folder of them, such as your Downloads.')
+            continue
+        try:
+            frames = list(replay.read_keyframes(path))
+        except (ValueError, KeyError, IndexError, TypeError, struct.error) as error:
+            print(f'{path.name}: skipped, {error}')
+            continue
+        score = next((f[2] for f in reversed(frames) if f[2]), 0)
+        if '4414' not in path.name or score < args.least:
+            print(f'{path.name}: skipped, ' + (f'blue scored {score}, under {args.least}' if '4414' in path.name else 'not a 4414 match'))
+            continue
+        out, starts = [], {}
         for t, phase, *_ in frames:
             starts.setdefault(phase, t)
         # Some replays begin with the 3 s countdown. A period's first keyframe comes up to 1.3 s into it, so the
@@ -509,9 +534,52 @@ def moments(args):
                         'fuel': [[round(x, 2), round(z, 2)] for x, y, z in fuel if y < .12 and abs(x) < 8.3 and abs(z) < 4.1]})
         (MOMENTS / f'replay-{Path(path).stem}.json').write_text(json.dumps({'replay': Path(path).name, 'moments': out}))
         home = lambda m: sum(x < ZONE_LINE for x, _ in m['fuel'])
-        print(f'{Path(path).name}: {len(out)} moments; ' + ', '.join(
-            f'{m["phase"]} {m["t"]:.0f} s: {home(m)} FUEL at home, {m["hopper"]} aboard' for m in out[::max(1, len(out) // 8)]))
-    return 0
+        if score >= LESSON_LEAST:
+            LESSONS.mkdir(parents=True, exist_ok=True)
+            done = subprocess.run(['node', '--import', (ROOT / 'tools/node-env.mjs').as_uri(), str(NN / 'frsim-lessons.mjs'),
+                                   str(path), str(LESSONS / f'{path.stem}.json')], cwd=ROOT, capture_output=True, text=True)
+            if done.returncode:
+                print(f'{path.name}: no lessons, {done.stderr.strip().splitlines()[-1] if done.stderr else "unknown error"}')
+        added += 1
+        print(f'{path.name}: {score} points, {len(out)} moments; ' + ', '.join(
+            f'{home(m)} FUEL at home and {m["hopper"]} aboard as {name} lights'
+            for name, at in (('shift 2', 58), ('shift 4', 108)) for m in [min(out, key=lambda m: abs(m['t'] - at))]))
+    print(f'{added} replay{"" if added == 1 else "s"} added.'
+          + (' Training starts some of its practice from them from its next round on.' if added else ''))
+    return 0 if added else 1
+
+
+def load_lessons():
+    """Every lesson: one list of steps per match, and one for its mirrored opening."""
+    out = []
+    for path in sorted(LESSONS.glob('*.json')) if LESSONS.exists() else []:
+        try:
+            out += [m for m in json.loads(path.read_text()) if m['steps'] and len(m['steps'][0]['obs']) == OBS_DIM]
+        except ValueError:
+            continue  # being written
+    return out
+
+
+def judge_lessons(torch, net, lessons, args, device, shape, spread):
+    """How much better than the driver's own critic expects each moment of the players' matches turned out, in the
+    spread of the driver's own surprises this round: (observations, actions, weights 0-LESSON_CAP, match times)."""
+    obs = torch.tensor([s['obs'] for m in lessons for s in m['steps']], dtype=torch.float32, device=device)
+    acts = torch.tensor([s['action'] for m in lessons for s in m['steps']], dtype=torch.long, device=device)
+    with torch.no_grad():
+        values = net(obs)[1]
+    better, at = [], 0
+    for m in lessons:
+        n = len(m['steps'])
+        adv, _ = gae(step_rewards(m['steps'], m['final'], shape, args.gamma, m['cut']), values[at:at + n].tolist(),
+                     args.gamma, args.lam, values[at + n - 1].item() if m['cut'] else 0.)
+        better += adv
+        at += n
+    better = torch.tensor(better, dtype=torch.float32, device=device) / (spread + 1e-8)
+    # Good players beat the driver's expectations nearly everywhere at first (83-97% of moments), and learning from all
+    # of it would be copying them. Only their standout moments count, and only above what the driver would manage.
+    bar = max(0., torch.quantile(better, 1 - LESSON_SHARE).item())
+    weights = (better - bar).clamp(0, LESSON_CAP)
+    return obs, acts, weights, [s['match_t'] for m in lessons for s in m['steps']]
 
 
 def clips(rnd, count):
@@ -541,7 +609,7 @@ def clips(rnd, count):
 
 # ---------------------------------------------------------------------------------------------------- ppo
 
-def ppo_update(torch, net, opt, rollouts, args, device, shape=1.):
+def ppo_update(torch, net, opt, rollouts, args, device, shape=1., lessons=None, pull=0.):
     rollouts = [r for r in rollouts if r['steps']]
     f = torch.nn.functional
     obs = torch.tensor([s['obs'] for r in rollouts for s in r['steps']], dtype=torch.float32, device=device)
@@ -568,6 +636,13 @@ def ppo_update(torch, net, opt, rollouts, args, device, shape=1.):
     advs = torch.tensor(advs, dtype=torch.float32, device=device)
     rets = torch.tensor(rets, dtype=torch.float32, device=device)
     explained = 1 - ((rets - values).var() / (rets.var() + 1e-8)).item()
+    taught = {}
+    if lessons and not args.value_only:
+        lesson_obs, lesson_acts, better, times = judge_lessons(torch, net, lessons, args, device, shape, advs.std())
+        taught = {name: round((better[[a <= t < b for t in times]] > 0).float().mean().item(), 2)
+                  for name, (a, b) in {'auto': (0, 20), 'transition': (23, 33), 'shift1': (33, 58), 'shift2': (58, 83),
+                                       'shift3': (83, 108), 'shift4': (108, 133), 'endgame': (133, 163)}.items()}
+        taught['weight'] = round(better.mean().item(), 3)
     advs = (advs - advs.mean()) / (advs.std() + 1e-8)
     n, stats, stopped = len(acts), [], args.value_only
     for _ in range(args.epochs):
@@ -586,6 +661,13 @@ def ppo_update(torch, net, opt, rollouts, args, device, shape=1.):
                 if pile.any():
                     # A turn at a pile wasn't the driver's choice, so it only teaches what turned out better than expected.
                     loss = loss - args.seek_coef * (a.clamp(0, 3) * logp)[pile].sum() / len(idx)
+                if taught and pull:
+                    # Where a player did better than the driver expects to: a nudge toward how they drove. Whether to
+                    # fire stays the driver's (the replays don't show a held trigger).
+                    pick = torch.randint(len(better), (args.minibatch // 4,), device=device)
+                    drive = sum(f.log_softmax(l, -1).gather(-1, lesson_acts[pick, i:i + 1]).squeeze(-1)
+                                for i, l in enumerate(split(torch, net(lesson_obs[pick])[0])[:3]))
+                    loss = loss - pull * (better[pick] * drive).mean()
             opt.zero_grad()
             loss.backward()
             torch.nn.utils.clip_grad_norm_(net.parameters(), .5)
@@ -594,7 +676,7 @@ def ppo_update(torch, net, opt, rollouts, args, device, shape=1.):
     ent, _, clipped = (statistics.fmean(s[i] for s in stats) for i in range(3))
     return {'decisions': n, 'entropy': round(ent, 3), 'kl': round(stats[-1][1], 4), 'clipped': round(clipped, 3),
             'explained': round(explained, 3), 'tried': round(tried.float().mean().item(), 3),
-            'paid': round((advs[tried] > 0).float().mean().item(), 3) if tried.any() else None}
+            'paid': round((advs[tried] > 0).float().mean().item(), 3) if tried.any() else None, 'taught': taught}
 
 
 def ppo(args):
@@ -612,6 +694,7 @@ def ppo(args):
             group['lr'] = args.lr  # this run's, not the saved one
         state = saved['state']
     else:
+        state['round'] = args.first_round
         start = Path(args.start) if args.start else RUN / 'best.pt'
         net.load(torch.load(start, map_location=device)['net'])
         print(f'Starting from {start.name}.', flush=True)
@@ -638,7 +721,8 @@ def ppo(args):
             return 1
         args.value_only = state['round'] <= args.value_rounds
         shape = args.shape_fade ** state['round']
-        stats = ppo_update(torch, net, opt, rollouts, args, device, shape)
+        stats = ppo_update(torch, net, opt, rollouts, args, device, shape, load_lessons() if args.lesson_coef else None,
+                           args.lesson_coef * args.lesson_fade ** max(0, state['round'] - args.lesson_from))
         export(net, current, {'stage': 'ppo', 'round': state['round']})
         save(torch, {'net': net.state_dict()}, RUN / 'ppo-current.pt')
         save(torch, {'net': net.state_dict(), 'opt': opt.state_dict(), 'state': state}, ckpt)
@@ -649,7 +733,8 @@ def ppo(args):
         print(f'Round {line["round"]}: exploring {line["score"]} on our field, {line["practice"]} on practice fields'
               f'{" (value only)" if args.value_only else ""}; moved {stats["kl"]}, critic explains {stats["explained"]:.0%}, '
               f'piles tried {stats["tried"]:.0%} of the time, {stats["paid"] or 0:.0%} of it paid; '
-              f'{(time.time() - started) / 60:.1f} min', flush=True)
+              + (f'learns from {stats["taught"]} of the players\' moments; ' if stats['taught'] else '')
+              + f'{(time.time() - started) / 60:.1f} min', flush=True)
         if state['round'] % args.eval_every == 0:
             line['check'], line['check_practice'] = check_driver(current, workers, f'PPO round {state["round"]}')
         line['minutes'] = round((time.time() - started) / 60, 1)
@@ -711,7 +796,8 @@ def main(argv=None):
     e.add_argument('--practice', action='store_true', help='the same tracks on practice fields')
     e.add_argument('--policy', default='')
     m = command('moments', 'take practice moments from FRSim replays of blue 4414')
-    m.add_argument('replays', nargs='+')
+    m.add_argument('replays', nargs='+', help='replay files, or folders of them')
+    m.add_argument('--least', type=int, default=800, help='skip matches in which blue scored less')
     r = command('ppo', 'learn by playing')
     r.add_argument('--rounds', type=int, default=200)
     r.add_argument('--matches', type=int, default=48, help='whole matches a round')
@@ -719,9 +805,13 @@ def main(argv=None):
     r.add_argument('--eval-every', type=int, default=12, help='rounds between checks (a check takes as long as two rounds)')
     r.add_argument('--value-rounds', type=int, default=3, help='first rounds train the value head only')
     r.add_argument('--start', default='', help='weights to start from (default: runs/driver/best.pt)')
+    r.add_argument('--first-round', type=int, default=0, help='with --start: the round those weights had reached')
     r.add_argument('--practice', type=float, default=.5, help='share of the matches on practice fields')
     r.add_argument('--seek', type=float, default=28, help='seconds between turns at a pile of its choosing (0: none)')
     r.add_argument('--seek-coef', type=float, default=.08, help='how strongly a turn that paid is learned')
+    r.add_argument('--lesson-coef', type=float, default=0., help="how strongly players' better moments draw it (0: not at all; .05 cost 75 points)")
+    r.add_argument('--lesson-fade', type=float, default=.99, help='what is left of that after each round')
+    r.add_argument('--lesson-from', type=int, default=0, help='the round the fading starts from')
     r.add_argument('--shape-fade', type=float, default=.985, help='what is left of every reward but the points, per round')
     r.add_argument('--lr', type=float, default=3.5e-4)
     r.add_argument('--gamma', type=float, default=.997, help='per decision (1/6 s): looks about 55 s ahead, a dark shift and the lit one after')
