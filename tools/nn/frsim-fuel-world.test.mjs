@@ -5,7 +5,7 @@ import { FuelWorld, stagedFuel } from './frsim-fuel-world.mjs';
 // The simulator's live camera (frsim-transfer.mjs observedState): 3.74 m behind the robot, 2.53 m up, facing +x.
 function cameraBehind(x, z) {
   const c = Math.cos(.5063), s = Math.sin(.5063);
-  return { center: [x - 3.7444, 2.5263, z + .0672], basis: [[0, 0, 1], [-s, -c, 0], [c, -s, 0]], focal: 553.59,
+  return { center: [x - 3.640, 2.5263, z], basis: [[0, 0, 1], [-s, -c, 0], [c, -s, 0]], focal: 553.59,
     optical_center: [639.5, 375.5], size: [1280, 692], mask: [567, 312, 713, 469] };
 }
 const sumNear = (world, x, z, r) => world.alongLine({ x, z }, { x, z }, r);

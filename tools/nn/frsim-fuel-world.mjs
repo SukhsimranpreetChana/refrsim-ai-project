@@ -9,7 +9,7 @@
 //   HUB       every FUEL we score comes back out of our HUB, 1-4 m past it (2001 rests in two real replays)
 //   passes    a pass lands near the alliance wall on the passer's side (254 landings in two real replays)
 // The camera then corrects each square it can see: live vision detects a FUEL there with a known chance
-// (frsim-live-flaws.mjs detectChance: by range, and almost never behind a HUB), so k detections out of an expected
+// (frsim-live-flaws.mjs detectChance: by range, and never believed behind a HUB), so k detections out of an expected
 // d * p say how far off the model's d is.
 import { readFileSync } from 'node:fs';
 import { BLUE, FUEL, HALF_L, HALF_W } from '../../js/constants.js';
@@ -31,7 +31,7 @@ const BODY = { front: .50, back: .50, half: .48 };
 // HUB returns and passes land about this long after the score or the shot.
 const HUB_DELAY_S = 1.2, PASS_DELAY_S = 1.6;
 // How fast a square's estimate moves toward what the camera says, per second at certain detection.
-const CAMERA_GAIN = 2.5;
+const CAMERA_GAIN = 2;
 
 const cellOf = (x, z) => {
   const i = Math.floor((x + HALF_L) / WORLD_CELL), j = Math.floor((z + HALF_W) / WORLD_CELL);

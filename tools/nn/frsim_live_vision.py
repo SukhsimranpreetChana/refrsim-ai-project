@@ -1,5 +1,8 @@
 """Screen estimates used by the 4414 live policy."""
 
+import json
+from pathlib import Path
+
 import numpy as np
 from PIL import Image
 from scipy.ndimage import distance_transform_edt, find_objects, label, maximum_filter
@@ -16,6 +19,17 @@ BUMP_HALF_DEPTH = 44.4 * INCH / 2
 BUMP_WIDTH = 73 * INCH
 BUMP_HEIGHT = 6.513 * INCH
 FUEL_RADIUS = .075
+# Packed FUEL lies about this far apart (the staged rows are 0.155 m apart).
+PACKED_PITCH = .157
+# Behind the far alliance's line, farther from the camera than this, yellow isn't taken for a pile: it's mostly that
+# side's human player's FUEL, up on their wall (15-60 FUEL a frame that weren't there).
+PACKED_RANGE = 7.
+FAR_ZONE_X = 4.
+PACKED_X, PACKED_Z = (a.ravel() for a in np.meshgrid(np.arange(-8.2, 8.21, PACKED_PITCH),
+                                                     np.arange(-3.98, 3.99, PACKED_PITCH), indexing='ij'))
+# Where FRSim puts 4414 for Left Trench: against the wall, with its intake along it (15 replays, to within 2 mm and
+# 0.1 degrees). The rear indicator can't be read there, so the heading was unknown for the first 1.2 s of every match.
+START = {'x': -3.757, 'z': -3.637, 'yaw': -1.583}
 
 
 def green_rail_trusted(phase, hub_lit):
@@ -36,32 +50,36 @@ def yellow(rgb):
             & (green >= .65 * red) & (green <= 1.07 * red))
 
 
-def hopper_fill(rgb, rail, projection=None, robot=None):
-    if rail is not None:
-        x, y = np.round(rail).astype(int)
-        # This region is above the green rail and inside 4414's 3rd-person hopper.
-        coverage = yellow(rgb[y - 36:y - 5, x - 38:x + 38]).mean()
-        return round(float(np.clip((coverage - .025) / .52, 0, 1)), 3)
-    if projection is None:
-        return None
-    # Read from the projected body when the scoring indicator is off.
-    rx, rz = robot
-    pixels, _ = project(np.array([[rx, .55, rz], [rx, .72, rz]]), *projection)
-    values = [yellow(rgb[y - 12:y + 12, x - 38:x + 38]).mean()
-              for x, y in np.round(pixels).astype(int)
-              if 38 <= x <= rgb.shape[1] - 38 and 12 <= y <= rgb.shape[0] - 12]
-    return round(float(np.clip((max(values) - .02) / .56, 0, 1)), 3) if values else None
+HOPPER = json.loads((Path(__file__).parent / 'frsim-hopper.json').read_text(encoding='utf-8'))
+HOPPER_X, HOPPER_Z = (a.ravel() for a in np.meshgrid(np.arange(-.45, .451, .075), np.arange(-.45, .451, .075), indexing='ij'))
+HOPPER_RING = np.digitize(np.hypot(HOPPER_X, HOPPER_Z), HOPPER['rings'])
+HIGH_FILL = .85     # a load this big bulges above the TRENCH
+HOPPER_PATCH = 3    # pixels each way averaged around a point
 
 
-def high_hopper_fuel(rgb, projection, x, z):
-    if projection is None:
+def hopper_fill(rgb, projection, robot):
+    """How full the hopper looks: 0 empty, 1 full (115 FUEL). It looks over the whole robot, whichever way it faces.
+
+    Until 2026-12-16 it looked at one patch above the rear light bar. Facing the camera's way that is the hopper, but
+    from most sides it isn't: the reading was off by 35 FUEL on average, and a full hopper read under half in 52% of
+    frames. The robot left home loaded, and drove around with FUEL it thought it had shot."""
+    if projection is None or robot[0] is None or robot[1] is None:
         return None
-    pixels, _ = project(np.array([[x, .74, z]]), *projection)
-    u, v = np.round(pixels[0]).astype(int)
-    if not 36 <= u <= rgb.shape[1] - 36 or not 10 <= v <= rgb.shape[0] - 10:
+    inside = HOPPER_RING < len(HOPPER['rings'])
+    x, z, ring = robot[0] + HOPPER_X[inside], robot[1] + HOPPER_Z[inside], HOPPER_RING[inside]
+    pixels, _ = project(np.concatenate([np.column_stack((x, np.full(len(x), h), z)) for h in HOPPER['heights']]), *projection)
+    u, v = np.rint(pixels).astype(int).T
+    r = HOPPER_PATCH
+    left, top = max(0, u.min() - r), max(0, v.min() - r)
+    window = rgb[top:v.max() + r + 1, left:u.max() + r + 1]
+    if min(window.shape[:2]) <= 2 * r + 1:
         return None
-    # A positive read is evidence of a bulging load. The net can hide it from other angles.
-    return bool(yellow(rgb[v - 10:v + 10, u - 36:u + 36]).mean() >= .24)
+    total = np.pad(yellow(window).astype(float), ((1, 0), (1, 0))).cumsum(0).cumsum(1)
+    u, v = np.clip(u - left, r, window.shape[1] - r - 1), np.clip(v - top, r, window.shape[0] - r - 1)
+    share = (total[v + r + 1, u + r + 1] - total[v - r, u + r + 1] - total[v + r + 1, u - r] + total[v - r, u - r]) / (2 * r + 1) ** 2
+    seen = np.concatenate([[row[ring == k].mean() for k in range(len(HOPPER['rings']))] for row in share.reshape(-1, len(x))])
+    hidden = np.tanh(np.array(HOPPER['w1']) @ ((seen - HOPPER['mean']) / HOPPER['sd']) + HOPPER['b1'])
+    return round(float(np.clip(np.dot(HOPPER['w2'], hidden) + HOPPER['b2'], 0, 1)), 3)
 
 
 def fuel_surface_depth(center, rays):
@@ -82,6 +100,43 @@ def fuel_surface_depth(center, rays):
     return depth
 
 
+def fuel_surface_height(x, z):
+    """The height of a FUEL's centre at (x, z): on the carpet, or on a BUMP's slope."""
+    slope = np.clip(1 - np.abs(np.abs(x) - HUB_X) / BUMP_HALF_DEPTH, 0, 1)
+    ramp = (np.abs(z) >= HUB_HALF_WIDTH) & (np.abs(z) <= HUB_HALF_WIDTH + BUMP_WIDTH)
+    return FUEL_RADIUS + np.where(ramp, BUMP_HEIGHT * slope, 0.)
+
+
+def packed_fuel(mask, radius, projection):
+    """FUEL in yellow patches wider than one FUEL: a packed pile shows no separate round shapes to find. Returns its
+    points, one per PACKED_PITCH square of carpet under the patches, and the patches themselves."""
+    center, basis, focal = projection
+    patch = np.zeros(mask.shape, bool)
+    v, u = np.nonzero(radius >= 1.8)
+    rays = np.column_stack(((np.column_stack((2. * u, 2. * v)) - OPTICAL_CENTER) / focal, np.ones(len(u)))) @ basis
+    down = rays[:, 1] < -.075
+    v, u, rays = v[down], u[down], rays[down]
+    if len(v):
+        wide = radius[v, u] >= 1.25 * FUEL_RADIUS * focal / (2 * fuel_surface_depth(center, rays))
+        patch[v[wide], u[wide]] = True
+    if not patch.any():
+        return np.empty((0, 2)), patch
+    # Back out to the patch's edge, which is as far from its core as the core's own radius.
+    reach = int(radius[patch].max()) + 2
+    v, u = np.nonzero(patch)
+    box = np.s_[max(0, v.min() - reach):v.max() + reach + 1, max(0, u.min() - reach):u.max() + reach + 1]
+    away, (row, column) = distance_transform_edt(~patch[box], return_indices=True)
+    patch[box] = mask[box] & (away <= radius[box][row, column] + .5)
+    points = np.column_stack((PACKED_X, fuel_surface_height(PACKED_X, PACKED_Z), PACKED_Z))
+    pixels, depth = project(points, center, basis, focal)
+    u, v = np.rint(pixels / 2).astype(int).T
+    near = (np.hypot(PACKED_X - center[0], PACKED_Z - center[2]) < PACKED_RANGE) | (np.abs(PACKED_X) < FAR_ZONE_X)
+    ahead = np.nonzero(near & (depth > .4) & (u >= 0) & (u < mask.shape[1]) & (v >= 0) & (v < mask.shape[0]))[0]
+    u, v = u[ahead], v[ahead]
+    under = patch[v, u] & (radius[v, u] >= .8 * FUEL_RADIUS * focal / (2 * depth[ahead]))
+    return points[ahead[under]][:, [0, 2]], patch
+
+
 def visible_fuel(rgb, projection, rail):
     """Estimate visible ball centers above the field surface."""
     if projection is None:
@@ -98,6 +153,7 @@ def visible_fuel(rgb, projection, rail):
     left, top, right, bottom = avoid
     mask[top // 2:bottom // 2, left // 2:right // 2] = False
     radius = distance_transform_edt(mask)
+    packed, patch = packed_fuel(mask, radius, projection)
     peaks, _ = label((radius >= 1.5) & (radius == maximum_filter(radius, size=5)))
     px = np.array([(x.start + x.stop - 1, y.start + y.stop - 1) for y, x in find_objects(peaks)],
                   dtype=float).reshape(-1, 2)
@@ -106,13 +162,14 @@ def visible_fuel(rgb, projection, rail):
     pixels, rays = px[downward], rays[downward]
     depth = fuel_surface_depth(center, rays)
     points = center + depth[:, None] * rays
-    widths = radius[np.rint(pixels[:, 1] / 2).astype(int), np.rint(pixels[:, 0] / 2).astype(int)]
+    v, u = np.rint(pixels[:, 1] / 2).astype(int), np.rint(pixels[:, 0] / 2).astype(int)
+    widths = radius[v, u]
     expected = FUEL_RADIUS * focal / (2 * depth)
     on_field = ((np.abs(points[:, 0]) < 8.25) & (np.abs(points[:, 2]) < 4.02)
-                & (widths >= expected * .36) & (widths <= expected * 2.1))
+                & (widths >= expected * .36) & (widths <= expected * 2.1) & ~patch[v, u])
     camera = {'center': center.tolist(), 'basis': basis.tolist(), 'focal': focal,
               'optical_center': OPTICAL_CENTER.tolist(), 'size': FIELD_SIZE, 'mask': avoid}
-    return np.round(points[on_field][:, [0, 2]], 3).tolist(), camera
+    return np.round(np.concatenate((points[on_field][:, [0, 2]], packed)), 3).tolist(), camera
 
 
 class LiveVision:
@@ -154,17 +211,20 @@ class LiveVision:
             if rail is None:
                 # The teal trim locates the hopper for the fill reading and the FUEL mask. Its heading isn't used.
                 rail, _ = body_rail(rgb, self.tracker.projection, (x, z), self.heading.predict(timestamp))
+        if (phase == 'auto' and measured_heading is None and self.heading.angle is None and x is not None
+                and abs(x - START['x']) < .20 and abs(z - START['z']) < .12):
+            measured_heading, marker = START['yaw'], 'start'
         yaw, omega, yaw_source, yaw_age = self.heading.observe(timestamp, measured_heading, marker)
         if x is not None:
             reach = .40 * abs(np.cos(yaw)) + .48 * abs(np.sin(yaw)) if yaw is not None else .40
             relative = x + HOME_CLEAR_X_M - .50 - reach
             inside = bool(relative < 0) if abs(relative) >= .14 else None
         fuel, camera = visible_fuel(rgb, self.tracker.projection, rail)
+        fill = hopper_fill(rgb, self.tracker.projection, (x, z))
         return {'position_x_m': round(float(x), 3) if x is not None else None,
                 'position_z_m': round(float(z), 3) if z is not None else None,
                 'position_source': source, 'tags': tags, 'inside_blue_zone': inside,
                 'chassis_visible': rail is not None or marker == 'violet_rear_rail', 'velocity_mps': velocity,
                 'yaw_rad': yaw, 'omega_rad_s': omega, 'yaw_source': yaw_source, 'yaw_age_s': yaw_age,
-                'hopper_fill': hopper_fill(rgb, rail, self.tracker.projection, (x, z)),
-                'high_hopper_fuel': high_hopper_fuel(rgb, self.tracker.projection, x, z),
+                'hopper_fill': fill, 'high_hopper_fuel': fill is not None and fill >= HIGH_FILL,
                 'fuel': fuel, 'camera': camera}

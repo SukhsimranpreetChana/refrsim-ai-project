@@ -2,8 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { BLUE } from '../../js/constants.js';
 import { ROBOTS } from '../../js/robotConfigs.js';
-import { DRIVER_OBS_DIM, DemoRecorder, DriverPolicy, HEADINGS, HEADS, RouteThroughDriver, SPEEDS, actionFor, clearAhead,
-  driverCommand, driverObservation, fuelViews, passClear } from './frsim-driver.mjs';
+import { DRIVER_OBS_DIM, DemoRecorder, DriverPolicy, HEADINGS, HEADS, RouteThroughDriver, SPEEDS, actionFor, clearAhead, driverCommand, driverObservation, fuelViews, passClear, Unstick } from './frsim-driver.mjs';
 import { ExpertCycles } from './frsim-expert-cycles.mjs';
 import { FuelWorld } from './frsim-fuel-world.mjs';
 import { PARAMS } from './frsim-params.mjs';
@@ -122,6 +121,29 @@ test('knocks and shared turns start after the opening, about as often as asked',
   }
   assert.ok(Math.abs(driven / frames - .6) < .08, `the driver drives ${(100 * driven / frames).toFixed(0)}%`);
   assert.ok(knocks / 20 > 12 && knocks / 20 < 30, `${knocks / 20} knocks a match`);
+});
+
+test('a driver pushing at something that gives no way backs off, another way each time', () => {
+  const stick = new Unstick(), push = [6, 2], moves = [];
+  for (let k = 0; k < 60; k++) moves.push(stick.update({ x: -5.5, z: 2 }, k / 6, push));
+  assert.equal(moves.findIndex(Boolean), 8, 'after 1.2 s of getting nowhere');
+  const first = moves[8];
+  assert.ok(SPEEDS[first[1]] > .3, 'away from where it pushed');
+  assert.ok(first[2] === 4 || first[2] === 28, 'turning 45 degrees, to come loose');
+  assert.ok(new Set(moves.slice(8, 30).filter(Boolean).map(m => m.slice(0, 2).join())).size >= 7, 'then every other way, still stuck');
+  const loose = new Unstick();
+  for (let k = 0; k <= 8; k++) loose.update({ x: -5.5, z: 2 }, k / 6, push);
+  const away = [9, 10, 11, 12].map(k => loose.update({ x: -5.5, z: 2 + .2 * (k - 8) }, k / 6, push));
+  assert.ok(away.every(m => m?.join() === first.join()), 'a way that gives is kept for 0.8 s');
+  assert.equal(loose.update({ x: -5.5, z: 3.2 }, 14 / 6, push), null, 'and then the driver drives again');
+  const driving = new Unstick(), standing = new Unstick(), dry = new Unstick(), scoring = new Unstick(), here = { x: -6, z: 1 };
+  const times = Array.from({ length: 60 }, (_, k) => k / 6);
+  assert.equal(times.findIndex(t => dry.update(here, t, [6, 6, 0, 1], { lit: true, score: 40 })), 24, 'lit and scoring nothing for 4 s');
+  assert.ok(times.every(t => scoring.update(here, t, [6, 6, 0, 1], { lit: true, score: 40 + Math.floor(t) }) === null), 'a volley goes on');
+  for (let k = 0; k < 60; k++) {
+    assert.equal(driving.update({ x: -7 + .1 * k, z: 1 }, k / 6, [12, 6]), null, 'one that moves is left alone');
+    assert.equal(standing.update({ x: -6, z: 1 }, k / 6, [6, 6]), null, 'and so is one standing to shoot');
+  }
 });
 
 test('the live runner plays the saved driver only when learned_driver is on', () => {

@@ -60,6 +60,15 @@ class HudScore(TestCase):
         self.assertNotIn(2921, seen)
         self.assertEqual(seen[-1], 4)
 
+    def test_the_menu_before_a_match_is_not_a_score(self):
+        # 2026-12-16: the Winter Pass level sits where the HUD's score goes, and read as 32 until AUTO passed it.
+        reads = [(None, None, {'blue': 32}), (None, None, {'blue': 32}), ('starting', 20, {'blue': 32, 'red': 0}),
+                 ('starting', 20, {'blue': 32, 'red': 0}), ('auto', 20, {'blue': 0, 'red': 0}), ('auto', 19, {'blue': 0, 'red': 0}),
+                 ('auto', 18, {'blue': 6, 'red': 0}), ('auto', 18, {'blue': 6, 'red': 0})]
+        seen = confirmed_scores(self.match, reads)
+        self.assertNotIn(32, seen)
+        self.assertEqual(seen[-1], 6)
+
     def test_a_stuck_misread_gives_way_to_real_readings(self):
         hud = self.match.LiveHud(ScriptedPool([]))
         hud.confirmed, hud.score_time = {'blue': 2921}, {'blue': 0.}

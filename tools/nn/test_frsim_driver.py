@@ -45,6 +45,18 @@ class DriverTest(unittest.TestCase):
         self.assertAlmostEqual(driver.stock(at(162, 0, 300, 100), at(162, 0, 300, 100)['sim']), driver.STOCK * driver.SHOTS_PER_S,
                                msg='a second before the end only a second of shots is worth anything')
 
+    def test_practice_robots_differ_a_little_but_can_all_pick_fuel_up(self):
+        import json
+        import random
+        rng = random.Random(3)
+        for _ in range(200):
+            args = driver.vary_robot(rng)
+            zone, flaws = json.loads(args[1])['zone'], json.loads(args[3])
+            self.assertEqual((args[0], args[2]), ('--frsim-intake', '--live-flaws'))
+            # At 0.65 m ahead round 348 scored 333: the bumper keeps FUEL 0.58 m from the robot's centre.
+            self.assertTrue(.68 <= zone['ahead'] <= .74 and .46 <= zone['side'] <= .54 and 40 <= zone['rate'] <= 60)
+            self.assertTrue(.12 <= flaws['act_delay_s'] <= .27)
+
     def test_a_cut_match_keeps_its_worth(self):
         self.assertEqual(driver.gae([0.], [0.], 1., 1., after=5.)[1], [5.])
 
@@ -84,8 +96,10 @@ class DriverTest(unittest.TestCase):
         self.assertEqual((better[:-1] > 0).sum().item(), 0, msg='a driver that expects to do better learns nothing from them')
 
     def test_the_saved_driver_is_mostly_for_our_field(self):
-        self.assertEqual(driver.blend(800, 600), 750)
-        self.assertGreater(driver.blend(841.1, 715.4), driver.blend(842.9, 659.9))
+        self.assertEqual(driver.blend(800, 600, 700), 715)
+        self.assertGreater(driver.blend(841.1, 715.4, 700), driver.blend(842.9, 659.9, 700))
+        self.assertGreater(driver.blend(1070, 1050, 940), driver.blend(1070, 1050, 890), 'a weaker robot decides between level ones')
+        self.assertEqual(driver.weaker_robot(72601), driver.weaker_robot(72604), 'the same for every driver')
 
     def test_returns_and_advantages(self):
         self.assertEqual(driver.returns([1., 0., 2.], 1.), [3., 2., 2.])

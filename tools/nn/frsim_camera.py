@@ -13,7 +13,9 @@ FIELD_SIZE = (1280, 692)
 OPTICAL_CENTER = np.array([639.5, 375.5])
 FOCAL_LENGTH_PX = 553.59
 YAW, PITCH = np.deg2rad([180.062, -29.009])
-FOLLOW_OFFSET = np.array([3.7444, 2.5263, -.0672])
+# Straight behind the robot. Until 2026-12-16 it was 3.744 m back and 0.067 m to one side, so live positions were 0.10 m
+# and 0.07 m off in every match with a replay (954 and 972 frames of two matches, and the start of all 40 that day).
+FOLLOW_OFFSET = np.array([3.640, 2.5263, 0.])
 HOME_CLEAR_X_M = 4.742  # Alliance line plus 0.5 m for the bumper footprint.
 
 

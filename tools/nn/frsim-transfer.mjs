@@ -20,24 +20,25 @@ import { practiceField, SeekTurns, startMoment, takeMoment } from './frsim-pract
 import { stagedFuel } from './frsim-fuel-world.mjs';
 import { loadParams } from './frsim-params.mjs';
 import { FRSIM_4414, frsim4414 } from './frsim-4414-model.mjs';
-import { detectChance, LiveFlaws, liveFlawSettings } from './frsim-live-flaws.mjs';
+import { liveVision, LiveFlaws, liveFlawSettings } from './frsim-live-flaws.mjs';
 
 const shiftNames = ['transition', 'shift1', 'shift2', 'shift3', 'shift4', 'endgame'];
 const defaultPolicy = 'js/nn/shared/all-robot-model.json';
 const tick = Math.round(DECISION_DT / PHYSICS_DT);
 const blueHubX = +Field.hubCenter(BLUE).x.toFixed(3);
 
-// vision: the chance a FUEL in the image is detected, (x, z, camera) => p; the simulator's own camera detects 74%.
-function observedState(game, rnd, occlusion, vision = null) {
+// eyes: 0 the simulator's own camera, which detects 74% of the FUEL in its image; 1 live vision; 2 as it was until 2026-12-16.
+function observedState(game, rnd, occlusion, eyes = 0) {
   const { robot, match, fuel } = game;
   const noise = scale => (rnd() - .5) * 2 * scale;
   const x = robot.pos.x, z = robot.pos.z;
   const f = rnd() < .90 ? 1 : -1;
   const c = Math.cos(.5063), s = Math.sin(.5063);
-  const camera = { center: [x - f * 3.7444, 2.5263, z + f * .0672],
+  const camera = { center: [x - f * 3.640, 2.5263, z],
     basis: [[0, 0, f], [-s * f, -c, 0], [c * f, -s, 0]], focal: 553.59,
     optical_center: [639.5, 375.5], size: [1280, 692], mask: [567, 312, 713, 469] };
   const balls = [];
+  const vision = eyes ? liveVision(fuel.balls.filter(b => b.state === 'field' && !b.held && b.pos.y < .25).map(b => [b.pos.x, b.pos.z]), eyes === 2) : null;
   for (const ball of fuel.balls) {
     const p = ball.pos;
     if (ball.state === 'field' && !ball.held && p.y < .25 && seen(p.x, p.z, camera)
@@ -363,7 +364,7 @@ async function main() {
         return;
       }
       if (step % interval || !(game.match.isAuto || game.match.isTeleop)) return;
-      const current = observedState(game, rnd, args['hopper-occlusion'], liveFlaws?.live_vision ? detectChance : null);
+      const current = observedState(game, rnd, args['hopper-occlusion'], liveFlaws?.live_vision);
       let state = delayedFrame && priorObservation?.phase === current.phase ? priorObservation : current;
       if (delayedFrame) state.frame_age_ms = Math.round(1_000 * (current.capture_s - state.capture_s));
       priorObservation = current;

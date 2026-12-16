@@ -122,7 +122,7 @@ def schema_for_target():
 def match_command(seed, weights):
     base = ['node', '--import', (ROOT / 'tools/node-env.mjs').as_uri(), str(NN / 'frsim-transfer.mjs'),
             '--benchmark', '--solo-feed', '--drive', 'analog']
-    common = ['--pose=-3.7415,-3.414,-.2803', '--policy', str(ROOT / 'js/nn/shared/all-robot-model.json'),
+    common = ['--pose=-3.757,-3.637,-1.583', '--policy', str(ROOT / 'js/nn/shared/all-robot-model.json'),
               '--adapter', str(NN / 'frsim-4414-transfer-heads.json'), '--seed', str(seed),
               '--delay-frame', '--hopper-occlusion', '--live']
     if TARGET == 'route':

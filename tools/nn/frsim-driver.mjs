@@ -125,6 +125,59 @@ export function clearAhead(robot, input, { vx, vz }) {
   return tight.free(x, z) && tight.free(px, pz) && (input.trench_open === true || !underTrench(px, pz, .12));
 }
 
+const FREE_PUSH = .25, STUCK_M = .12, STUCK_S = 1.2, IDLE_S = 4, BACK_OFF_S = .8, GIVES_S = .4, TURN_STEPS = 4;
+
+/**
+ * Backs the robot off when it is stuck, turning as it goes: it has pushed for a while without moving, or stood for
+ * longer with our HUB lit and nothing scored. The same view gives the same choice, so nothing else ends it: in one
+ * simulated match it wedged between our TOWER's uprights, 17 degrees round from how it went in, and stayed there from
+ * shift 4 to the end (740 points, 0 in End Game). A way that gives nothing is left for the next at once.
+ */
+export class Unstick {
+  constructor() {
+    this.from = null;       // where and when it last got anywhere
+    this.pushing = null;    // since when it has pushed there
+    this.score = null;      // the last score, and when it last rose
+    this.move = null;       // the way out: { choice: [right, forward, heading], at, until, x, z }
+    this.tries = 0;
+  }
+
+  /** The speeds and heading to choose in place of the driver's, or null. lit: our HUB is. score: ours on the HUD. */
+  update({ x, z }, now, [i, j], { yaw = 0, lit = false, score = null } = {}) {
+    if (!this.score || (score ?? 0) > this.score.points) this.score = { points: score ?? 0, t: now };
+    const move = this.move;
+    if (move) {
+      const gives = Math.hypot(x - move.x, z - move.z) > .05;
+      if (now < move.until && (gives || now - move.at < GIVES_S)) return move.choice;
+      if (!gives && this.tries % 8) return this.backOff(x, z, now, yaw);
+      this.move = this.from = null;
+    }
+    if (!this.from || Math.hypot(x - this.from.x, z - this.from.z) > STUCK_M) {
+      this.from = { x, z, t: now };
+      this.pushing = null;
+    }
+    if (Math.hypot(SPEEDS[i], SPEEDS[j]) < FREE_PUSH) this.pushing = null;
+    else this.pushing ??= now;
+    const idle = lit && now - Math.max(this.from.t, this.score.t) >= IDLE_S;
+    if (!idle && !(this.pushing !== null && now - this.pushing >= STUCK_S)) return null;
+    // Straight back first, then to either side of that; a way with room to go before one without.
+    const back = Math.round(Math.atan2(-SPEEDS[j], -SPEEDS[i]) / (Math.PI / 4));
+    const ways = [0, 1, -1, 2, -2, 3, -3, 4].map(n => (back + n) * Math.PI / 4);
+    const open = way => tight.free(x + .5 * Math.cos(way), z + .5 * Math.sin(way));
+    this.ways = [...ways.filter(open), ...ways.filter(way => !open(way))];
+    this.tries = 0;
+    return this.backOff(x, z, now, yaw);
+  }
+
+  backOff(x, z, now, yaw) {
+    const way = this.ways[this.tries++ % 8];
+    const facing = Math.round(yaw / (2 * Math.PI / HEADINGS)) + (this.tries % 2 ? TURN_STEPS : -TURN_STEPS);
+    this.move = { at: now, until: now + BACK_OFF_S, x, z,
+      choice: [nearest(.6 * Math.cos(way)), nearest(.6 * Math.sin(way)), ((facing % HEADINGS) + HEADINGS) % HEADINGS] };
+    return this.move.choice;
+  }
+}
+
 /** Whether a pass home is safe now: out of our zone with our HUB dark, and still lined up where the robot is heading. */
 export function passClear(robot, input, { vx, vz, omega }) {
   const { x, z } = robot.pos;

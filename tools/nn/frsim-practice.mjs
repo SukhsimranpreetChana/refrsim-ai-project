@@ -16,8 +16,9 @@ const robots = new NavGrid(.43);
 const PITCH = .156;
 const ROBOT_CLEAR = .68;
 const HUB_X = Math.abs(Field.hubCenter(BLUE).x);
-// Robot centres on the starting line: under a TRENCH (4414's usual start), beside a BUMP, in front of the HUB.
-const STARTS = [[-3.7415, -3.414], [-3.7415, 3.414], [-4.66, -1.524], [-4.66, 1.524], [-4.66, 0]];
+// Robot centres on the starting line: under a TRENCH (4414's usual start, and its mirror), beside a BUMP, in front of
+// the HUB. Under a TRENCH the robot is against the wall, its intake along it (frsim_live_vision.py START).
+const STARTS = [[-3.757, -3.637], [-3.757, 3.637], [-4.66, -1.524], [-4.66, 1.524], [-4.66, 0]];
 
 /**
  * A practice field. count: FUEL staged in the neutral zone. real: its own staged [x, z] positions, some of which stay.
@@ -28,7 +29,8 @@ export function practiceField(random, count, real = []) {
   const key = (x, z) => `${Math.round(x / PITCH)},${Math.round(z / PITCH)}`;
   const points = [];
   const [sx, sz] = random() < .4 ? STARTS[0] : STARTS[Math.floor(STARTS.length * random())];
-  const start = [sx, sz + (Math.abs(sz) < 3 ? .3 * (random() - .5) : 0), .5 * (random() - .5)];
+  const trench = Math.abs(sz) > 3;
+  const start = [sx, sz + (trench ? 0 : .3 * (random() - .5)), trench ? Math.sign(sz) * 1.583 : .5 * (random() - .5)];
   const put = (x, z) => {
     // Not under the robot either: a pile there wedged it for a whole match.
     if (Math.hypot(x - start[0], z - start[1]) < ROBOT_CLEAR) return false;

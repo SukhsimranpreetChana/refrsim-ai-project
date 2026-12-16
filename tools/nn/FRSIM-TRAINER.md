@@ -1494,6 +1494,58 @@ From the players' own moments, round 138 scores 283 in shift 2 (round 84: 258; t
 
 By period: AUTO 108, transition 88, shift 1 28, shift 2 278, shift 3 9, shift 4 254, End Game 250. From the players' own moments: 303 in shift 2 (they 305), 255 in shift 4 (314), 207 in End Game (270). The corrected intake is worth about 20-40 of the points gained since round 84's 887; the rest is learned (round 84 scores 902 in the same simulator). The same simulator puts the route about 12% above its live scores, so expect less than 1,015 live. It has not played live yet.
 
+### Its first live batch: 614, because it played on bad information (2026-12-16)
+
+40 matches of the learned driver, PPO round 20 (2b87dad; rounds 84 and 348 were committed but not merged into the checkout that played). `frsim-match.py` now prints the round: `Learned driver active, round N.`
+
+| Points by period | AUTO | Transition | Shift 1 | Shift 2 | Shift 3 | Shift 4 | End Game | Match |
+|---|---|---|---|---|---|---|---|---|
+| Live (37 full matches, FRSim's results screens) | 45 | 81 | 13 | 190 | 3 | 175 | 108 | 614 |
+| The same driver in the simulator that trained it | 103 | 93 | 26 | 269 | 6 | 214 | 193 | 904 |
+| ...with the live errors below put in | 59 | 83 | 13 | 253 | 5 | 221 | 178 | 811 |
+
+Of the other three, two stood still from 0:03 of AUTO to the end (80 and 71 on the HUD), and the last one's results screen wasn't captured (627 on the HUD).
+
+A recorded live match (2026-12-14, 17:27) and its replay gave 972 camera frames with the true FUEL, load and pose. Live vision was wrong in five ways:
+
+1. **It couldn't see a packed pile.** It looked for separate round FUEL, and a pile is one yellow patch. In the first 2 s of AUTO it found 0.1 of the 400 staged FUEL a frame, so the world model erased them (448 to 128 before the robot got there) and the driver turned round halfway across. `visible_fuel` now also fills patches wider than one FUEL: 92% of the staged pile, 77-92% of any pile beyond 4 m (was 3-17%).
+2. **The hopper reading was off by 35 FUEL on average** (correlation with the true load 0.35). It looked at one patch above the rear light bar, which is the hopper from one side only. A full hopper read under half in 52% of frames. `hopper_fill` now looks over the whole robot through a small network (`frsim-hopper.json`): off by 16 on average, half the readings within 10, a full hopper under half in 13%.
+3. **Its "overfull" flag came on in 10-41% of frames** and switched the intake off whenever the robot drove toward home, in the middle of the AUTO sweep too. It now means a reading of 0.85 or more. The driver never had it in training, so it no longer gets it.
+4. **The position was 0.10 m and 0.07 m off, always the same way.** The follow camera is straight behind the robot, 3.64 m back (`FOLLOW_OFFSET`).
+5. **The heading was unknown for the first 1.2 s.** FRSim always puts 4414 at (-3.757, -3.637), facing -90.7 degrees, so live vision starts from that (`START`). The simulator had started it 0.22 m off the wall and facing the field.
+
+| The FUEL map in that match | Before | Now | The simulator's map now |
+|---|---|---|---|
+| FUEL in the wrong 1 m square, of about 400 | 183-254 | 147-207 | 168-221 |
+| FUEL in it that isn't there | 65-189 | 57-105 | 59-99 |
+| Hopper in shift 2 (true 0.40) | 0.15 | 0.37 | |
+
+Behind a HUB the world model now ignores the camera: believing it put 76 of the 79 FUEL there in the wrong square, not 46.
+
+**Standing still for two minutes.** Between the HUBs the follow camera is inside a HUB's net and reads no tag: the position is missing in 13-41% of frames within 0.8 m of the middle line there, and in under 1% everywhere else. The flipped camera is in the other HUB's net, and turning doesn't move it. `frsim_match_drive.py` now drives out sideways first (`leaving_the_net`).
+
+**Stuck.** The learned driver had no stall recovery. `Unstick` (frsim-driver.mjs) backs it off after 1.2 s of pushing without moving, or 4 s lit without moving or scoring, trying every way while turning. One simulated match wedged in our TOWER goes from 740 to 945.
+
+**"hud_score_misread_at_start" was the Winter Pass level.** The menu shows it where the HUD's score goes, and 37 of 40 matches began with a score of 32-34, so they didn't count. Scores read before the countdown are now dropped.
+
+**The simulator now plays with all of it** (`frsim-live-flaws.mjs`): both detectors' measured chances, the recorded hopper readings, the heading errors in step with the match, position gaps between the HUBs, the real start. With the old flaws in, AUTO, the transition and the dark shifts come within 14 points of live. The lit periods don't: 253, 221 and 178 against 190, 175 and 108. The live map then held far more FUEL at home that wasn't there (132 against 93 in shift 2), which the fixed vision shouldn't, but only a live batch can tell. For the rest, every practice match now varies the robot a little (`vary_robot`): its intake's reach, width and rate, its answer to the sticks, and a quarter of them start without a heading.
+
+Scores from before 2026-12-16 13:00 don't compare with later ones.
+
+| 40 held-out tracks, this simulator | Our field | Worst-best | Practice FUEL and start | A weaker robot |
+|---|---|---|---|---|
+| Round 20 (the batch) | 857 (±9) | 728-966 | | |
+| Round 348 (overnight, before all this) | 1,073 (±10) | 917-1,186 | 1,043 (±12) | 914 (±18) |
+| **Round 396 (saved)** | **1,073 (±10)**, 35 of 40 at 1,000 or more | 922-1,166 | **1,054 (±12)** | **920 (±16)** |
+
+Rounds 369-396 trained with the live errors and varied robots. They are level with round 348 on unseen tracks, so what today changed is what the robot sees, not how it plays. On the 24 check seeds round 396 looked 52 points better with the weaker robot (939 against 887); the held-out tracks put it at 6.
+
+The saved driver is now picked on three things (`blend`): 40% our field, 25% practice fields, 35% our field with one of three weaker robots (`weaker_robot`).
+
+**What to expect live.** The simulator with the batch's own errors in it still gave 811 where FRSim gave 614. If that ratio holds, round 396 scores about 800 live.
+
+**It only knows one order of shifts.** One weaker-robot match scored 2 in AUTO, so our HUB was lit in shifts 1 and 3 instead of 2 and 4; the driver passed and waited at the wrong times and scored 419. Playing alone we always win AUTO. Against opponents it has to learn both.
+
 ## Before the first run
 
 Set up FRSim, ViGEmBus, `vgamepad` and Tesseract as described in [frsim-4414-checkpoint.md](frsim-4414-checkpoint.md). Then find the capture rectangle of the FRSim window. The examples use `0,0,2560,1384`.

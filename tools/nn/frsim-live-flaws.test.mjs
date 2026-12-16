@@ -1,15 +1,20 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { detectChance, LIVE_FLAWS, LiveFlaws, liveFlawSettings } from './frsim-live-flaws.mjs';
+import { detectChance, LIVE_FLAWS, LiveFlaws, liveFlawSettings, liveVision } from './frsim-live-flaws.mjs';
 
-test('live vision sees near FUEL, rarely far FUEL, and almost never FUEL behind a HUB', () => {
+test('live vision finds packed piles, and the world model ignores what it finds behind a HUB', () => {
   // FRSim's chase camera behind a robot at (-7, 0), as the simulator places it.
   const c = Math.cos(.5063), s = Math.sin(.5063);
-  const camera = { center: [-7 - 3.7444, 2.5263, .0672], basis: [[0, 0, 1], [-s, -c, 0], [c, -s, 0]], focal: 553.59,
+  const camera = { center: [-7 - 3.640, 2.5263, 0], basis: [[0, 0, 1], [-s, -c, 0], [c, -s, 0]], focal: 553.59,
     optical_center: [639.5, 375.5], size: [1280, 692], mask: [567, 312, 713, 469] };
-  assert.equal(detectChance(-5.5, .5, camera), .71, '5.3 m from the camera');
-  assert.equal(detectChance(1.0, 2.0, camera), .32, '11.9 m away, clear of the HUB');
-  assert.equal(detectChance(-2.6, 0, camera), .01, 'behind the blue HUB');
+  assert.equal(detectChance(-5.5, .5, camera), .86, '5.2 m from the camera');
+  assert.equal(detectChance(1.0, 2.0, camera), .90, '11.8 m away, clear of the HUB');
+  assert.equal(detectChance(-2.6, 0, camera), 0, 'behind the blue HUB');
+  // A packed square 5 m away: the detector that looked for round shapes found a sixth of it.
+  const pile = Array.from({ length: 10 }, (_, k) => [-5.45 + .09 * (k % 5), .05 + .2 * Math.floor(k / 5)]);
+  assert.equal(liveVision(pile)(-5.4, .1, camera), .77);
+  assert.equal(liveVision(pile, true)(-5.4, .1, camera), .17);
+  assert.equal(liveVision([[-5.4, .1]], true)(-5.4, .1, camera), .85, 'FUEL by itself was found');
   assert.equal(LIVE_FLAWS.live_vision, 1);
   assert.equal(liveFlawSettings('{"live_vision":0}').live_vision, 0);
 });
@@ -67,7 +72,7 @@ test('a shift change reaches the controller late, and the true state is never ch
 
 test('pose gaps release every input, and a nearly empty hopper can read loaded', () => {
   const flaws = new LiveFlaws({ ...LIVE_FLAWS, start_delay_s: 0, hud_lag_s: 0, pose_gap_rate: 1, pose_gap_continue: 0,
-    hopper_false_high_neutral: 1, hopper_false_high_zone: 1, hopper_false_high_lines: 1 }, 1);
+    live_hopper: 0, hopper_false_high_neutral: 1, hopper_false_high_zone: 1, hopper_false_high_lines: 1 }, 1);
   const match = { isAuto: false, phaseTime: 40, t: 63 };
   const truth = frame(63, 'shift2', 100), shown = { ...truth, hopper_fill: .02 };
   assert.equal(flaws.frame(match, shown, truth, .02), true);
@@ -92,6 +97,48 @@ test('with a pose bridge, a pose gap hides the position and leaves the decision 
   assert.equal(flaws.due(63), null, 'nothing was released yet');
   flaws.idle(63);
   assert.equal(flaws.due(63).vx, 0);
+});
+
+test('the position drops out between the HUBs, where the follow camera is inside our HUB\'s net', () => {
+  const missing = (x, z) => {
+    const flaws = new LiveFlaws({ ...LIVE_FLAWS, start_delay_s: 0 }, 5);
+    let gaps = 0;
+    for (let k = 0; k < 3000; k++) {
+      const current = { ...frame(60 + k / 6, 'shift2', 90), position_x_m: x, position_z_m: z, fuel: [] };
+      const state = { ...current };
+      flaws.frame({ t: 60, isAuto: false, phaseTime: 40 }, state, current, .5, { bridge: true });
+      gaps += state.position_x_m == null;
+    }
+    return gaps / 3000;
+  };
+  assert.ok(missing(.3, .1) > .2 && missing(.3, .1) < .42);
+  assert.ok(missing(.3, .6) > .1 && missing(.3, .6) < missing(.3, .1));
+  for (const [x, z] of [[.3, 2], [3, .1], [-6, .1]]) assert.ok(missing(x, z) < .02);
+});
+
+test('the hopper reads as live vision reads it: near the load, sometimes well off', () => {
+  const read = (fill, live_hopper) => {
+    const flaws = new LiveFlaws({ ...LIVE_FLAWS, live_hopper }, 7);
+    return Array.from({ length: 3000 }, () => flaws.hopper(fill, live_hopper));
+  };
+  const mean = values => values.reduce((a, b) => a + b, 0) / values.length;
+  const off = (fill, live_hopper) => mean(read(fill, live_hopper).map(v => Math.abs(v - fill)));
+  assert.ok(mean(read(0, 1)) < .12, 'empty');
+  assert.ok(mean(read(.98, 1)) > .55, 'full');
+  assert.ok(off(.98, 1) < .7 * off(.98, 2), 'the reader before lost sight of a full hopper');
+  assert.ok([...read(.5, 1), ...read(0, 1), ...read(1, 1)].every(v => v >= 0 && v <= 1));
+});
+
+test('no heading at first where the light bar can\'t be read, when asked for', () => {
+  const flaws = new LiveFlaws({ ...LIVE_FLAWS, start_delay_s: .45, heading_start_s: 1.2 }, 3);
+  const at = t => {
+    const current = { ...frame(t, 'auto', 20), position_z_m: -3.6, yaw_rad: 1, true_yaw: 1 }, state = { ...current };
+    flaws.frame({ t, isAuto: true, phaseTime: t }, state, current, 0);
+    return state;
+  };
+  assert.equal(at(1.5).yaw_rad, null);
+  assert.equal(at(1.5).yaw_source, 'unknown');
+  assert.ok(Number.isFinite(at(1.8).yaw_rad));
 });
 
 test('the live heading is off as it was in real matches: usually a little, sometimes a lot and for a while', () => {

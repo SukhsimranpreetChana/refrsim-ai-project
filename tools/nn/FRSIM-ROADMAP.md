@@ -153,9 +153,12 @@ Where it starts, live mode, 24 seeds:
 - [x] Faster training: clips from saved and expert moments, credit for stock, 48 Hz physics. 1.3 minutes a round, was 3.3.
 - [x] The simulator takes FUEL as FRSim does, and its heading is off as it is live (2026-12-16). Scores before then don't compare.
 - [x] 1,000 points on average in the simulator: 1,015 on 40 unseen tracks (round 204).
+- [x] The learned driver's first live batch (2026-12-16): 614, against 904 in the simulator. Live vision missed packed piles, misread the hopper and was 12 cm off; all fixed, and the simulator now makes the same errors.
+- [ ] A live batch with the fixed vision. Compare its points by period with the simulator's, and save a replay or two: they show what is still wrong.
+- [ ] If the lit periods still fall short live (253, 221 and 178 in the simulator with the old errors, 190, 175 and 108 live), find why from those replays.
 - [ ] Shift 4 and End Game from the players' positions: 255 and 207 (round 204) against their 314 and 270.
 - [ ] Keep firing while driving: the players 13 a second, our robot 11.
-- [ ] Train the driver against opponents, for competitive play.
+- [ ] Train the driver against opponents, for competitive play. First train it with our HUB lit in shifts 1 and 3, as when the other side wins AUTO: it has never seen that order and scored 419 in it.
 - [x] AUTO and transition cycles on the world model (`auto_cycles`, 2026-12-15): -15 to -30 on 40 held-out tracks. The shooter idles about 12 s of AUTO and the transition, but the FUEL in front of our HUB is too thin to fill a hopper quickly. Next: get the second AUTO trip home before the post-AUTO gap with a part load, so the transition has room for a third trip to the middle of the field.
 - [ ] Confirm `pose_bridge_s` (1.0, in the focus model since 2026-12-14) live: the controller drives through position dropouts on a dead-reckoned position instead of stopping (simulator +5 ±14, AUTO +9, failed openings 32% -> 14%). Check the bridged frames in the logs (`bridged` in each proposal) and whether the robot hits anything while bridging.
 - [ ] Judge `opening_cut_s` live (3.5 s): it rescues the 14 in 80 openings where the hopper never reads full (+23 AUTO there), but the simulator gives the gain back in the transition (-11 ±13 on 120 tracks).

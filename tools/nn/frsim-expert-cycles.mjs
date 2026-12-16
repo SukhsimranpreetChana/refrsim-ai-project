@@ -22,7 +22,7 @@ function learnedBrain(extra = {}) {
 import { Recirculation } from './frsim-recirc.mjs';
 import { FieldDecisions } from './frsim-decisions.mjs';
 import { FuelWorld } from './frsim-fuel-world.mjs';
-import { DRIVER_DECIDE_S, DriverPolicy, actionFor, clearAhead, driverCommand, driverObservation, passClear } from './frsim-driver.mjs';
+import { DRIVER_DECIDE_S, DriverPolicy, Unstick, actionFor, clearAhead, driverCommand, driverObservation, passClear } from './frsim-driver.mjs';
 import { WindowEdges } from './frsim-edges.mjs';
 
 const episode = JSON.parse(readFileSync(new URL('./frsim-4414-expert-route.json', import.meta.url)));
@@ -194,6 +194,7 @@ export class ExpertCycles {
     this.demo = demo;
     this.driverAction = null;
     this.nextDriverDecision = -Infinity;
+    this.unstick = new Unstick();
     this.routeShaped = null;
     this.intakeHistory = [];
     this.scoreHistory = [];
@@ -473,7 +474,8 @@ export class ExpertCycles {
       phase: input.phase, t: this.matchTime(input), lights: input.hub_lights,
       x: robot.pos.x, z: robot.pos.z, yaw: Number.isFinite(input.yaw_rad) ? robot.yaw : 0, vx, vz,
       inside: input.inside_blue_zone === true, trenchOpen: input.trench_open === true,
-      fill: input.observed_hopper_fill ?? input.hopper_fill, high: input.high_hopper_fuel === true,
+      // high: never, as in all of the driver's training; live, it came on in 10-41% of frames and meant nothing to it.
+      fill: input.observed_hopper_fill ?? input.hopper_fill, high: false,
       intakeRecent: this.world.counts.intaken - this.intakeHistory[0][1],
       scoreRecent: this.scoreHistory.length ? this.scoreHistory.at(-1)[1] - this.scoreHistory[0][1] : 0,
       world: this.world,
@@ -482,14 +484,17 @@ export class ExpertCycles {
 
   /** A held driver choice as this frame's sticks, through the same clearance, intake and shot rules as the route. */
   driverSticks(robot, input, action) {
+    const away = this.unstick.update(robot.pos, input.capture_s, action,
+      { yaw: robot.yaw, lit: input.hub_lights?.blue === true, score: input.scores?.blue });
+    if (away) action = [...away, 0];      // (firing while it stands would hold its heading)
     const command = driverCommand(robot, input, action, this.speed, this.guard.previous?.omega);
     let ctl = keyboardCommand(robot, command, input, { analog: true, keyboardTurnRate: gamepadTurnRate,
-      scoreTiming: this.guard.solo.scoreTiming(robot, input), routeClear: clearAhead(robot, input, command) });
+      scoreTiming: this.guard.solo.scoreTiming(robot, input), routeClear: Boolean(away) || clearAhead(robot, input, command) });
     if (action[3] === 1 && passClear(robot, input, ctl.executed)) {
       ctl.keys.push('space');
       ctl.executed.pass = true;
     }
-    ctl.reasons.unshift('driver');
+    ctl.reasons.unshift('driver', ...(away ? ['driver_unstick'] : []));
     ctl.solo_plan = { kind: 'driver', target: { x: robot.pos.x + command.vx, z: robot.pos.z + command.vz }, action };
     if (this.live) ctl = this.live.shape(robot, input, ctl);
     this.guard.previous = ctl.executed;

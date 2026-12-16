@@ -164,6 +164,36 @@ class BreakawayTest(TestCase):
 
 
 class LiveRouteTest(TestCase):
+    def test_a_position_lost_inside_the_hub_net_is_driven_out_of_before_anything_else(self):
+        # 2026-12-16: two matches stood at midfield from AUTO to the end. Both cameras were inside a HUB's net there.
+        ahead, behind = {'basis': [[0, 0, 1], [0, -1, 0], [1, 0, 0]]}, {'basis': [[0, 0, -1], [0, -1, 0], [-1, 0, 0]]}
+        still = {'controls': {'keys': [], 'turn': 0., 'reasons': [], 'gamepad': {'right': 0., 'forward': 0., 'turn': 0.,
+                 'intake': False, 'score': False, 'outtake': False}, 'keyboard': {'keys': [], 'turn': 0.}}}
+        for x, z, speed, camera, right in ((.4, .9, 0., ahead, 1), (.4, .1, -1.2, ahead, -1), (-.4, -.5, 0., behind, 1),
+                                           (3.4, .1, 0., ahead, None), (.4, 2.4, 0., ahead, None)):
+            with self.subTest(x=x, z=z, speed=speed):
+                keyboard, clock = Keyboard(), [10.]
+                with patch('frsim_match_drive.time.monotonic', side_effect=lambda: clock[0]):
+                    drive = MatchDrive(keyboard, keyboard.window, 6., gamepad=Mock())
+                    try:
+                        drive.observe({'phase': 'auto', 'position_x_m': x, 'position_z_m': z, 'velocity_mps': [0., speed],
+                                       'camera': camera}, still, clock[0])
+                        rows = []
+                        for frame in range(1, 14):
+                            clock[0] = 10. + frame / 6
+                            rows.append(drive.observe({'phase': 'auto', 'position_x_m': None}, None, clock[0]))
+                    finally:
+                        drive.close('end')
+                leaving = [row for row in rows if row['reason'] == 'leaving_the_net']
+                if right is None:
+                    self.assertEqual(leaving, [])
+                    continue
+                self.assertGreaterEqual(len(leaving), 6)
+                self.assertTrue(all(row['gamepad']['right'] * right > .5 for row in leaving))
+                self.assertNotIn('camera_flip_for_tags', [event for row in leaving for event in row['events']])
+                self.assertIn('camera_flip_for_tags', [event for row in rows for event in row['events']],
+                              'then the camera search as before')
+
     def test_lost_pose_flips_the_camera_then_turns_to_find_tags(self):
         # Live, one match lost its pose at midfield in shift 3 and stood still for 55 s.
         for gamepad in (True, False):

@@ -12,6 +12,11 @@ CONTROL_AGE = .42
 # After the camera flips, a robot still without a pose turns in place to bring field tags into view.
 TAG_SEARCH_AFTER = 2.6
 TAG_SEARCH_TURN = .5
+# At midfield the follow camera, 3.7 m behind the robot, is inside a HUB's net and can't read a field tag; the flipped
+# camera is in the other HUB's. Two of 40 matches stood there from 0:03 of AUTO to the end (71 and 80 points). So a
+# robot that loses its position there drives out to the nearer side first: past 1.2 m the tags read again.
+NET_AHEAD, NET_BEHIND, NET_SIDE = .9, 2.8, 1.3
+NET_EXIT_STICK, NET_EXIT_S = .65, 1.3
 # FRSim ignores a translation stick under about 0.15, and a robot at rest needs about 0.3 to start:
 # in 12 replays of live matches 96 of 120 starts at 0.2 went nowhere. One AUTO pushed at 0.21 for
 # 20 s under the starting TRENCH without moving. A small command to a resting robot is raised to this.
@@ -227,6 +232,7 @@ class MatchDrive:
         self.turn_residual = 0.
         self.use_gamepad = gamepad is not None
         self.starting_motion = None
+        self.last_pose = None       # (time, x, z, z velocity, which way along x the camera looked)
 
     @property
     def abort_reason(self):
@@ -259,8 +265,24 @@ class MatchDrive:
         self.starting_motion = (*probe[:3], captured)
         return captured - probe[2] >= 1.
 
+    def net_exit(self, now):
+        """The stick that drives the robot out from between the HUBs, when that's where it lost its position."""
+        if self.last_pose is None or not self.use_gamepad:
+            return None
+        seen, x, z, speed, facing = self.last_pose
+        ahead = x * facing
+        if now - seen > NET_EXIT_S + 1.5 or not -NET_BEHIND < ahead < NET_AHEAD or abs(z) > NET_SIDE:
+            return None
+        side = 1. if z + .3 * speed >= 0 else -1.
+        return {'right': side * facing * NET_EXIT_STICK, 'forward': 0., 'turn': 0., 'intake': False, 'score': False,
+                'outtake': False}
+
     def observe(self, row, network, captured):
         now = time.monotonic()
+        if row.get('position_x_m') is not None and row.get('position_z_m') is not None:
+            camera = row.get('camera')
+            facing = -1. if camera and camera['basis'][2][0] < 0 else 1.
+            self.last_pose = now, row['position_x_m'], row['position_z_m'], (row.get('velocity_mps') or (0., 0.))[1], facing
         events = ['watchdog_release'] if self.lease.consume_expired() else []
         if events:
             self.starting_motion = None
@@ -278,6 +300,10 @@ class MatchDrive:
                 self.lost_at = now
             flip_delay = .52 if self.solo_feed else .85
             lost = row['position_x_m'] is None
+            leave = self.net_exit(now) if lost and now - self.lost_at < NET_EXIT_S and not self.flips else None
+            if leave is not None and self.lease.set([], captured, gamepad=leave):
+                return {'source': 'guard', 'reason': 'leaving_the_net', 'events': [*events, 'drive_out_of_the_net'],
+                        'gamepad': leave}
             if lost and now - self.lost_at >= flip_delay and now - self.last_flip >= 1.35 and self.flips < 2:
                 if self.lease.set(['v'], captured, duration=.08):
                     self.flips += 1

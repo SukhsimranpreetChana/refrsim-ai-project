@@ -70,7 +70,7 @@ function observation(snap, mirror, direction, rnd, yawOffset, omega, liveNoise) 
   const x = robot.pos.x, z = mirror * robot.pos.z;
   const c = Math.cos(.5063), s = Math.sin(.5063);
   const camera = {
-    center: [x - direction * 3.7444, 2.5263, z + direction * .0672],
+    center: [x - direction * 3.640, 2.5263, z],
     basis: [[0, 0, direction], [-s * direction, -c, 0], [c * direction, -s, 0]],
     focal: 553.59, optical_center: [639.5, 375.5], size: [1280, 692], mask: [567, 312, 713, 469],
   };

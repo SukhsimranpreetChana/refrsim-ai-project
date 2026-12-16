@@ -74,6 +74,7 @@ HELD_OUT_SEEDS = list(range(72625, 72665))
 TRAIN_SEEDS = list(range(90001, 99001))
 LIVE_BATCH_WORKERS = 4
 PRACTICE_WEIGHT = .25
+WEAKER_WEIGHT = .35
 # Reward per decision, in FUEL: 1 for each scored, and STOCK for each brought home or aboard that can still be shot,
 # paid back when it is shot or lost (potential-based, so it only moves credit earlier: the best play stays the same).
 # The rest fades out: more for pickups from piles, less for pushing a wall or driving around empty-handed.
@@ -115,7 +116,7 @@ def match_cmd(seed, extra):
     return ['node', '--import', (ROOT / 'tools/node-env.mjs').as_uri(), str(NN / 'frsim-transfer.mjs'),
             '--benchmark', '--solo-feed', '--drive', 'analog', '--expert-cycles',
             '--expert-route', str(NN / 'frsim-4414-live-route.json'),
-            '--params', json.dumps(focus_params(), separators=(',', ':')), '--pose=-3.7415,-3.414,-.2803',
+            '--params', json.dumps(focus_params(), separators=(',', ':')), '--pose=-3.757,-3.637,-1.583',
             '--policy', str(ROOT / 'js/nn/shared/all-robot-model.json'),
             '--adapter', str(NN / 'frsim-4414-transfer-heads.json'), '--seed', str(seed),
             '--delay-frame', '--hopper-occlusion', '--live', *extra]
@@ -378,33 +379,35 @@ def clone(torch, device, top, epochs, batch, lr, gamma, name='bc', start=None):
     return net
 
 
-def blend(ours, practice):
+def blend(ours, practice, weaker):
     """What a driver is kept for: mostly our field, which is the one FRSim plays, and partly finding FUEL that lies
     elsewhere. Live FUEL never rolls just as the simulator's does, and one lucky check on our field alone (843, 828 on
-    unseen tracks) would have shut out every driver that had learned to look for it."""
-    return round((1 - PRACTICE_WEIGHT) * ours + PRACTICE_WEIGHT * practice, 1)
+    unseen tracks) would have shut out every driver that had learned to look for it. And partly playing our field with a
+    weaker robot (weaker_robot), because the live one has scored less than the simulator's every time."""
+    return round((1 - PRACTICE_WEIGHT - WEAKER_WEIGHT) * ours + PRACTICE_WEIGHT * practice + WEAKER_WEIGHT * weaker, 1)
 
 
 def check_driver(path, workers, note):
-    """Greedy play on the check seeds, on our field and on practice fields; the saved driver is replaced when this one
-    beats it. Returns both scores."""
+    """Greedy play on the check seeds: on our field, on practice fields and with a weaker robot; the saved driver is
+    replaced when this one beats it. Returns the first two scores."""
     workers = workers_now(workers)
-    result, other = (summary(collect(path, [(s, vary) for s in CHECK_SEEDS], False, workers)) for vary in (False, True))
-    if not result['n'] or not other['n']:
+    result, other, weaker = (summary(collect(path, [{'seed': s, **job} for s in CHECK_SEEDS], False, workers))
+                             for job in ({}, {'vary': True}, {'weaker': True}))
+    if not result['n'] or not other['n'] or not weaker['n']:
         print(f'  check, {note}: no matches finished', flush=True)
         return None, None
     best = RUN / 'best.json'
     before = json.loads(best.read_text()).get('check', -math.inf) if best.exists() else -math.inf
-    score = blend(result['mean'], other['mean'])
+    score = blend(result['mean'], other['mean'], weaker['mean'])
     if score > before:
         saved = json.loads(Path(path).read_text(encoding='utf-8'))
-        about = {'note': note, 'check': score, 'ours': result['mean'], 'practice': other['mean']}
+        about = {'note': note, 'check': score, 'ours': result['mean'], 'practice': other['mean'], 'weaker': weaker['mean']}
         SAVED.write_text(json.dumps({**saved, **about}, separators=(',', ':')), encoding='utf-8')
         weights = Path(path).with_name(Path(path).stem.removesuffix('-policy') + '.pt')
         if weights.exists():
             shutil.copyfile(weights, RUN / 'best.pt')
         best.write_text(json.dumps({**about, 'by_phase': result['by_phase']}))
-    print(f'  check, {note}: {result["mean"]} on our field, {other["mean"]} on practice fields, together {score} '
+    print(f'  check, {note}: {result["mean"]} on our field, {other["mean"]} on practice fields, {weaker["mean"]} with a weaker robot, together {score} '
           f'(best {max(score, before)}{", saved" if score > before else ""}); takes {result["intaked"]} FUEL, drives empty '
           f'{result["empty_s"]} s a match; {result["by_phase"]}', flush=True)
     return result['mean'], other['mean']
@@ -440,15 +443,35 @@ def dagger(args):
 
 # ---------------------------------------------------------------------------------------------------- play
 
+def vary_robot(rng=random):
+    """A slightly different robot for one practice match. The simulator's is FRSim's as measured, but a driver trained on
+    it alone learned moves that only paid there: round 20 scored 904 in the simulator and 614 live (2026-12-16). With
+    every live error since found put in, the simulator still gave it 811. The reach stays over 0.68 m: the bumper holds
+    FUEL 0.58 m away, and at 0.65 m round 348 scored 333, not 1,080."""
+    intake = {'zone': {'ahead': round(rng.uniform(.68, .74), 3), 'side': round(rng.uniform(.46, .54), 3), 'height': .21,
+                       'rate': round(rng.uniform(40, 60))}}
+    return ['--frsim-intake', json.dumps(intake, separators=(',', ':')),
+            '--live-flaws', json.dumps({'act_delay_s': round(rng.uniform(.12, .27), 3),
+                                        'heading_start_s': rng.choice([0, 0, 0, 1.2])}, separators=(',', ':'))]
+
+
+def weaker_robot(seed):
+    """One of three robots that reach less far, answer later or take FUEL in more slowly, the same for every driver."""
+    ahead, side, rate, delay, blind = ((.685, .48, 45, .25, 0), (.70, .46, 60, .22, 1.2), (.69, .50, 40, .27, 0))[seed % 3]
+    return ['--frsim-intake', json.dumps({'zone': {'ahead': ahead, 'side': side, 'height': .21, 'rate': rate}}),
+            '--live-flaws', json.dumps({'act_delay_s': delay, 'heading_start_s': blind})]
+
+
 def play(job, policy_path, explore, out_dir, seek=0.):
-    """One match. job: a track; (track, True) for it on a practice field; or { seed, vary, moment, until, save, hz }."""
+    """One match. job: a track; (track, True) for it on a practice field; or { seed, vary, weaker, moment, until, save, hz }."""
     job = job if isinstance(job, dict) else dict(zip(('seed', 'vary'), job)) if isinstance(job, tuple) else {'seed': job}
     seed, vary = job['seed'], job.get('vary', False)
     out = Path(out_dir) / f'r{seed}_{random.randrange(1 << 30)}.json'
     extra = (['--driver-policy', str(policy_path), '--rollout', str(out)] + (['--explore'] if explore else [])
              + (['--vary', str(seed)] if vary else []) + (['--seek', str(seek)] if seek else [])
              + (['--moment', job['moment'], '--until', str(job['until'])] if job.get('moment') else [])
-             + (['--moments', str(job['save'])] if job.get('save') else []))
+             + (['--moments', str(job['save'])] if job.get('save') else []) + (vary_robot() if explore else [])
+             + (weaker_robot(seed) if job.get('weaker') else []))
     proc = subprocess.run(match_cmd(seed, extra), cwd=ROOT, capture_output=True, text=True,
                           env={**os.environ, 'SIM_HZ': str(job['hz'])} if job.get('hz') else None)
     if proc.returncode or not out.exists():
@@ -749,7 +772,8 @@ def report(args):
     best = RUN / 'best.json'
     if best.exists():
         b = json.loads(best.read_text())
-        print(f'Best driver ({b["note"]}): {b.get("ours", b["check"])} on our field, {b.get("practice", "-")} on practice fields; '
+        print(f'Best driver ({b["note"]}): {b.get("ours", b["check"])} on our field, {b.get("practice", "-")} on practice fields, '
+              f'{b.get("weaker", "-")} with a weaker robot; '
               f'saved as tools/nn/{SAVED.name}')
         print(f'  by period {b["by_phase"]}')
     for name, label in (('dagger.jsonl', 'correction rounds'), ('ppo.jsonl', 'PPO rounds')):

@@ -214,6 +214,16 @@ def read_scores_only(hud):
     return None, None, {side: try_read(read_score, hud, side, retry=True) for side in SIDES}
 
 
+def driver_version():
+    """Which learned driver this checkout plays, for the console. On 2026-12-16 a whole batch played round 20 while round
+    348 waited to be merged, and nothing said so."""
+    try:
+        saved = (Path(__file__).parent / 'frsim-driver-policy.json').read_text(encoding='utf-8')
+        return f', round {json.loads(saved)["round"]}'
+    except (OSError, ValueError, KeyError):
+        return ''
+
+
 def teleop_phase(clock):
     """The TELEOP period a countdown clock is in. It runs 140 -> 0 across the transition and every shift."""
     for low, phase in ((130, 'transition'), (105, 'shift1'), (80, 'shift2'), (55, 'shift3'), (30, 'shift4')):
@@ -393,6 +403,13 @@ class LiveHud:
         return None
 
     def read_scores(self, scores, ending):
+        if not ending and self.phase in (None, 'starting'):
+            # Nobody has scored yet. On 2026-12-16 the menu's Winter Pass level, where the HUD's score goes, was read
+            # as a score of 32-34 before 37 of 40 matches; AUTO lost those points and the matches didn't count.
+            self.confirmed.clear()
+            self.score_time.clear()
+            self.prior_scores.clear()
+            return
         ceiling = score_ceiling(self.phase, self.clock, self.teleop)
         if ending and self.end_scores is None:
             self.end_scores, self.ending_at = dict(self.confirmed), self.job_time
@@ -717,13 +734,13 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
                 action = driver.observe(row, None if waiting_for_route else network, captured)
                 # The heading tracker models this turn from when it was sent until the input lease expires.
                 turn_sent, turn_until = timestamp + row['frame_age_ms'] / 1000, timestamp + CONTROL_AGE
-                if selected_expert_route and not expert_route_started and action.get('gamepad') is not None:
+                if selected_expert_route and network and not expert_route_started and action.get('gamepad') is not None:
                     plan = (network['controls'].get('solo_plan') or {}).get('kind')
                     if plan in ('expert_cycle', 'expert_rejoin', 'driver'):
                         expert_route_started = True
                         log.emit('expert_route_start', accepted=True, capture_s=round(timestamp, 3), phase=phase,
                                  clock_s=row['clock_s'])
-                        print('Learned driver active.' if plan == 'driver' else 'Expert route active.', file=sys.stderr, flush=True)
+                        print(f'Learned driver active{driver_version()}.' if plan == 'driver' else 'Expert route active.', file=sys.stderr, flush=True)
                 if 'gamepad_no_motion_keyboard_fallback' in action['events']:
                     print('The starting pose stayed still with Xbox input. Switched to keyboard controls.',
                           file=sys.stderr, flush=True)

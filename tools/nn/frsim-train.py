@@ -63,7 +63,7 @@ MIN_HUD_SCORE_CHANGES = 5
 POST_END_CREDIT_MAX = 30
 CODE_PATHS = ['js', 'tools/nn', 'tools/node-env.mjs', 'tools/resolve-hook.mjs', 'tools/headless.mjs', 'package.json']
 # Live left-trench start used by the 549-point match; the simulator benchmark starts there too.
-SIM_POSE = '-3.7415,-3.414,-.2803'
+SIM_POSE = '-3.757,-3.637,-1.583'
 SIM_SEEDS = (72601, 72602, 72603, 72604, 72605, 72606, 72607, 72608)
 # `focus --sim`: the focus model in the simulator's live mode (frsim-transfer.mjs --live), on these seeds.
 FOCUS_SIM_SEEDS = tuple(range(72601, 72617))
