@@ -32,6 +32,18 @@ test('live flaw settings: the measured set, or overrides of it', () => {
   assert.throws(() => liveFlawSettings('{"hud_lag_s":-1}'), /non-negative/);
 });
 
+test('the clock says how long it has shown its second, as live', () => {
+  const flaws = new LiveFlaws({ ...LIVE_FLAWS, pose_gap_rate: 0, pose_gap_net: 0 }, 1), ages = [];
+  for (let k = 0; k < 14; k++) {
+    const t = 60 + k / 6, now = frame(t, 'shift2', 103 - Math.floor(t - 60)), shown = { ...now };
+    flaws.frame({ isAuto: false, phaseTime: t - 23, t }, shown, now, .5);
+    ages.push([shown.clock_s, +shown.clock_age_s.toFixed(2)]);
+  }
+  assert.deepEqual(ages[0], [103, 0]);
+  const turn = ages.findIndex(([clock]) => clock === 102);
+  assert.deepEqual(ages.slice(turn - 1, turn + 3), [[103, .99], [102, 0], [102, .17], [102, .33]]);
+});
+
 test('a command acts after FRSim\'s input lag, and only the newest one that arrived', () => {
   const flaws = new LiveFlaws({ ...LIVE_FLAWS, act_delay_s: .2 }, 1);
   flaws.send(10, { vx: 1 });
@@ -45,19 +57,22 @@ test('a command acts after FRSim\'s input lag, and only the newest one that arri
 test('the trainer is blind at the start of AUTO and while the HUD still shows AUTO', () => {
   const flaws = new LiveFlaws({ ...LIVE_FLAWS, pose_gap_rate: 0, hopper_false_high_neutral: 0, hopper_false_high_zone: 0, hopper_false_high_lines: 0, act_delay_s: 0 }, 1);
   const auto = t => ({ isAuto: true, phaseTime: t, t });
-  assert.equal(flaws.frame(auto(.3), frame(.3, 'auto', 20), frame(.3, 'auto', 20), .5), true);
+  assert.equal(flaws.frame(auto(.3), frame(.3, 'auto', 20), frame(.3, 'auto', 20), .5), 'late_start_frames');
   assert.deepEqual(flaws.due(.3), { vx: 0, vz: 0, omega: 0, intake: false, shoot: false, outtake: false, pass: false });
   assert.equal(flaws.frame(auto(1.0), frame(1.0, 'auto', 19), frame(1.0, 'auto', 19), .5), false);
   for (let t = 1.2; t < 20; t += .5) flaws.frame(auto(t), frame(t, 'auto', 20 - Math.floor(t)), frame(t, 'auto', 20 - Math.floor(t)), .5);
   const teleop = t => ({ isAuto: false, phaseTime: t - 23, t });
-  // The transition began at 23 s; the HUD shows it 0.7 s later, and until then the trainer waits.
+  // The transition began at 23 s; the trainer knows it 0.8 s later, and until then it waits, or holds the driver's first move.
   const early = frame(23.2, 'transition', 140);
-  assert.equal(flaws.frame(teleop(23.2), { ...early }, early, .5), true);
+  assert.equal(flaws.frame(teleop(23.2), { ...early }, early, .5), 'hud_wait_frames');
   assert.equal(flaws.counts.hud_wait_frames, 1);
+  const later = frame(23.4, 'transition', 140), coming = [];
+  flaws.frame(teleop(23.4), { ...later }, later, .5, { held: (phase) => { coming.push(phase); return { vx: -4 }; } });
+  assert.deepEqual([coming, flaws.due(23.4)], [['transition'], { vx: -4 }]);
   const seen = frame(24.0, 'transition', 139), shown = { ...seen };
   assert.equal(flaws.frame(teleop(24.0), shown, seen, .5), false);
   assert.equal(shown.phase, 'transition');
-  assert.equal(shown.clock_age_s, LIVE_FLAWS.clock_age_s);
+  assert.equal(+shown.clock_age_s.toFixed(2), .6, 'this second has shown since 23.4');
 });
 
 test('a shift change reaches the controller late, and the true state is never changed', () => {
@@ -76,7 +91,7 @@ test('pose gaps release every input, and a nearly empty hopper can read loaded',
     live_hopper: 0, hopper_false_high_neutral: 1, hopper_false_high_zone: 1, hopper_false_high_lines: 1 }, 1);
   const match = { isAuto: false, phaseTime: 40, t: 63 };
   const truth = frame(63, 'shift2', 100), shown = { ...truth, hopper_fill: .02 };
-  assert.equal(flaws.frame(match, shown, truth, .02), true);
+  assert.equal(flaws.frame(match, shown, truth, .02), 'pose_gap_frames');
   assert.equal(flaws.counts.pose_gap_frames, 1);
   assert.ok(shown.hopper_fill >= .30 && shown.hopper_fill <= .80);
   assert.equal(flaws.counts.false_high_frames, 1);
@@ -183,6 +198,21 @@ test('the score is seen late, and once not at all while our HUB was dark', () =>
   assert.equal(see({ score_lag_s: 2 }, false), 48);
   assert.equal(see({ score_lag_s: 2 }, true), 48, 'dim digits are read now');
   assert.equal(see({ score_lag_s: 2, score_dark: 1 }, true), 0);
+});
+
+test('a command with a glide is approached, any other acts at once', () => {
+  const flaws = new LiveFlaws({ ...LIVE_FLAWS, act_delay_s: .2 }, 1), cmd = { vx: 1, vz: 0, omega: 0, shoot: false };
+  flaws.send(0, { vx: -1, vz: 0, omega: 2, shoot: true, glide_s: .15 });
+  flaws.drive(cmd, .1, .01);
+  assert.deepEqual([cmd.vx, cmd.omega], [1, 0], 'not there yet');
+  for (let k = 0; k < 15; k++) flaws.drive(cmd, .2 + k * .01, .01);
+  assert.ok(Math.abs(cmd.vx - (-1 + 2 * Math.exp(-1))) < 1e-6, 'two thirds of the way after its time constant');
+  assert.deepEqual([cmd.omega, cmd.shoot], [2, true], 'turning and the trigger act at once');
+  flaws.send(.4, { vx: 2, vz: 1, omega: 0, shoot: false });
+  flaws.drive(cmd, .6, .01);
+  assert.deepEqual([cmd.vx, cmd.vz], [2, 1]);
+  flaws.drive(cmd, .7, .01);
+  assert.deepEqual([cmd.vx, cmd.vz], [2, 1], 'and stays');
 });
 
 test('the sticks\' dead zone cuts slow commands, unless they allow for it', () => {

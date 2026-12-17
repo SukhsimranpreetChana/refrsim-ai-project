@@ -162,37 +162,46 @@ class FakeMenu:
         pass
 
 
-def drive_frames(match, frames, menu):
-    """Run run_match over (capture time, HUD phase, clock) frames with the robot located on its start."""
+def drive_frames(match, frames, menu, coming=None, move=None, losing_focus=()):
+    """Run run_match over (capture time, HUD phase, clock) frames with the robot located on its start. coming: the period each
+    HUD phase counts down to; move: what the controller answers; losing_focus: the drivers, of those made, whose lease dies."""
     window = (1, 'Rebuilt Sim - Google Chrome')
     keyboard, pad, log = FakeKeyboard(window), FakePad(), FakeLog()
     args = SimpleNamespace(screen=(0, 0, 2560, 1384), fps=6., seconds=165., solo_feed=True, window_title='Rebuilt Sim',
                            drive_frame='camera', restart_key='r', breakdown_key='b')
     policy = SimpleNamespace(expert_route=None, adaptive_cycles=False, metadata={'checkpoint': 'test'}, gamepad=pad,
-                             decide=Mock(return_value=None))
+                             decide=Mock(return_value=move))
+    if coming:
+        policy.metadata['params'] = {'hold_starts': True, 'learned_driver': True}
     hud = Mock(confirmed={}, score_time={}, phase=None, match_seen_at=float('-inf'))
     states = iter(frames)
 
     def observe(_pixels, timestamp, _ending):
         _, phase, clock = next(states)
+        shown['phase'] = phase
         if phase in match.MATCH_PHASES:
             hud.match_seen_at = timestamp
         return {'phase': phase, 'clock_s': clock, 'end_confirmed': False, 'scores': {'blue': None},
                 'hub_lights': {'blue': None}}
 
     hud.observe.side_effect = observe
+    shown = {}
+    hud.coming_start.side_effect = lambda _: (coming or {}).get(shown.get('phase'))
     vision = Mock()
     vision.observe.return_value = {'position_x_m': -6.4, 'position_z_m': 1.5, 'yaw_rad': 0., 'camera': None,
                                    'hopper_fill': None, 'inside_blue_zone': True, 'velocity_mps': None}
-    driver = Mock(abort_reason=None, keys=Mock(return_value=[]), turn_seconds=Mock(return_value=None), last_turn=0.)
-    driver.observe.return_value = {'source': 'guard', 'events': []}
+    drivers = [Mock(abort_reason='focus_lost' if k in losing_focus else None, keys=Mock(return_value=[]),
+                    turn_seconds=Mock(return_value=None), last_turn=0.) for k in range(3)]
+    for driver in drivers:
+        driver.observe.return_value = {'source': 'guard', 'events': []}
+    driver = drivers[len(losing_focus)]
     frame = Image.new('RGB', CAPTURE_SIZE)
     with patch.object(match, 'LiveHud', return_value=hud), patch.object(match, 'LiveVision', return_value=vision), \
-            patch.object(match, 'MatchDrive', return_value=driver), patch.object(match, 'MenuSearch', return_value=menu), \
+            patch.object(match, 'MatchDrive', side_effect=drivers), patch.object(match, 'MenuSearch', return_value=menu), \
             patch.object(match, 'MatchMetrics', return_value=Mock()), patch.object(match, 'click_screen') as click, \
             patch.object(match, 'screen_images', return_value=iter((time, frame) for time, _, _ in frames)):
         result, _ = match.run_match(args, keyboard, policy, log, window=window, fresh=True)
-    return SimpleNamespace(result=result, keyboard=keyboard, pad=pad, log=log, driver=driver, click=click)
+    return SimpleNamespace(result=result, keyboard=keyboard, pad=pad, log=log, driver=driver, click=click, policy=policy)
 
 
 class Restart(TestCase):
@@ -227,6 +236,34 @@ class Restart(TestCase):
         self.assertEqual((run.pad.presses, run.keyboard.events), (0, []), 'no menu buttons during the match')
         self.assertEqual(run.result['start_pose']['capture_s'], 10.)
         self.assertEqual([call.args[0]['clock_s'] for call in run.driver.observe.call_args_list][:3], [20, 19, 19])
+
+    def test_the_first_move_is_held_through_the_countdown_and_the_pause_after_auto(self):
+        match = load_match()
+        frames = [(0., None, None), (5.5, None, None), (6., None, None), (7., 'starting', 3), (8.5, 'starting', 2), (9.5, 'starting', 1),
+                  (10., 'auto', 20), (10.5, 'auto', 19), (30.5, 'auto_scoring', 0), (31.5, 'auto_scoring', 0), (33.1, 'transition', 140)]
+        move = {'controls': {'reasons': ['driver'], 'keys': ['analog'], 'turn': 0, 'executed': {'shoot': False, 'pass': False},
+                             'solo_plan': {'kind': 'driver'}, 'gamepad': {'forward': 1., 'right': 0., 'turn': 0.}}}
+        run = drive_frames(match, frames, FakeMenu((1850., 1346.)), {'starting': 'auto', 'auto_scoring': 'transition'}, move)
+        asked = [call.args[0] for call in run.policy.decide.call_args_list]
+        self.assertEqual([(row['phase'], row['clock_s'], bool(row.get('hold_start'))) for row in asked],
+                         [('auto', 20, True)] * 3 + [('auto', 20, False), ('auto', 19, False)]
+                         + [('transition', 140, True)] * 2 + [('transition', 140, False)])
+        self.assertTrue(all(call.args[1] is move for call in run.driver.observe.call_args_list), 'and sent every time')
+        self.assertEqual(run.driver.observe.call_count, 8)
+        self.assertEqual(len([1 for kind, _ in run.log.rows if kind == 'held_start']), 1)
+        self.assertEqual(run.result['start_pose']['capture_s'], 10., 'the match still starts when AUTO does')
+        self.assertEqual(run.result['model_frames'], 3, 'a held move is not a decision')
+
+    def test_a_moment_out_of_focus_in_the_countdown_costs_only_the_held_move(self):
+        match = load_match()
+        frames = [(0., None, None), (5.5, None, None), (7., 'starting', 3), (8.5, 'starting', 2), (9.5, 'starting', 1),
+                  (10., 'auto', 20), (10.5, 'auto', 19), (11., 'auto', 19)]
+        move = {'controls': {'reasons': ['driver'], 'keys': ['analog'], 'turn': 0, 'executed': {'shoot': False, 'pass': False},
+                             'solo_plan': {'kind': 'driver'}, 'gamepad': {'forward': 1., 'right': 0., 'turn': 0.}}}
+        run = drive_frames(match, frames, FakeMenu((1850., 1346.)), {'starting': 'auto'}, move, losing_focus=(0,))
+        self.assertNotEqual(run.result['reason'], 'focus_lost')
+        self.assertEqual(run.result['model_frames'], 3, 'the match is driven by a new driver')
+        self.assertGreaterEqual(run.driver.observe.call_count, 3)
 
     def test_a_missed_start_restarts_at_once(self):
         match = load_match()

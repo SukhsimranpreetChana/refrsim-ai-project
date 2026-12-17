@@ -3,7 +3,7 @@ import { appendFileSync, readFileSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import { parseArgs } from 'node:util';
 import { mulberry32, runGame } from '../headless.mjs';
-import { BLUE, RED, PHYSICS_DT, TIMING } from '../../js/constants.js';
+import { BLUE, FUEL, HUB, RED, PHYSICS_DT, TIMING } from '../../js/constants.js';
 import { Field } from '../../js/field.js';
 import { ROBOTS } from '../../js/robotConfigs.js';
 import { DECISION_DT, cmdToAction } from '../../js/nn/obs.js';
@@ -15,11 +15,11 @@ import { ExpertCycles, expertPose, loadExpertRoute } from './frsim-expert-cycles
 import { AdaptiveCycles } from './frsim-adaptive-cycles.mjs';
 import { OptionPolicy, ROUTE_OBS_DIM, ROUTE_OPTIONS } from './frsim-option-policy.mjs';
 import { DemoRecorder, DriverPolicy, RouteThroughDriver } from './frsim-driver.mjs';
-import { PlayerPath } from './frsim-lessons.mjs';
-import { practiceField, SeekTurns, startMoment, takeMoment } from './frsim-practice.mjs';
+import { GuidedStart, PlayerPath } from './frsim-lessons.mjs';
+import { LateShift, practiceField, SeekTurns, startMoment, takeMoment } from './frsim-practice.mjs';
 import { stagedFuel } from './frsim-fuel-world.mjs';
 import { loadParams } from './frsim-params.mjs';
-import { FRSIM_4414, frsim4414 } from './frsim-4414-model.mjs';
+import { FRSIM_4414, FRSIM_FUEL, FRSIM_HUB, frsim4414, FrsimAim, FrsimHub } from './frsim-4414-model.mjs';
 import { liveVision, LiveFlaws, liveFlawSettings } from './frsim-live-flaws.mjs';
 
 const shiftNames = ['transition', 'shift1', 'shift2', 'shift3', 'shift4', 'endgame'];
@@ -137,6 +137,13 @@ async function main() {
     vary: { type: 'string' },
     'vary-fuel': { type: 'boolean' },
     seek: { type: 'string' },
+    // --guide LESSONS.json --guide-until T: while exploring, that player's path drives until T (frsim-lessons.mjs GuidedStart)
+    guide: { type: 'string' },
+    'guide-until': { type: 'string', default: '10' },
+    // --late-auto T: while exploring, AUTO is played at home as late in shift 2 until T (frsim-practice.mjs LateShift)
+    'late-auto': { type: 'string' },
+    // how much like the last one each exploring draw is (frsim-driver.mjs draw)
+    'explore-memory': { type: 'string', default: '0' },
     // --moments OUT writes a moment every 4 s from the transition on; --moment FILE#N starts from the Nth moment of
     // one, and --until T ends the match at match time T (the rollout says it was cut, so the trainer looks past it).
     moments: { type: 'string' },
@@ -154,7 +161,10 @@ async function main() {
     // (until 2026-12-09) got the distance but not the spread, so the dark-shift routes found a pile behind
     // the HUB half as big again as live's. 0.85 with turns of up to 80 degrees rests them 2.8 m past and
     // 1.1 m out. The expert's dense pile stopped them at 2.4 m.
-    'hub-exit-scale': { type: 'string', default: '0.85' },
+    'hub-exit-scale': { type: 'string', default: String(FRSIM_FUEL.exit) },
+    // FUEL's rolling resistance on the carpet, m/s2 (frsim-4414-model.mjs FRSIM_FUEL). 0.35 with --hub-exit-scale 0.85 is
+    // as the benchmark played until 2026-12-17
+    'fuel-roll': { type: 'string', default: String(FRSIM_FUEL.roll) },
     // The largest turn, in degrees either way, of a FUEL's direction as it leaves the HUB (js/fuel.js hubExitSpread).
     'hub-exit-spread': { type: 'string', default: '80' },
     // The 4414: 'frsim' plays as FRSim's (14 FUEL a second, 115 aboard: frsim-4414-model.mjs); 'physical'
@@ -167,6 +177,12 @@ async function main() {
     aim: { type: 'string', default: 'truth' },
     // Intake overrides for the FRSim 4414, as JSON: '{"squeeze":1.5}' (inches the roller grabs FUEL within).
     'frsim-intake': { type: 'string' },
+    // changes to when FRSim's HUB counts a FUEL (frsim-4414-model.mjs FRSIM_HUB), as JSON.
+    // {"count_s":0,"grace_s":3,"miss":0} is this game's own HUB, as the benchmark played until 2026-12-17
+    'frsim-hub': { type: 'string' },
+    // changes to how a change of velocity slows its shooter (frsim-4414-model.mjs FRSIM_AIM), as JSON. {"share":[[0,1]]}
+    // switches it off (its turret and flywheel still don't wait, as they did until 2026-12-17)
+    'frsim-aim': { type: 'string' },
     // changes to the FRSim 4414's drivetrain (frsim-4414-model.mjs FRSIM_DRIVE), as JSON
     'frsim-drive': { type: 'string' },
     // Play with the live system's measured flaws (frsim-live-flaws.mjs): a late AUTO start, FRSim's input
@@ -199,6 +215,11 @@ async function main() {
     ROBOTS['4414'] = frsim4414(ROBOTS['4414'], { ...FRSIM_4414, intake,
       drive: { ...FRSIM_4414.drive, ...(args['frsim-drive'] ? JSON.parse(args['frsim-drive']) : {}) } });
   }
+  const hubRule = { ...FRSIM_HUB, ...(args['frsim-hub'] ? JSON.parse(args['frsim-hub']) : {}) };
+  if (args.benchmark) HUB.scoreGrace = hubRule.grace_s;
+  if (args.benchmark) FUEL.rollDecel = Number(args['fuel-roll']);
+  let frsimHub = null;
+  const frsimAim = args.benchmark && args.shooter === 'frsim' ? new FrsimAim(PHYSICS_DT, args['frsim-aim'] ? JSON.parse(args['frsim-aim']) : {}) : null;
   if (!Number.isInteger(seed) || (pose && (pose.length !== 3 || !pose.every(Number.isFinite)))) {
     throw new Error('Expected integer --seed and optional --pose X,Z,YAW');
   }
@@ -267,10 +288,13 @@ async function main() {
   const driverPolicy = args['driver-policy'] === undefined ? null
     : args['driver-policy'] === 'route' ? new RouteThroughDriver()
     : args['driver-policy'].startsWith('player:') ? new PlayerPath(JSON.parse(readFileSync(args['driver-policy'].slice(7), 'utf8'))) : new DriverPolicy(
-    JSON.parse(readFileSync(args['driver-policy'], 'utf8')), { explore: Boolean(args.explore), random: mulberry32(seed * 7919 + 29) });
+    JSON.parse(readFileSync(args['driver-policy'], 'utf8')), { explore: Boolean(args.explore), random: mulberry32(seed * 7919 + 29),
+      memory: Number(args['explore-memory']) });
   const demo = args['record-demo'] === undefined ? null : new DemoRecorder(
     { perturb: Number(args['demo-perturb'] ?? 0), mix: Number(args['demo-mix'] ?? 0), random: mulberry32(seed * 6151 + 3) });
-  if (driverPolicy && args.seek !== undefined) driverPolicy.seek = new SeekTurns(mulberry32(seed * 4073 + 11), Number(args.seek));
+  if (driverPolicy && args.guide) driverPolicy.seek = new GuidedStart(JSON.parse(readFileSync(args.guide, 'utf8')), Number(args['guide-until']));
+  else if (driverPolicy && args['late-auto'] !== undefined) driverPolicy.seek = new LateShift(driverPolicy, Number(args['late-auto']));
+  else if (driverPolicy && args.seek !== undefined) driverPolicy.seek = new SeekTurns(mulberry32(seed * 4073 + 11), Number(args.seek));
   let driverSeen = 0, demoSeen = 0;
   const planner = adaptive ? new AdaptiveCycles(ROBOTS['4414'].drive.maxSpeed,
       { teacher: metadata.transfer?.replay_teacher, weights: brain.weights ?? brain, policy: optionPolicy })
@@ -369,6 +393,20 @@ async function main() {
             robotFuel[match.isAuto || match.phase === 'autoGap' ? 'auto' : shiftNames[match.shiftIndex()] ?? 'endgame'] += gain;
           }
         };
+        frsimHub = new FrsimHub(match.fuelEnteredHub, mulberry32(seed * 4423 + 41), hubRule);
+        match.fuelEnteredHub = (alliance, ball, time) => {
+          frsimHub.enter(alliance, ball, time, ball._speed ?? 0);
+          ball._shot = ball._speed = null;
+        };
+        // How fast the robot that fired it was going, for the misses. A physical robot's FUEL leaves by release().
+        for (const name of ['launch', 'release']) {
+          const fire = game.fuel[name].bind(game.fuel);
+          game.fuel[name] = (b, ...rest) => {
+            fire(b, ...rest);
+            const { by, robot } = rest.at(-1) ?? {};
+            b._speed = by === 'robot' && robot ? Math.hypot(robot.vel.x, robot.vel.z) : null;
+          };
+        }
       }
       if (!args.benchmark) teacherAuto(game.you.ai, game.match);
       if (args.relabel) {
@@ -378,6 +416,8 @@ async function main() {
       }
     },
     trace(game, step) {
+      frsimHub?.step(game.match.t);
+      frsimAim?.step(game.robot);
       if (args.benchmark) {
         const score = game.match.score[BLUE];
         fuelByPhase.auto = score.autoFuel;
@@ -387,14 +427,27 @@ async function main() {
           teleopFuel = score.teleFuel;
         }
       }
-      if (flaws) {
-        const arrived = flaws.due(game.match.t);
-        if (arrived) Object.assign(game.robot.cmd, arrived);
+      flaws?.drive(game.robot.cmd, game.match.t, PHYSICS_DT);
+      // A player's path drives for a while (--guide): exactly where they were, pushing what they pushed.
+      if (args.guide && (game.match.isAuto || game.match.isTeleop)) {
+        driverPolicy.seek.carry(game.robot, game.match.isAuto ? game.match.phaseTime : game.match.phaseTime + TIMING.auto + TIMING.autoGap, PHYSICS_DT);
       }
       if (args.moments && game.match.isTeleop && step % Math.round(4 / PHYSICS_DT) === 0 && game.match.phaseTime < TIMING.teleop - 4) moments.push(takeMoment(game));
       if (game.match.isTeleop && game.match.phaseTime + TIMING.auto + TIMING.autoGap >= until) {
         cut = true;
         game.match._go('done');
+        return;
+      }
+      // The driver's first move, held while FRSim counts down to a period (hold_starts).
+      const held = flaws && planner?.driver?.evaluate && planner.params.hold_starts ? (phase) => {
+        const decision = decide({ ...observedState(game, rnd, false, liveFlaws), phase, clock_s: phase === 'auto' ? TIMING.auto : TIMING.teleop,
+          clock_age_s: 0, hub_lights: { [BLUE]: true, [RED]: true }, fuel: [], hold_start: true }, policy, planner);
+        const { pass, ...command } = decision.controls.executed;
+        return { ...command, shoot: command.shoot || pass, pass: false };
+      } : null;
+      const waiting = !held || step % interval ? null : game.match.phase === 'pre' ? 'auto' : game.match.phase === 'autoGap' ? 'transition' : null;
+      if (waiting && game.match.phaseTime > 1) {
+        flaws.send(game.match.t, held(waiting));
         return;
       }
       if (step % interval || !(game.match.isAuto || game.match.isTeleop)) return;
@@ -442,7 +495,7 @@ async function main() {
         }
         pushed = false;
         if (flaws?.frame(match, state, current, robot.stored.length / robot.cfg.storage.capacity,
-          { bridge: Boolean(bridge) })) return;
+          { bridge: Boolean(bridge), held })) return;
         // What the frame would have shown read perfectly: one frame old, as everything else the controller gets.
         if (truth.size) Object.assign(state, trueReadings(seenTruth, truth));
         if (truth.has('map')) planner?.world?.restage(seenTruth.floor);

@@ -60,7 +60,14 @@ PLAUSIBLE_MAX = 2400
 MIN_HUD_SCORE_CHANGES = 5
 # A final HUD score more than this above the last one read in the match, with no results screen, is a misread
 # from after the HUD went (frsim-match.py's POST_END_CREDIT_MAX).
-POST_END_CREDIT_MAX = 30
+POST_END_CREDIT_MAX = 70
+# Logs from before its reads after the buzzer were kept (2026-12-14) are judged as they were then.
+OLD_POST_END_CREDIT_MAX = 30
+# The HUD goes about 1.5-2.5 s after the match; later reads are of the menu. From POST_END_HUD_S on, only a small step up
+# is the score still.
+POST_END_READS_S = 3.
+POST_END_HUD_S = 1.35
+POST_END_STEP = 16
 CODE_PATHS = ['js', 'tools/nn', 'tools/node-env.mjs', 'tools/resolve-hook.mjs', 'tools/headless.mjs', 'package.json']
 # Live left-trench start used by the 549-point match; the simulator benchmark starts there too.
 SIM_POSE = '-3.757,-3.637,-1.583'
@@ -713,16 +720,18 @@ def hud_score_changes(log_path):
 
 
 def last_match_hud(log_path):
-    """The blue HUD score last read during play, and whether the results screen went unread, from a match log."""
+    """The blue HUD score last read during play, whether the results screen went unread, and whether the log kept the reads
+    after the buzzer."""
     path = Path(log_path)
     path = path if path.is_absolute() else ROOT / path
     if not path.exists():
-        return None, False
-    last, unseen = None, False
+        return None, False, False
+    last, unseen, kept = None, False, False
     with path.open(encoding='utf-8') as file:
         for line in file:
             if '"results_panel_unseen"' in line:
                 unseen = True
+            kept |= '"post_end_scores"' in line
             if '"frame"' not in line:
                 continue
             try:
@@ -732,7 +741,36 @@ def last_match_hud(log_path):
             blue = ((row.get('observation') or {}).get('scores') or {}).get('blue') if row.get('type') == 'frame' else None
             if blue is not None:
                 last = blue
-    return last, unseen
+    return last, unseen, kept
+
+
+def settled_score(score, log_path):
+    """The score once the last shots were counted, from the HUD reads after the buzzer, or the score given.
+
+    FRSim counts a FUEL 2.5 s after it leaves the robot, and the HUD is read 2.2 s late, so a robot firing into the buzzer
+    still has up to 65 points to come. 7 of 20 matches on 2026-12-17 were recorded 30-46 points short (772, not 811)."""
+    path = Path(log_path)
+    path = path if path.is_absolute() else ROOT / path
+    if score is None or not path.exists():
+        return score
+    late = None
+    with path.open(encoding='utf-8') as file:
+        for line in file:
+            if '"post_end_scores"' in line:
+                late = json.loads(line)
+    end = ((late or {}).get('end_score') or {}).get('blue')
+    if end is None:
+        return score
+    best = end
+    for at, seen in late.get('reads') or []:
+        points = seen.get('blue')
+        if points is None:
+            continue
+        # A drop, or a jump once the HUD may have gone: that's the menu. It said 724 after a 697 (2026-12-16).
+        if at > POST_END_READS_S or not best <= points <= (end + POST_END_CREDIT_MAX if at <= POST_END_HUD_S else best + POST_END_STEP):
+            break
+        best = points
+    return max(score, best)
 
 
 def post_end_correction(score, source, log_path):
@@ -744,8 +782,8 @@ def post_end_correction(score, source, log_path):
     """
     if source != 'alliance_total' or score is None:
         return score, source
-    last, unseen = last_match_hud(log_path)
-    if unseen and last is not None and score - last > POST_END_CREDIT_MAX:
+    last, unseen, kept = last_match_hud(log_path)
+    if unseen and last is not None and score - last > (POST_END_CREDIT_MAX if kept else OLD_POST_END_CREDIT_MAX):
         return last, 'hud_last'
     return score, source
 
@@ -813,6 +851,11 @@ def record_live(candidate, outcome, log_path, reference, focus=False):
     if score != reported:
         print(f'  The final score read {reported} after the buzzer; counting {score}, the last read in the match.',
               file=sys.stderr)
+    if fm_valid and source in ('hud_periods', 'hud_last', 'alliance_total') and not outcome.get('score_components'):
+        settled = settled_score(score, log_path)
+        if periods and settled != score:
+            periods['endgame'] = periods.get('endgame', 0) + settled - score
+        score = settled
     problem = score_problem(score, source, outcome.get('start_pose'), log_path.relative_to(ROOT)) if fm_valid else None
     if problem:
         print(f'  Not counting {score} ({source}): {problem}.', file=sys.stderr)
@@ -1249,7 +1292,7 @@ def cmd_parity(args):
     champion = load_json(CHAMPION_FILE, None)
     params = json.loads(args.params) if args.params else {}
     pair = [champion_candidate(champion), normalize({'name': 'current code', 'commit': 'WORKTREE', 'params': params})]
-    frames = [row['observation'] for row in frames_and_result(args.log)[0] if row.get('proposal')]
+    frames = [row['observation'] for row in frames_and_result(args.log)[0] if row.get('proposal') and not row['proposal'].get('hold_start')]
     if args.limit:
         frames = frames[:args.limit]
     sentinel = object()  # LivePolicy selects --expert-cycles when a gamepad is present.

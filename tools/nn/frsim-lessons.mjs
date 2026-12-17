@@ -17,6 +17,7 @@ import { readReplay, snapshots } from './frsim-policy.mjs';
 const HOPPER = 115;             // FRSim's 4414, full
 const STEP = 5;                 // of the replay's 30 frames a second: six decisions a second, as the driver's
 const line = Field.allianceLineX(BLUE);
+const CARRY_MPS = 4.6, CARRY_RPS = 10;      // a little over the 4414's top speed and turn, to catch up
 const angleError = (a, b) => Math.atan2(Math.sin(a - b), Math.cos(a - b));
 
 /**
@@ -74,7 +75,9 @@ export function lessons(buffer, { mirror = false } = {}) {
  * against what they did shows how far the simulator's robot matches FRSim's, whatever the driver has learned.
  */
 export class PlayerPath {
-  constructor([{ steps }]) {
+  constructor(versions) {
+    // The version that starts from our TRENCH: some players start from the other, and their opening is kept mirrored too.
+    const { steps } = versions.find(v => v.steps[0].sim.z < 0) ?? versions[0];
     this.path = steps;
     this.steps = [];
   }
@@ -85,12 +88,63 @@ export class PlayerPath {
     return this.path[k];
   }
 
+  /** Where they were and how they faced at match time t, between two steps. */
+  pose(t) {
+    const after = this.path.findIndex(s => s.match_t > t), k = after < 0 ? this.path.length - 1 : Math.max(1, after);
+    const a = this.path[k - 1], b = this.path[k];
+    const w = Math.max(0, Math.min(1, (t - a.match_t) / (b.match_t - a.match_t)));
+    const facing = s => Math.atan2(s.obs[19], s.obs[20]);
+    return { x: a.sim.x + w * (b.sim.x - a.sim.x), z: a.sim.z + w * (b.sim.z - a.sim.z), yaw: facing(a) + w * angleError(facing(b), facing(a)) };
+  }
+
   choose(obs) {
-    const t = obs[8] * 163, x = obs[17] * 8.3, z = obs[18] * 4.1, yaw = Math.atan2(obs[19], obs[20]);
+    return { action: this.follow(obs[8] * 163, obs[17] * 8.3, obs[18] * 4.1, Math.atan2(obs[19], obs[20])), logp: 0, value: 0 };
+  }
+
+  /** The choice that takes the robot where the player was 0.4 s after t, facing as they did. */
+  follow(t, x, z, yaw) {
     const goal = this.at(t + .40).sim, facing = this.at(t + .30).action[2];
     const executed = { vx: (goal.x - x) / .40, vz: (goal.z - z) / .40, omega: 0, shoot: true };
     const action = actionFor({ executed }, yaw, ROBOTS['4414'].drive.maxSpeed);
-    return { action: [action[0], action[1], facing, 1], logp: 0, value: 0 };
+    return [action[0], action[1], facing, 1];
+  }
+}
+
+/**
+ * A player's path drives the first seconds of a practice match (--guide, --guide-until), then the driver goes on from
+ * there. Like a turn at a pile (frsim-practice.mjs SeekTurns) it wasn't the driver's choice, so the trainer learns from it
+ * only where it turned out better than the driver expected. It is there for what small random changes to the sticks never
+ * find: the best openings push 80-100 FUEL home in front of a loaded robot and shoot 195 in AUTO.
+ *
+ * Until then the robot is moved along the path itself (carry). Driven after it by the sticks, with their lag, it ran a second
+ * behind, swallowed the pile in place of pushing it, and brought 30 FUEL home where the player brought 80.
+ */
+export class GuidedStart {
+  constructor(versions, until) {
+    this.versions = versions;
+    this.until = until;
+    this.player = null;
+  }
+
+  /** Their match, or its opening mirrored: whichever has them where the robot is. */
+  pick(t, x, z) {
+    const away = version => { const { sim } = new PlayerPath([version]).at(t); return Math.hypot(sim.x - x, sim.z - z); };
+    return this.player ??= new PlayerPath([this.versions.reduce((best, version) => away(version) < away(best) ? version : best)]);
+  }
+
+  choose(_world, { x, z, yaw, t }) {
+    if (!Number.isFinite(t) || !Number.isFinite(x) || t >= this.until) return null;
+    return this.pick(t, x, z).follow(t, x, z, yaw).slice(0, 3);
+  }
+
+  /** Gives the robot's body the speed and turn that keep it on the path at match time t, for the next dt seconds. */
+  carry(robot, t, dt) {
+    if (t >= this.until) return;
+    const at = robot.body.translation(), next = this.pick(t, at.x, at.z).pose(t + dt), ahead = this.player.pose(t + .06), behind = this.player.pose(t - .06);
+    const vx = (ahead.x - behind.x) / .12 + 12 * (next.x - at.x), vz = (ahead.z - behind.z) / .12 + 12 * (next.z - at.z);
+    const limit = Math.min(1, CARRY_MPS / (Math.hypot(vx, vz) || 1));
+    robot.body.setLinvel({ x: vx * limit, y: robot.body.linvel().y, z: vz * limit }, true);
+    robot.body.setAngvel({ x: 0, y: Math.max(-CARRY_RPS, Math.min(CARRY_RPS, 15 * angleError(next.yaw, robot.yaw))), z: 0 }, true);
   }
 }
 

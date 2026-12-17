@@ -40,6 +40,8 @@ batch (frsim-train.py) runs, it plays 4 matches at a time.
 import argparse
 import threading
 import contextlib
+import functools
+import hashlib
 import json
 import math
 import os
@@ -65,6 +67,7 @@ LESSON_SHARE = .4  # at most this share of the players' moments: the ones that m
 LESSON_LEAST = 1000  # points a match needs to be worth learning from
 PERIOD_STARTS = {'auto': 0, 'transition': 23, 'shift1': 33, 'shift2': 58, 'shift3': 83, 'shift4': 108, 'endgame': 133}
 SAVED = NN / 'frsim-driver-policy.json'
+BEST_POLICY = RUN / 'best-policy.json'    # a new best, until it is in SAVED
 FOCUS = NN / 'frsim-focus.json'
 # frsim-driver.mjs: DRIVER_OBS_DIM, SPEEDS, and HEADS (speed along x, speed along z, heading, fire).
 OBS_DIM = 207
@@ -89,11 +92,21 @@ STALL_PENALTY = .15
 EMPTY_PENALTY = .15
 ZONE_LINE = -4.2
 PRACTICE_HZ = 48
-# When our HUB is lit, in match time: AUTO, the transition, shifts 2 and 4 and End Game.
-LIT = [(0, 20), (23, 33), (58, 83), (108, 163)]
+# When a shot from home still scores, in match time: FRSim counts it 2.5 s after it leaves, from our light coming on to 4.3 s
+# after it goes out (frsim-4414-model.mjs FRSIM_HUB).
+LIT = [(0, 20), (23, 34.8), (55.5, 84.8), (105.5, 163)]
 REWARD_SCALE = .02
 # Copying: how much each choice (speed x, speed z, heading, fire) counts.
 HEAD_WEIGHTS = [1.0, 1.0, .7, .7]
+
+
+# How much like the last one each exploring draw is (frsim-driver.mjs draw): a leaning lasts about half a second.
+EXPLORE_MEMORY = .7
+# Practice openings end here: the second load is shot and the driver is off into shift 1, or not.
+OPENING_ENDS = (30, 40)
+# A clip or opening plays on this long past its end, for the FUEL on its way (2.5 s, give or take) to be counted. Nothing
+# is learned from those last seconds: their own shots aren't.
+COUNT_S = 2.8
 
 
 def live_batch_running():
@@ -419,9 +432,35 @@ def blend(ours, practice, weaker):
     return round((1 - PRACTICE_WEIGHT - WEAKER_WEIGHT) * ours + PRACTICE_WEIGHT * practice + WEAKER_WEIGHT * weaker, 1)
 
 
-def check_driver(path, workers, note):
+def rules_now():
+    """What a check score was scored with: the simulator, the code round the driver and the settings, as one short hash."""
+    files = sorted([*NN.glob('frsim-*.mjs'), *NN.glob('frsim-live-*.json'), FOCUS, *(ROOT / 'js').glob('**/*.js')])
+    digest = hashlib.sha256()
+    for path in files:
+        if not path.name.endswith('.test.mjs'):
+            digest.update(path.read_bytes().replace(b'\r\n', b'\n'))
+    return digest.hexdigest()[:12]
+
+
+def put_best_in_place():
+    """The new best driver, to where live matches read it; not in the middle of a live batch, which would play two
+    drivers and record both as one. Returns whether one still waits."""
+    if not BEST_POLICY.exists():
+        return False
+    if live_watch():
+        return True
+    part = SAVED.with_suffix('.part')
+    shutil.copyfile(BEST_POLICY, part)
+    part.replace(SAVED)
+    BEST_POLICY.unlink()
+    return False
+
+
+def check_driver(path, workers, note, again=False):
     """Greedy play on the check seeds: on our field, on practice fields and with a weaker robot; the saved driver is
-    replaced when this one beats it. Returns the first two scores."""
+    replaced when this one beats it. Returns the first two scores. again: this is the saved driver, and the score it is
+    known by is from other rules. That score stays until the new one is in: deleted first, a crash in those three minutes
+    would have let any next driver replace it."""
     workers = workers_now(workers)
     result, other, weaker = (summary(collect(path, [{'seed': s, **job} for s in CHECK_SEEDS], False, workers))
                              for job in ({}, {'vary': True}, {'weaker': True}))
@@ -429,16 +468,20 @@ def check_driver(path, workers, note):
         print(f'  check, {note}: no matches finished', flush=True)
         return None, None
     best = RUN / 'best.json'
-    before = json.loads(best.read_text()).get('check', -math.inf) if best.exists() else -math.inf
+    before = json.loads(best.read_text()).get('check', -math.inf) if best.exists() and not again else -math.inf
     score = blend(result['mean'], other['mean'], weaker['mean'])
     if score > before:
         saved = json.loads(Path(path).read_text(encoding='utf-8'))
         about = {'note': note, 'check': score, 'ours': result['mean'], 'practice': other['mean'], 'weaker': weaker['mean']}
-        SAVED.write_text(json.dumps({**saved, **about}, separators=(',', ':')), encoding='utf-8')
+        BEST_POLICY.write_text(json.dumps({**saved, **about}, separators=(',', ':')), encoding='utf-8')
+        if put_best_in_place():
+            print(f'  A live batch is running: the new driver waits in {BEST_POLICY.name} until it ends.', flush=True)
         weights = Path(path).with_name(Path(path).stem.removesuffix('-policy') + '.pt')
         if weights.exists():
             shutil.copyfile(weights, RUN / 'best.pt')
-        best.write_text(json.dumps({**about, 'by_phase': result['by_phase']}))
+        part = best.with_suffix('.part')
+        part.write_text(json.dumps({**about, 'by_phase': result['by_phase'], 'rules': rules_now()}))
+        part.replace(best)
     print(f'  check, {note}: {result["mean"]} on our field, {other["mean"]} on practice fields, {weaker["mean"]} with a weaker robot, together {score} '
           f'(best {max(score, before)}{", saved" if score > before else ""}); takes {result["intaked"]} FUEL, drives empty '
           f'{result["empty_s"]} s a match; {result["by_phase"]}', flush=True)
@@ -478,13 +521,17 @@ def dagger(args):
 def vary_robot(rng=random):
     """A slightly different robot for one practice match. The simulator's is FRSim's as measured, but a driver trained on
     it alone learned moves that only paid there: round 20 scored 904 in the simulator and 614 live (2026-12-16). With
-    every live error since found put in, the simulator still gave it 811. The reach stays over 0.68 m: the bumper holds
-    FUEL 0.58 m away, and at 0.65 m round 348 scored 333, not 1,080."""
+    every live error since found put in, the simulator still gave it 811. Some answer the sticks more sharply, and see
+    themselves less steadily, than the usual one: live, round 432 turned back on itself half as often again as here, each
+    turn was a fifth sharper, and the shots that cost were the 76 points between 981 and 905. The reach stays over
+    0.68 m: the bumper holds FUEL 0.58 m away, and at 0.65 m round 348 scored 333, not 1,080."""
     intake = {'zone': {'ahead': round(rng.uniform(.68, .74), 3), 'side': round(rng.uniform(.46, .54), 3), 'height': .21,
                        'rate': round(rng.uniform(40, 60))}}
     return ['--frsim-intake', json.dumps(intake, separators=(',', ':')),
-            '--frsim-drive', json.dumps({'stator': round(rng.uniform(33, 44), 1)}),
+            '--frsim-drive', json.dumps({'stator': round(rng.uniform(34, 60), 1)}),
             '--live-flaws', json.dumps({'act_delay_s': round(rng.uniform(.12, .27), 3),
+                                        'pose_noise_m': round(rng.uniform(.04, .10), 3),
+                                        'speed_noise_mps': round(rng.uniform(.3, .8), 2),
                                         'heading_start_s': rng.choice([0, 0, 0, 1.2])}, separators=(',', ':'))]
 
 
@@ -500,9 +547,11 @@ def play(job, policy_path, explore, out_dir, seek=0.):
     job = job if isinstance(job, dict) else dict(zip(('seed', 'vary'), job)) if isinstance(job, tuple) else {'seed': job}
     seed, vary = job['seed'], job.get('vary', False)
     out = Path(out_dir) / f'r{seed}_{random.randrange(1 << 30)}.json'
-    extra = (['--driver-policy', str(policy_path), '--rollout', str(out)] + (['--explore'] if explore else [])
+    extra = (['--driver-policy', str(policy_path), '--rollout', str(out)] + (['--explore', '--explore-memory', str(EXPLORE_MEMORY)] if explore else [])
              + (['--vary', str(seed)] if vary else []) + (['--seek', str(seek)] if seek else [])
-             + (['--moment', job['moment'], '--until', str(job['until'])] if job.get('moment') else [])
+             + (['--moment', job['moment']] if job.get('moment') else []) + (['--until', str(round(job['until'] + COUNT_S, 2))] if job.get('until') else [])
+             + (['--guide', str(job['guide'][0]), '--guide-until', str(job['guide'][1])] if job.get('guide') else [])
+             + (['--late-auto', str(job['late'])] if job.get('late') else [])
              + (['--moments', str(job['save'])] if job.get('save') else []) + (vary_robot() if explore else [])
              + (weaker_robot(seed) if job.get('weaker') else []))
     with room_for_live_play():
@@ -512,7 +561,7 @@ def play(job, policy_path, explore, out_dir, seek=0.):
         return None
     data = json.loads(out.read_text())
     out.unlink(missing_ok=True)
-    data.update(seed=seed, vary=vary, clip=bool(job.get('moment')))
+    data.update(seed=seed, vary=vary, clip=bool(job.get('until')))
     sims = [s.get('sim') or {} for s in data['steps']]
     data['empty_s'] = round(sum(empty_drive(sims, k) for k in range(len(sims))) / 6, 1)
     data['intaked'] = sims[-1].get('intaked', 0) if sims else 0
@@ -642,7 +691,7 @@ def judge_lessons(torch, net, lessons, args, device, shape, spread):
 
 
 def clips(rnd, count):
-    """Practice from saved moments: a dark shift and the light after it, a light, or End Game. A quarter from replays."""
+    """Practice from saved moments: a dark shift and the light after it, a light, or End Game. A third from replays."""
     banks = {kind: [] for kind in ('own', 'replay')}
     for path in sorted(MOMENTS.glob('*.json')) if MOMENTS.exists() else []:
         try:
@@ -659,11 +708,39 @@ def clips(rnd, count):
         lit = rnd.choice((58, 108))
         start, until = ((lit - 25 + 3 * rnd.random(), lit + 27) if kind < .45 else (lit - 4 * rnd.random(), lit + 27)
                         if kind < .6 else (126 + 8 * rnd.random(), 163))
-        bank = banks['replay'] if banks['replay'] and (rnd.random() < .25 or not banks['own']) else banks['own']
+        bank = banks['replay'] if banks['replay'] and (rnd.random() < .35 or not banks['own']) else banks['own']
         path, times = rnd.choice(bank)
         index = min(range(len(times)), key=lambda k: abs(times[k] - start))
-        jobs.append({'seed': rnd.choice(TRAIN_SEEDS), 'moment': f'{path}#{index}', 'until': until, 'hz': PRACTICE_HZ})
+        # From a player's own moment, every other time, the player drives on for a while first (GuidedStart).
+        player = LESSONS / path.name.removeprefix('replay-')
+        guided = bank is banks['replay'] and player.exists() and rnd.random() < .5
+        jobs.append({'seed': rnd.choice(TRAIN_SEEDS), 'moment': f'{path}#{index}', 'until': until, 'hz': PRACTICE_HZ,
+                     **({'guide': (player, round(times[index] + rnd.uniform(3, 15), 1))} if guided else {})})
     return jobs
+
+
+@functools.lru_cache(maxsize=None)
+def opening_points(path):
+    """What a player had when the last shot of the transition had been counted."""
+    with contextlib.suppress(ValueError, KeyError, IndexError):
+        steps = json.loads(Path(path).read_text())[0]['steps']
+        return max(s['sim']['fuel'] for s in steps if s['match_t'] is not None and s['match_t'] <= 37.4)
+    return 0
+
+
+def openings(rnd, count):
+    """AUTO and the transition by themselves. In a quarter of them a player's path drives the first seconds (GuidedStart):
+    one of the two best openings every other time, any player's the rest. In another quarter the driver plays AUTO at home
+    as it plays late in shift 2 (frsim-practice.mjs LateShift)."""
+    players = sorted(LESSONS.glob('*.json')) if LESSONS.exists() else []
+    best = sorted(players, key=opening_points, reverse=True)[:2]
+
+    def begun(k):
+        if k % 4 == 1 and players:
+            return {'guide': (rnd.choice(best if k % 8 == 1 else players), round(rnd.uniform(3, 20), 1))}
+        return {'late': round(rnd.uniform(9, 20), 1)} if k % 4 == 3 else {}
+    return [{'seed': s, 'until': round(rnd.uniform(*OPENING_ENDS), 1), 'hz': PRACTICE_HZ, **begun(k)}
+            for k, s in enumerate(rnd.sample(TRAIN_SEEDS, count))]
 
 
 # ---------------------------------------------------------------------------------------------------- ppo
@@ -692,8 +769,11 @@ def ppo_update(torch, net, opt, rollouts, args, device, shape=1., lessons=None, 
         advs += adv
         rets += ret
         at += n
-    advs = torch.tensor(advs, dtype=torch.float32, device=device)
-    rets = torch.tensor(rets, dtype=torch.float32, device=device)
+    # The last steps of a match that was cut short fired FUEL nobody counted: they teach neither the driver nor the critic.
+    counted = torch.tensor([not r['cut'] or s['t'] <= r['steps'][-1]['t'] - COUNT_S for r in rollouts for s in r['steps']], device=device)
+    obs, acts, tried, old_logp, values = (x[counted] for x in (obs, acts, tried, old_logp, values))
+    advs = torch.tensor(advs, dtype=torch.float32, device=device)[counted]
+    rets = torch.tensor(rets, dtype=torch.float32, device=device)[counted]
     explained = 1 - ((rets - values).var() / (rets.var() + 1e-8)).item()
     taught = {}
     if lessons and not args.value_only:
@@ -759,7 +839,13 @@ def ppo(args):
         print(f'Starting from {start.name}.', flush=True)
     current = RUN / 'ppo-current-policy.json'
     export(net, current, {'stage': 'ppo'})
+    save(torch, {'net': net.state_dict()}, RUN / 'ppo-current.pt')     # the weights a check of it saves
     print(f'PPO on {device}, round {state["round"]}.', flush=True)
+    best = RUN / 'best.json'
+    if best.exists() and SAVED.exists() and json.loads(best.read_text()).get('rules') != rules_now():
+        # Scores from other rules don't compare: on 2026-12-17 a 1,057 from before would have kept out a 1,028.
+        print('The simulator or the settings changed since the saved driver was checked. Checking it again.', flush=True)
+        check_driver(SAVED, args.workers, json.loads(SAVED.read_text(encoding='utf-8')).get('note', 'the saved driver'), again=True)
     if state['round'] == 0:
         check_driver(current, args.workers, 'before')
     rnd = random.Random(args.seed + state['round'])
@@ -773,7 +859,7 @@ def ppo(args):
         jobs = [{'seed': s, 'vary': k < practice, 'hz': PRACTICE_HZ,
                  **({} if k < practice else {'save': MOMENTS / f'own-{(state["round"] * args.matches + k) % 60}.json'})}
                 for k, s in enumerate(rnd.sample(TRAIN_SEEDS, args.matches))]
-        jobs += clips(rnd, args.clips)
+        jobs += clips(rnd, args.clips) + openings(rnd, args.openings)
         rollouts = collect(current, jobs, True, workers, args.seek)
         if not rollouts:
             print('No rollouts: check that the simulator runs.', flush=True)
@@ -791,7 +877,7 @@ def ppo(args):
                 'value_only': args.value_only, 'shape': round(shape, 3), **stats}
         print(f'Round {line["round"]}: exploring {line["score"]} on our field, {line["practice"]} on practice fields'
               f'{" (value only)" if args.value_only else ""}; moved {stats["kl"]}, critic explains {stats["explained"]:.0%}, '
-              f'piles tried {stats["tried"]:.0%} of the time, {stats["paid"] or 0:.0%} of it paid; '
+              f'players and piles drove {stats["tried"]:.1%} of the time, {stats["paid"] or 0:.0%} of it paid; '
               + (f'learns from {stats["taught"]} of the players\' moments; ' if stats['taught'] else '')
               + f'{(time.time() - started) / 60:.1f} min', flush=True)
         if state['round'] % args.eval_every == 0:
@@ -799,6 +885,7 @@ def ppo(args):
         line['minutes'] = round((time.time() - started) / 60, 1)
         with (RUN / 'ppo.jsonl').open('a', encoding='utf-8') as f:
             f.write(json.dumps(line) + '\n')
+        put_best_in_place()
     return 0
 
 
@@ -810,6 +897,8 @@ def report(args):
               f'{b.get("weaker", "-")} with a weaker robot; '
               f'saved as tools/nn/{SAVED.name}')
         print(f'  by period {b["by_phase"]}')
+        if b.get('rules') != rules_now():
+            print('  (scored before the simulator or the settings last changed: `ppo` checks it again first)')
     for name, label in (('dagger.jsonl', 'correction rounds'), ('ppo.jsonl', 'PPO rounds')):
         path = RUN / name
         if not path.exists():
@@ -862,6 +951,7 @@ def main(argv=None):
     r.add_argument('--rounds', type=int, default=200)
     r.add_argument('--matches', type=int, default=48, help='whole matches a round')
     r.add_argument('--clips', type=int, default=72, help='and clips from saved moments')
+    r.add_argument('--openings', type=int, default=48, help='and openings by themselves, half of them begun by a player or as late in shift 2')
     r.add_argument('--eval-every', type=int, default=12, help='rounds between checks (a check takes as long as two rounds)')
     r.add_argument('--value-rounds', type=int, default=3, help='first rounds train the value head only')
     r.add_argument('--start', default='', help='weights to start from (default: runs/driver/best.pt)')

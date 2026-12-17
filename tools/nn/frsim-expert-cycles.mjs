@@ -22,7 +22,7 @@ function learnedBrain(extra = {}) {
 import { Recirculation } from './frsim-recirc.mjs';
 import { FieldDecisions } from './frsim-decisions.mjs';
 import { FuelWorld } from './frsim-fuel-world.mjs';
-import { DRIVER_DECIDE_S, DriverPolicy, Unstick, actionFor, clearAhead, driverCommand, driverObservation, passClear } from './frsim-driver.mjs';
+import { DRIVER_DECIDE_S, DriverPolicy, Unstick, actionFor, alongTower, alongTrench, clearAhead, driverCommand, driverObservation, passClear } from './frsim-driver.mjs';
 import { WindowEdges } from './frsim-edges.mjs';
 
 const episode = JSON.parse(readFileSync(new URL('./frsim-4414-expert-route.json', import.meta.url)));
@@ -193,6 +193,7 @@ export class ExpertCycles {
     this.driver = driver;
     this.demo = demo;
     this.driverAction = null;
+    this.driverFine = null;       // the same choice between its steps, when it is played rather than sampled
     this.nextDriverDecision = -Infinity;
     this.unstick = new Unstick();
     this.routeShaped = null;
@@ -463,7 +464,8 @@ export class ExpertCycles {
   }
 
   /** The learned driver's observation (frsim-driver.mjs): only what the live robot has, with the FUEL world model. */
-  driverObs(robot, input) {
+  /** What the driver sees. as: { phase, t } to show it in place of the real ones (LateShift). */
+  driverObs(robot, input, as = null) {
     const now = input.capture_s;
     this.intakeHistory.push([now, this.world.counts.intaken]);
     while (this.intakeHistory.length > 1 && this.intakeHistory[0][0] < now - 2) this.intakeHistory.shift();
@@ -471,7 +473,7 @@ export class ExpertCycles {
     while (this.scoreHistory.length > 1 && this.scoreHistory[0][0] < now - 3) this.scoreHistory.shift();
     const [vx, vz] = input.velocity_mps ?? [0, 0];
     return driverObservation({
-      phase: input.phase, t: this.matchTime(input), lights: input.hub_lights,
+      phase: as?.phase ?? input.phase, t: as?.t ?? this.matchTime(input), lights: as ? { blue: true, red: false } : input.hub_lights,
       x: robot.pos.x, z: robot.pos.z, yaw: Number.isFinite(input.yaw_rad) ? robot.yaw : 0, vx, vz,
       inside: input.inside_blue_zone === true, trenchOpen: input.trench_open === true,
       // high: never, as in all of the driver's training; live, it came on in 10-41% of frames and meant nothing to it.
@@ -487,17 +489,49 @@ export class ExpertCycles {
     const away = this.unstick.update(robot.pos, input.capture_s, action,
       { yaw: robot.yaw, lit: input.hub_lights?.blue === true, score: input.scores?.blue });
     if (away) action = [...away, 0];      // (firing while it stands would hold its heading)
-    const command = driverCommand(robot, input, action, this.speed, this.guard.previous?.omega);
+    const fine = away ? null : this.driverFine;
+    const command = alongTower(robot, input, alongTrench(robot, input,
+      driverCommand(robot, input, action, this.speed, this.guard.previous?.omega, fine)));
     let ctl = keyboardCommand(robot, command, input, { analog: true, keyboardTurnRate: gamepadTurnRate,
       scoreTiming: this.guard.solo.scoreTiming(robot, input), routeClear: Boolean(away) || clearAhead(robot, input, command) });
-    if (action[3] === 1 && passClear(robot, input, ctl.executed)) {
+    // Time enough to fill up again before the light: a load aboard is room it can't collect into (dark_pass_fill).
+    const left = phaseEnds[input.phase] - this.matchTime(input), full = this.params.dark_pass_fill;
+    const unload = full > 0 && left > 8 && (input.observed_hopper_fill ?? input.hopper_fill ?? 0) >= full;
+    if ((action[3] === 1 || unload) && passClear(robot, input, ctl.executed)) {
       ctl.keys.push('space');
       ctl.executed.pass = true;
     }
     ctl.reasons.unshift('driver', ...(away ? ['driver_unstick'] : []));
     ctl.solo_plan = { kind: 'driver', target: { x: robot.pos.x + command.vx, z: robot.pos.z + command.vz }, action };
     if (this.live) ctl = this.live.shape(robot, input, ctl);
+    // While it shoots at home the sticks glide to each new choice, as a thumb does (glide_s).
+    if (this.params.glide_s > 0 && !away && ctl.executed.shoot && input.inside_blue_zone === true) {
+      ctl.executed = { ...ctl.executed, glide_s: this.params.glide_s };
+    }
     this.guard.previous = ctl.executed;
+    return gamepadControl(ctl, input, robot, this.speed, { exact: true });
+  }
+
+  /**
+   * The driver's first move of AUTO or of the transition, held through the 3 s before it as the players hold theirs: all
+   * of them are moving 0.07 s into AUTO. Ours waited for the HUD to say it had begun and moved 0.3-0.7 s in, and again
+   * 0.4-1.2 s into TELEOP, often with a full hopper (three replays of 2026-12-17). input is the frame with the coming
+   * period's phase, clock and lights. The robot can't move yet, so nothing here is remembered.
+   */
+  holdStart(robot, input) {
+    const { x, z } = robot.pos, auto = input.phase === 'auto';
+    input = { ...input, frame_age_ms: 0, trench_open: auto || this.steadyOpen === true };
+    const obs = driverObservation({ phase: input.phase, t: auto ? 0 : 23, lights: input.hub_lights, x, z,
+      yaw: Number.isFinite(input.yaw_rad) ? robot.yaw : 0, vx: 0, vz: 0, inside: input.inside_blue_zone === true,
+      trenchOpen: input.trench_open, fill: input.hopper_fill, high: false, intakeRecent: 0, scoreRecent: 0, world: this.world });
+    const { action, fine } = this.driver.choose(obs, null, { greedy: true });
+    if (auto) this.steadyOpen = true;     // it starts with its hopper down, under the TRENCH
+    const command = alongTrench(robot, input, { ...driverCommand(robot, input, action, this.speed, 0, fine), omega: 0 });
+    if (auto) command.shoot = false;
+    const ctl = keyboardCommand(robot, command, input, { analog: true, keyboardTurnRate: gamepadTurnRate,
+      routeClear: clearAhead(robot, input, command) });
+    ctl.reasons.unshift('driver', 'held_start');
+    ctl.solo_plan = { kind: 'driver', target: { x: x + command.vx, z: z + command.vz }, action };
     return gamepadControl(ctl, input, robot, this.speed, { exact: true });
   }
 
@@ -527,11 +561,12 @@ export class ExpertCycles {
       const obs = this.driverObs(robot, input);
       const step = { t: +now.toFixed(3), match_t: t, obs: obs.map(v => +v.toFixed(4)), score: input.scores?.blue ?? null };
       if (this.driver) {
-        const { action, logp, value } = this.driver.choose(obs, answer);
+        const { action, logp, value, fine = null } = this.driver.choose(obs, answer);
         // Exploring, some turns go to a pile instead (frsim-practice.mjs SeekTurns); whether to fire stays the driver's.
         const seek = this.driver.seek?.choose(this.world, { x: robot.pos.x, z: robot.pos.z, fill: input.bounded_fill
-          ?? input.observed_hopper_fill ?? 0, t, now }, this.speed) ?? null;
+          ?? input.observed_hopper_fill ?? 0, t, now, seen: as => this.driverObs(robot, input, as) }, this.speed) ?? null;
         this.driverAction = seek ? [...seek, action[3]] : action;
+        this.driverFine = seek ? null : fine;
         if (!this.demo) this.driver.steps.push({ ...step, action: this.driverAction, logp: +logp.toFixed(5),
           value: +value.toFixed(4), ...(seek ? { by: 'seek' } : {}) });
       }

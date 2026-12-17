@@ -53,7 +53,7 @@ class DriverTest(unittest.TestCase):
             args = driver.vary_robot(rng)
             zone, drive, flaws = json.loads(args[1])['zone'], json.loads(args[3]), json.loads(args[5])
             self.assertEqual(args[::2], ['--frsim-intake', '--frsim-drive', '--live-flaws'])
-            self.assertTrue(33 <= drive['stator'] <= 44)
+            self.assertTrue(34 <= drive['stator'] <= 60)
             # At 0.65 m ahead round 348 scored 333: the bumper keeps FUEL 0.58 m from the robot's centre.
             self.assertTrue(.68 <= zone['ahead'] <= .74 and .46 <= zone['side'] <= .54 and 40 <= zone['rate'] <= 60)
             self.assertTrue(.12 <= flaws['act_delay_s'] <= .27)
@@ -105,6 +105,96 @@ class DriverTest(unittest.TestCase):
         self.assertLessEqual((worse > 0).float().mean().item(), driver.LESSON_SHARE + .01, msg='only the standout moments')
         self.assertLessEqual(worse.max().item(), driver.LESSON_CAP)
         self.assertEqual((better[:-1] > 0).sum().item(), 0, msg='a driver that expects to do better learns nothing from them')
+
+    def test_practice_openings_are_cut_short_and_half_begin_as_a_player_did(self):
+        import random
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as folder:
+            with patch.object(driver, 'LESSONS', Path(folder)):
+                self.assertFalse(any('guide' in job for job in driver.openings(random.Random(1), 8)), 'no players, no guides')
+                (Path(folder) / 'a.json').write_text('[]')
+                jobs = driver.openings(random.Random(1), 8)
+        self.assertEqual((sum('guide' in job for job in jobs), sum('late' in job for job in jobs)), (2, 2))
+        self.assertFalse(any('guide' in job and 'late' in job for job in jobs))
+        self.assertTrue(all(driver.OPENING_ENDS[0] <= job['until'] <= driver.OPENING_ENDS[1] for job in jobs))
+
+    def test_a_clip_plays_on_until_its_last_shots_are_counted(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        sent = []
+        with patch.object(driver, 'match_cmd', side_effect=lambda seed, extra: sent.append(extra) or []), \
+             patch.object(driver, 'live_watch', return_value=False), \
+             patch.object(driver.subprocess, 'run', return_value=SimpleNamespace(returncode=1)):
+            driver.play({'seed': 1, 'until': 85}, 'p.json', True, '.')
+        self.assertEqual(sent[0][sent[0].index('--until') + 1], str(85 + driver.COUNT_S))
+
+    def test_nothing_is_learned_from_shots_nobody_counted(self):
+        from types import SimpleNamespace
+        import torch
+        torch.manual_seed(1)
+        net = driver.build(torch)
+        steps = [{'t': k / 6, 'match_t': 60 + k / 6, 'obs': [0.] * driver.OBS_DIM, 'action': [6, 6, 0, 0],
+                  'sim': {'fuel': 0, 'hopper': 0, 'intaked': 0, 'x': -6., 'z': 1.}} for k in range(60)]
+        args = SimpleNamespace(gamma=.997, lam=.97, value_only=False, epochs=1, minibatch=64, vf_coef=.5,
+                                                             target_kl=.02, clip=.15, ent_coef=.001, seek_coef=.2)
+        opt = torch.optim.Adam(net.parameters(), lr=1e-4)
+        learned = {cut: driver.ppo_update(torch, net, opt, [{'steps': steps, 'final': 0, 'cut': cut}], args, 'cpu')['decisions']
+                   for cut in (True, False)}
+        self.assertEqual(learned[False], 60)
+        self.assertEqual(learned[True], sum(s['t'] <= steps[-1]['t'] - driver.COUNT_S for s in steps))
+
+    def test_a_new_best_waits_for_a_live_batch_and_old_rules_are_known(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as folder:
+            new, saved = Path(folder) / 'best-policy.json', Path(folder) / 'saved.json'
+            new.write_text('{"round":2}')
+            saved.write_text('{"round":1}')
+            with patch.object(driver, 'BEST_POLICY', new), patch.object(driver, 'SAVED', saved):
+                with patch.object(driver, 'live_watch', return_value=True):
+                    self.assertTrue(driver.put_best_in_place())
+                    self.assertEqual(saved.read_text(), '{"round":1}', 'the batch goes on with the driver it began with')
+                with patch.object(driver, 'live_watch', return_value=False):
+                    self.assertFalse(driver.put_best_in_place())
+                self.assertEqual(saved.read_text(), '{"round":2}')
+                self.assertFalse(new.exists())
+        before = driver.rules_now()
+        self.assertEqual(before, driver.rules_now())
+        with tempfile.TemporaryDirectory() as folder:
+            other = Path(folder) / 'focus.json'
+            other.write_text('{}')
+            with patch.object(driver, 'FOCUS', other):
+                self.assertNotEqual(driver.rules_now(), before)
+
+    def test_a_crash_while_the_saved_driver_is_checked_again_keeps_its_score(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as folder:
+            run, saved = Path(folder), Path(folder) / 'saved.json'
+            best = run / 'best.json'
+            best.write_text(json.dumps({'check': 1069.6, 'rules': 'old'}))
+            saved.write_text('{"note":"a"}')
+            result = lambda points: {'n': 1, 'mean': points, 'intaked': 1, 'empty_s': 0, 'by_phase': {}}
+            with patch.object(driver, 'RUN', run), patch.object(driver, 'SAVED', saved), patch.object(driver, 'BEST_POLICY', run / 'b.json'), \
+                 patch.object(driver, 'live_watch', return_value=False), patch.object(driver, 'workers_now', side_effect=lambda n: n):
+                with patch.object(driver, 'collect', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                    driver.check_driver(saved, 1, 'a', again=True)
+                self.assertEqual(json.loads(best.read_text())['rules'], 'old', 'so the next start checks it again')
+                with patch.object(driver, 'collect', return_value=[]), patch.object(driver, 'summary', return_value=result(900.)):
+                    driver.check_driver(saved, 1, 'a new one')
+                    self.assertEqual(json.loads(best.read_text())['check'], 1069.6, 'a worse driver does not replace it')
+                    driver.check_driver(saved, 1, 'a', again=True)
+                now = json.loads(best.read_text())
+                self.assertEqual((now['check'], now['rules']), (900., driver.rules_now()), 'under new rules its own score may be lower')
+
+    def test_a_shot_counts_from_before_the_light_until_after_it(self):
+        self.assertEqual([any(a <= t < b for a, b in driver.LIT) for t in (34, 36, 54, 56, 84, 86, 105, 106)],
+                         [True, False, False, True, True, False, False, True])
 
     def test_the_saved_driver_is_mostly_for_our_field(self):
         self.assertEqual(driver.blend(800, 600, 700), 715)

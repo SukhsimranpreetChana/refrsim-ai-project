@@ -41,11 +41,14 @@ ADAPTIVE_BASELINE = '3c0221e17d46d880a789f953423f77ef976baebe'
 PERSONAL_FUEL = 'game_personal_breakdown'
 SIDES = ('blue', 'red')
 END_READBACK_SECONDS = 4.0
-# After the buzzer the HUD score only rises by FUEL still in the air or in the HUB: up to 17 points, within a
-# few seconds, in the Dec 10 logs. Later the HUD goes and its OCR read a steady 713-720 whatever the match
+# After the buzzer the HUD score only rises by FUEL still in the air or in the HUB: up to 65 points, within a
+# few seconds. Later the HUD goes and its OCR read a steady 713-720 whatever the match
 # scored, which became the final score of 60 of 120 matches that day (one went 579 -> 713).
 POST_END_CREDIT_S = 4.0
-POST_END_CREDIT_MAX = 30
+POST_END_CREDIT_MAX = 70
+# So late, the HUD may have gone: from then on the score only goes up by this much at a read.
+POST_END_HUD_S = 1.35
+POST_END_STEP = 16
 RESULTS_WAIT_SECONDS = 10.0
 # R does not always restart from the results screen. After it has had a chance, click Play again,
 # which stays disabled while the score is counting, so keep trying for a while.
@@ -72,6 +75,8 @@ TELEOP_ORDER = ('transition', 'shift1', 'shift2', 'shift3', 'shift4', 'endgame')
 # exactly 3 s (all 9 replays of 2026-12-09).
 AUTO_GAP_SECONDS = 3.
 COUNTDOWN_SECONDS = 3.
+# How long into either wait the driver's first move is held from, and at most until.
+HOLD_START_AFTER, HOLD_START_UNTIL = 1., 5.
 PREVIOUS_PHASE = {
     'auto': 'starting', 'transition': 'auto_scoring', 'shift1': 'transition', 'shift2': 'shift1',
     'shift3': 'shift2', 'shift4': 'shift3', 'endgame': 'shift4',
@@ -194,6 +199,17 @@ class LivePolicy:
         self.process.stdout.close()
 
 
+def hold_start(policy, coming, row):
+    """The learned driver's first move of the coming period, to hold until it begins (hold_starts), or None."""
+    params = (getattr(policy, 'metadata', None) or {}).get('params') or {}
+    if (not coming or not (params.get('hold_starts') and params.get('learned_driver'))
+            or getattr(policy, 'gamepad', None) is None or row.get('position_x_m') is None):
+        return None
+    held = policy.decide({**row, 'phase': coming, 'clock_s': PHASE_CLOCKS[coming][1], 'clock_age_s': 0.,
+                          'hub_lights': {'blue': True, 'red': True}, 'scores': row.get('scores') or {}, 'hold_start': True})
+    return held if held and not held.get('no_pose') else None
+
+
 def try_read(reader, *args, **kwargs):
     try:
         return reader(*args, **kwargs)
@@ -275,7 +291,7 @@ class LiveHud:
         # Capture time of the latest HUD read showing a countdown or a match in progress.
         self.match_seen_at = -math.inf
         # When AUTO's clock reaches 0, by the latest AUTO clock read.
-        self.auto_end = None
+        self.auto_end, self.auto_ends = None, {}
         # Capture time of the first read in the current run of countdown ('starting') reads.
         self.countdown_at = None
 
@@ -334,7 +350,10 @@ class LiveHud:
                         else self.pool.submit(read_board, hud, False))
 
         if self.phase == 'auto' and self.clock is not None:
-            self.auto_end = self.clock_at + self.clock
+            # Each new second is read up to 0.9 s after it shows, never before, so the earliest answers are the closest. The
+            # third earliest, in case a digit was misread.
+            self.auto_ends[self.clock] = self.clock_at + self.clock
+            self.auto_end = sorted(self.auto_ends.values())[min(2, len(self.auto_ends) - 1)]
         fresh = timestamp - self.updated <= HUD_MAX_AGE
         estimated = (self.clock - (timestamp - self.clock_at)) if self.clock is not None else None
         # When OCR falls behind, carry the clock from its last change while the HUD is still on screen
@@ -402,6 +421,21 @@ class LiveHud:
                 return 'transition', PHASE_CLOCKS['transition'][1], elapsed
         return None
 
+    def coming_start(self, timestamp):
+        """The period FRSim is counting down to ('auto' or 'transition'), from a second into either 3 s wait, or None.
+
+        The driver's first move is held through it (hold_starts): FRSim takes a stick that is already held the moment
+        the robots are enabled, and every player is moving 0.07 s into AUTO."""
+        if self.teleop:
+            return None
+        if self.phase == 'starting':
+            coming, since = 'auto', self.countdown_at
+        elif self.phase in ('auto', 'auto_scoring'):
+            coming, since = 'transition', self.auto_end
+        else:
+            return None
+        return coming if since is not None and HOLD_START_AFTER <= timestamp - since <= HOLD_START_UNTIL else None
+
     def read_scores(self, scores, ending):
         if not ending and self.phase in (None, 'starting'):
             # Nobody has scored yet. On 2026-12-16 the menu's Winter Pass level, where the HUD's score goes, was read
@@ -426,7 +460,12 @@ class LiveHud:
                 points = None
             if points is not None and ending and side in self.confirmed:
                 base = self.end_scores.setdefault(side, self.confirmed[side])
-                if self.job_time - self.ending_at > POST_END_CREDIT_S or points > base + POST_END_CREDIT_MAX:
+                since = self.job_time - self.ending_at
+                # Once the HUD may have gone, only a small step up from the last read: what shows there then is a menu's
+                # number, and one within reach would be taken for the final score.
+                most = base + POST_END_CREDIT_MAX if since <= POST_END_HUD_S else (
+                    max(self.confirmed[side], self.prior_scores.get(side, (0,))[0]) + POST_END_STEP)
+                if since > POST_END_CREDIT_S or points > most:
                     points = None
             if points is not None:
                 prior = self.prior_scores.get(side)
@@ -517,7 +556,7 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
     finish = 'capture_timeout'
     reason_detail = None
     proposals = 0
-    played = False
+    played = holding = False
     played_at = None
     executed = {'checkpoint': Counter(), 'solo_plan': Counter()}
     fallbacks = Counter()
@@ -687,6 +726,18 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
                         next_play_again = timestamp + PLAY_AGAIN_EVERY
                         menu.start(frame, timestamp, picture=play_again_misses in (0, 3))
                 played |= phase in PLAYING_PHASES and (not fresh or start_state is not None)
+                if played_at is None and driver is not None and driver.abort_reason == 'focus_lost':
+                    # Only the countdown's held move was lost with the focus. The next frame in focus starts again.
+                    driver, holding = None, False
+                held = hold_start(policy, board.coming_start(timestamp), row) if phase not in PLAYING_PHASES else None
+                if held and not played:
+                    if driver is None:
+                        driver = MatchDrive(keyboard, window, args.fps, solo_feed=args.solo_feed,
+                                            window_title=args.window_title, gamepad=getattr(policy, 'gamepad', None))
+                    action = driver.observe(row, held, captured)
+                    if not holding:
+                        holding = True
+                        log.emit('held_start', capture_s=round(timestamp, 3), coming='auto', gamepad=action.get('gamepad'))
                 if not played:
                     if adaptive and timestamp - last_wait_log >= 2.:
                         log.emit('match_wait', capture_s=round(timestamp, 3), phase=phase, clock_s=row['clock_s'],
@@ -698,7 +749,7 @@ def run_match(args, keyboard, policy, log, *, window=None, fresh=False):
                 if driver is None:
                     driver = MatchDrive(keyboard, window, args.fps, solo_feed=args.solo_feed,
                                         window_title=args.window_title, gamepad=getattr(policy, 'gamepad', None))
-                network = None
+                network = held
                 # With pose_bridge_s the controller keeps driving through a short position dropout on a
                 # dead-reckoned position, and answers no_pose once it's too old; then the guard searches.
                 if phase in PLAYING_PHASES and (row['position_x_m'] is not None or getattr(policy, 'bridges_pose', False)):

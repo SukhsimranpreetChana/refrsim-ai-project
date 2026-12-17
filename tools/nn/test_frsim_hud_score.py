@@ -99,6 +99,19 @@ class HudScore(TestCase):
         seen = confirmed_scores(self.match, reads)
         self.assertEqual(seen[-1], 310)
 
+    def test_a_menu_number_within_reach_is_not_the_final_score(self):
+        # A full volley into the buzzer still adds up to 65, but by 1.4 s after it what shows may be a menu's number.
+        def final(after, end=660):
+            reads = [('endgame', clock, {'blue': end, 'red': 0}) for clock in (1, 1, 0)] + [
+                (None, None, {'blue': points, 'red': 0}) for points in after]
+            hud = self.match.LiveHud(ScriptedPool(reads))
+            image = bytes(WIDTH * HEIGHT * 3)
+            for step in range(len(reads) + 1):
+                seen = hud.observe(image, 100 + .3 * step, ending=step >= 3)['scores']['blue']
+            return seen
+        self.assertEqual(final([660] * 6 + [716] * 5), 660)
+        self.assertEqual(final([690, 690, 715, 715, 718, 725, 725, 725]), 725, 'the last shots still count')
+
     def test_after_the_buzzer_only_late_fuel_counts(self):
         # Dec 10: once the HUD went, its OCR read a steady 713-720 whatever the match scored, and that
         # became the final score (579 -> 713 in one match). FUEL still in the air may add a little.
