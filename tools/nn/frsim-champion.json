@@ -1,14 +1,12 @@
 {
   "format": "frsim-champion-v1",
-  "name": "field-play-eager",
-  "commit": "eaa18e0229f33e4b7f8bab933c67d4764f32bc01",
+  "name": "full-return-batch3",
+  "commit": "2f444730f1f61567bc38470a89be4f0772da715b",
   "controller": "expert-cycles",
   "route": "tools/nn/frsim-4414-live-route.json",
   "adapter": "tools/nn/frsim-4414-transfer-heads.json",
   "params": {
-    "field_play": true,
-    "play_margin": 3,
-    "play_trip_min_fuel": 7
+    "full_return": true
   },
   "params_supported": true,
   "evidence": {
@@ -24,20 +22,22 @@
   },
   "notes": "Pinned so the default cannot regress. This is the commit whose --expert-cycles controller with frsim-4414-live-route.json scored 549 personal FUEL live. The next commit made the adaptive planner the default and scored 145. Only `frsim-train.py live` (or `promote`) should change this file.",
   "promoted": {
-    "at": "2026-12-08T16:47:14",
+    "at": "2026-12-09T01:39:21",
     "by": "live",
     "stats": {
-      "n": 5,
-      "mean": 557.8,
-      "sd": 59.6
+      "n": 4,
+      "mean": 533.0,
+      "sd": 70.0
     },
+    "candidate_id": "80b2f74e03",
     "from": {
-      "name": "field-play",
-      "commit": "eaa18e0229f33e4b7f8bab933c67d4764f32bc01",
+      "name": "full-return",
+      "commit": "07a92a513bdde6d014486dee68043cdf88e3cc83",
       "params": {
-        "field_play": true
+        "full_return": true
       }
-    }
+    },
+    "revalidated": "2026-12-13T23:28:59"
   },
   "history": [
     {
@@ -62,6 +62,22 @@
       "commit": "eaa18e0229f33e4b7f8bab933c67d4764f32bc01",
       "params": {
         "field_play": true
+      }
+    },
+    {
+      "name": "field-play-eager",
+      "commit": "eaa18e0229f33e4b7f8bab933c67d4764f32bc01",
+      "params": {
+        "field_play": true,
+        "play_margin": 3,
+        "play_trip_min_fuel": 7
+      }
+    },
+    {
+      "name": "full-return",
+      "commit": "07a92a513bdde6d014486dee68043cdf88e3cc83",
+      "params": {
+        "full_return": true
       }
     }
   ]
