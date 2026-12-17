@@ -16,6 +16,9 @@ YAW, PITCH = np.deg2rad([180.062, -29.009])
 # Straight behind the robot. Until 2026-12-16 it was 3.744 m back and 0.067 m to one side, so live positions were 0.10 m
 # and 0.07 m off in every match with a replay (954 and 972 frames of two matches, and the start of all 40 that day).
 FOLLOW_OFFSET = np.array([3.640, 2.5263, 0.])
+# The follow camera trails the robot like a low-pass filter with this time constant (972 frames of a recorded match:
+# 0.033 m left with it, 0.15 m without). At 3 m/s the robot is 0.36-0.48 m ahead of where the camera alone puts it.
+FOLLOW_LAG_S = .15
 HOME_CLEAR_X_M = 4.742  # Alliance line plus 0.5 m for the bumper footprint.
 
 

@@ -28,9 +28,18 @@
 // where they took 92, so until 2026-12-16 the benchmark undervalued every pickup.
 
 export const FRSIM_INTAKE = { zone: { ahead: .71, side: .52, height: .21, rate: 60 } };
-export const FRSIM_4414 = { bps: 14, capacity: 115, intake: FRSIM_INTAKE };
+
+/**
+ * cfg's drivetrain geared and limited to drive as FRSim's 4414 does. In 11 replays (its own top speed is 4.3 m/s) it went
+ * from rest to 1 m/s in 0.10 s at best, 2 in 0.28, 3 in 0.53, 4 in 0.80, and from 3.8 to 1 in 0.20. This game's 4414
+ * tops out at 3.54 m/s and is at 3 in 0.30 s: until 2026-12-17 the driver trained on a slower, snappier robot than it
+ * plays.
+ */
+export const FRSIM_DRIVE = { maxSpeed: 4.3, ratio: 6.31, stator: 38, supply: 70, brake: 110 };
+
+export const FRSIM_4414 = { bps: 14, capacity: 115, intake: FRSIM_INTAKE, drive: FRSIM_DRIVE };
 
 export function frsim4414(cfg, model = FRSIM_4414) {
-  return { ...cfg, physical: undefined, storage: { ...cfg.storage, capacity: model.capacity },
+  return { ...cfg, drive: { ...cfg.drive, ...model.drive }, physical: undefined, storage: { ...cfg.storage, capacity: model.capacity },
     shooter: { ...cfg.shooter, bps: model.bps }, intake: { ...cfg.intake, ...model.intake } };
 }

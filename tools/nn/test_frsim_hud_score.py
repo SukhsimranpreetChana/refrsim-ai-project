@@ -79,6 +79,20 @@ class HudScore(TestCase):
         rows = [hud.observe(image, 10 + .3 * step, ending=False) for step in range(5)]
         self.assertEqual(rows[-1]['scores']['blue'], 310)
 
+    def test_dim_digits_get_a_lower_threshold(self):
+        # While a side's HUB is dark its score drops to a brightness of about 78 on 33-56. 165 read none of them.
+        from frsim_hud import HEIGHT, SCORE_BOXES, WIDTH, score_threshold
+        left, top, right, bottom = SCORE_BOXES['blue']
+        def panel(digits, behind):
+            frame = bytearray(bytes(behind) * (WIDTH * HEIGHT))
+            for row in range(top + 15, bottom - 15):
+                for column in range(left + 20, left + 60):
+                    frame[(row * WIDTH + column) * 3:(row * WIDTH + column) * 3 + 3] = bytes(digits)
+            return bytes(frame)
+        self.assertEqual(score_threshold(panel((250, 250, 250), (65, 133, 246)), SCORE_BOXES['blue']), 165)
+        dim = score_threshold(panel((80, 78, 84), (33, 53, 76)), SCORE_BOXES['blue'])
+        self.assertTrue(54 < dim < 78, dim)
+
     def test_real_scores_still_count_up(self):
         reads = [('shift2', 100, {'blue': 300, 'red': 0}), ('shift2', 100, {'blue': 300, 'red': 0}),
                  ('shift2', 99, {'blue': 310, 'red': 0}), ('shift2', 99, {'blue': 310, 'red': 0})]

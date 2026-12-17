@@ -126,7 +126,8 @@ export class SwerveDrive {
   _flatOut(w, dir, V) {
     const d = this.d, Eb = (w * d.ratio) / d.kV, I = (dir * V - Eb) / d.Rm;
     const e = Math.sign(I) * Eb;
-    const cap = Math.min(d.stator, (-e + Math.sqrt(e * e + 4 * d.Rm * d.supply * V)) / (2 * d.Rm));
+    // cfg.drive.brake: a stator limit of its own for slowing down (only the FRSim benchmark's 4414 has one)
+    const cap = Math.min(w * dir < 0 ? d.brake ?? d.stator : d.stator, (-e + Math.sqrt(e * e + 4 * d.Rm * d.supply * V)) / (2 * d.Rm));
     return d.kT * (Math.abs(I) > cap ? Math.sign(I) * cap : I) * d.ratio * ETA;
   }
   // the battery current for wheel torque tau at wheel speed w (negative: braking charges it)

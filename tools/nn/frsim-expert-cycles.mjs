@@ -498,7 +498,7 @@ export class ExpertCycles {
     ctl.solo_plan = { kind: 'driver', target: { x: robot.pos.x + command.vx, z: robot.pos.z + command.vz }, action };
     if (this.live) ctl = this.live.shape(robot, input, ctl);
     this.guard.previous = ctl.executed;
-    return gamepadControl(ctl, input, robot, this.speed);
+    return gamepadControl(ctl, input, robot, this.speed, { exact: true });
   }
 
   /**

@@ -154,8 +154,10 @@ Where it starts, live mode, 24 seeds:
 - [x] The simulator takes FUEL as FRSim does, and its heading is off as it is live (2026-12-16). Scores before then don't compare.
 - [x] 1,000 points on average in the simulator: 1,015 on 40 unseen tracks (round 204).
 - [x] The learned driver's first live batch (2026-12-16): 614, against 904 in the simulator. Live vision missed packed piles, misread the hopper and was 12 cm off; all fixed, and the simulator now makes the same errors.
-- [ ] A live batch with the fixed vision. Compare its points by period with the simulator's, and save a replay or two: they show what is still wrong.
-- [ ] If the lit periods still fall short live (253, 221 and 178 in the simulator with the old errors, 190, 175 and 108 live), find why from those replays.
+- [x] A live batch with the fixed vision (round 396, 2026-12-16): 815, all 40 matches counted.
+- [x] Find why the lit periods fell short live: the heading was unread in the dark shifts and turned round when driving at a pile, the position trailed the robot, the sticks have a dead zone, and FRSim's robot is faster than ours was. The simulator with those errors gives 785 where live gave 812.
+- [ ] A live batch with all of that fixed. The simulator should now forecast it to within about 5%.
+- [ ] Save a replay from it, ideally with a screen recording, to check the readings against the truth again.
 - [ ] Shift 4 and End Game from the players' positions: 255 and 207 (round 204) against their 314 and 270.
 - [ ] Keep firing while driving: the players 13 a second, our robot 11.
 - [ ] Train the driver against opponents, for competitive play. First train it with our HUB lit in shifts 1 and 3, as when the other side wins AUTO: it has never seen that order and scored 419 in it.

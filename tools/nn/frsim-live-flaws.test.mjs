@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { driveStick, turnStick } from './frsim-controls.mjs';
 import { detectChance, LIVE_FLAWS, LiveFlaws, liveFlawSettings, liveVision } from './frsim-live-flaws.mjs';
 
 test('live vision finds packed piles, and the world model ignores what it finds behind a HUB', () => {
@@ -141,25 +142,60 @@ test('no heading at first where the light bar can\'t be read, when asked for', (
   assert.ok(Number.isFinite(at(1.8).yaw_rad));
 });
 
-test('the live heading is off as it was in real matches: usually a little, sometimes a lot and for a while', () => {
-  const match = { t: 60, isAuto: false, phaseTime: 40 }, off = [];
-  for (let seed = 1; seed <= 12; seed++) {
-    const flaws = new LiveFlaws(liveFlawSettings('on'), seed);
-    for (let k = 0; k < 600; k++) {
-      const current = { capture_s: k / 6, phase: 'shift2', clock_s: 90, position_x_m: -6, hopper_fill: .5, yaw_rad: 1, true_yaw: 1 };
-      const state = { ...current };
-      flaws.frame(match, state, current, .5);
-      off.push(state.yaw_rad == null ? null : Math.abs(Math.atan2(Math.sin(state.yaw_rad - 1), Math.cos(state.yaw_rad - 1))));
-      assert.ok(['turn_estimate', 'rear_rail', 'violet_rear_rail', 'unknown'].includes(state.yaw_source));
+test('the live heading is read from the light bar: off by a few degrees, now and then by a lot', () => {
+  const match = { t: 60, isAuto: false, phaseTime: 40 };
+  const errors = (settings, phase, forward = 0) => {
+    const off = [];
+    for (let seed = 1; seed <= 12; seed++) {
+      const flaws = new LiveFlaws(liveFlawSettings(JSON.stringify(settings)), seed);
+      for (let k = 0; k < 600; k++) {
+        flaws.follow(k / 6, forward * k / 6, 0);
+        const current = { capture_s: k / 6, phase, clock_s: 90, position_x_m: -6, position_z_m: 2, hopper_fill: .5, yaw_rad: 0, true_yaw: 0 };
+        const state = { ...current };
+        flaws.frame(match, state, current, .5);
+        assert.ok(['turn_estimate', 'rear_rail', 'violet_rear_rail', 'unknown'].includes(state.yaw_source));
+        if (state.yaw_rad != null && k > 6) off.push(Math.abs(state.yaw_rad));
+      }
     }
-  }
-  const known = off.filter(v => v != null).sort((a, b) => a - b), share = known.filter(v => v > .35).length / known.length;
-  assert.ok(known[Math.floor(known.length / 2)] < .15, 'within 9 degrees half the time');
-  assert.ok(share > .1 && share < .3, `${(100 * share).toFixed(0)}% over 20 degrees`);
-  let long = 0;
-  for (let k = 3; k < off.length; k++) if (off[k] > .35 && off[k - 1] > .35 && off[k - 2] > .35 && off[k - 3] > .35) long++;
-  assert.ok(long > 100, 'often for over half a second at a time');
-  const calm = new LiveFlaws(liveFlawSettings('{"live_heading":0}'), 1), state = { capture_s: 0, phase: 'shift2', clock_s: 90, position_x_m: -6, hopper_fill: .5, yaw_rad: 1.1, true_yaw: 1 };
-  calm.frame(match, state, { ...state }, .5);
-  assert.equal(state.yaw_rad, 1.1, 'and it can be switched off');
+    return off.sort((x, y) => x - y);
+  };
+  const median = v => v[Math.floor(v.length / 2)], share = v => v.filter(x => x > .35).length / v.length;
+  const now = errors({}, 'shift3');
+  assert.ok(median(now) < .06, 'within 4 degrees half the time');
+  assert.ok(share(now) < .06, `${(100 * share(now)).toFixed(0)}% over 20 degrees`);
+  // As it was until 2026-12-17: adrift in the dark shifts, and turned round when driving at a pile.
+  assert.ok(median(errors({ live_heading: 2, follow_lag_s: .15 }, 'shift3')) > .6);
+  assert.ok(median(errors({ live_heading: 2, follow_lag_s: .15 }, 'endgame', 3)) > 2.5);
+  assert.ok(median(errors({ live_heading: 2, follow_lag_s: .15 }, 'endgame', -3)) < .4, 'but not driving away from it');
+});
+
+test('the score is seen late, and once not at all while our HUB was dark', () => {
+  const see = (settings, dark) => {
+    const flaws = new LiveFlaws({ ...LIVE_FLAWS, start_delay_s: 0, pose_gap_rate: 0, pose_gap_net: 0, ...settings }, 1), seen = [];
+    for (let k = 0; k <= 60; k++) {
+      const t = 60 + k / 6, current = { ...frame(t, 'shift1', 90), position_z_m: 2, scores: { blue: k }, hub_lights: { blue: !(dark && k > 12) } };
+      const state = { ...current };
+      flaws.frame({ t, isAuto: false, phaseTime: 40 }, state, current, .5);
+      seen.push(state.scores.blue);
+    }
+    return seen.at(-1);
+  };
+  assert.equal(see({ score_lag_s: 2 }, false), 48);
+  assert.equal(see({ score_lag_s: 2 }, true), 48, 'dim digits are read now');
+  assert.equal(see({ score_lag_s: 2, score_dark: 1 }, true), 0);
+});
+
+test('the sticks\' dead zone cuts slow commands, unless they allow for it', () => {
+  const through = command => {
+    const flaws = new LiveFlaws({ ...LIVE_FLAWS, stick_dead: 1, act_delay_s: 0 }, 1);
+    flaws.send(1, command);
+    return flaws.due(1);
+  };
+  assert.ok(Math.abs(through({ vx: .12 * 4.3, vz: 0, omega: 0 }).vx) < 1e-9, 'a stick of 0.12 does nothing');
+  assert.ok(Math.abs(through({ vx: 0, vz: -.4 * 4.3, omega: 0 }).vz / 4.3 + .318) < .002);
+  assert.ok(Math.abs(through({ vx: 4.3, vz: 0, omega: 0 }).vx - 4.3) < 1e-9);
+  for (const share of [.12, .25, .58, 1]) assert.ok(Math.abs((driveStick(share) - .12) / .88 - share) < 1e-9, 'the sent stick gives the speed asked for');
+  assert.ok(Math.abs(5.3 * (turnStick(-2) + .12) + 2) < 1e-9);
+  assert.equal(turnStick(0), 0);
+  assert.equal(driveStick(0), 0);
 });

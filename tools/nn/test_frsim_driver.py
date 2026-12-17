@@ -51,11 +51,22 @@ class DriverTest(unittest.TestCase):
         rng = random.Random(3)
         for _ in range(200):
             args = driver.vary_robot(rng)
-            zone, flaws = json.loads(args[1])['zone'], json.loads(args[3])
-            self.assertEqual((args[0], args[2]), ('--frsim-intake', '--live-flaws'))
+            zone, drive, flaws = json.loads(args[1])['zone'], json.loads(args[3]), json.loads(args[5])
+            self.assertEqual(args[::2], ['--frsim-intake', '--frsim-drive', '--live-flaws'])
+            self.assertTrue(33 <= drive['stator'] <= 44)
             # At 0.65 m ahead round 348 scored 333: the bumper keeps FUEL 0.58 m from the robot's centre.
             self.assertTrue(.68 <= zone['ahead'] <= .74 and .46 <= zone['side'] <= .54 and 40 <= zone['rate'] <= 60)
             self.assertTrue(.12 <= flaws['act_delay_s'] <= .27)
+
+    def test_practice_makes_room_as_soon_as_a_live_batch_starts(self):
+        now, live, asked = [0.], [False], []
+        watch = driver.LiveWatch(lambda: asked.append(now[0]) or live[0], lambda: now[0])
+        self.assertFalse(watch())
+        live[0], now[0] = True, 5.
+        self.assertFalse(watch(), 'asking takes a second, so not every match asks')
+        now[0] = driver.LIVE_CHECK_S
+        self.assertTrue(watch())
+        self.assertEqual(asked, [0., driver.LIVE_CHECK_S])
 
     def test_a_cut_match_keeps_its_worth(self):
         self.assertEqual(driver.gae([0.], [0.], 1., 1., after=5.)[1], [5.])

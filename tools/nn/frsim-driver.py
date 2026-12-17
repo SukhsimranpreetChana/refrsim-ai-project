@@ -38,6 +38,8 @@ tools/nn/frsim-driver-policy.json is the best driver so far on the 24 check seed
 batch (frsim-train.py) runs, it plays 4 matches at a time.
 """
 import argparse
+import threading
+import contextlib
 import json
 import math
 import os
@@ -73,6 +75,7 @@ CHECK_SEEDS = list(range(72601, 72625))
 HELD_OUT_SEEDS = list(range(72625, 72665))
 TRAIN_SEEDS = list(range(90001, 99001))
 LIVE_BATCH_WORKERS = 4
+LIVE_CHECK_S = 10.
 PRACTICE_WEIGHT = .25
 WEAKER_WEIGHT = .35
 # Reward per decision, in FUEL: 1 for each scored, and STOCK for each brought home or aboard that can still be shot,
@@ -104,6 +107,35 @@ def live_batch_running():
 
 def workers_now(asked):
     return LIVE_BATCH_WORKERS if live_batch_running() else asked
+
+
+class LiveWatch:
+    """Whether a live batch is running, asked at most every LIVE_CHECK_S, from any thread."""
+
+    def __init__(self, ask=live_batch_running, clock=time.monotonic):
+        self.ask, self.clock, self.lock = ask, clock, threading.Lock()
+        self.at, self.on = -math.inf, False
+
+    def __call__(self):
+        with self.lock:
+            if self.clock() - self.at >= LIVE_CHECK_S:
+                self.on, self.at = self.ask(), self.clock()
+            return self.on
+
+
+live_watch = LiveWatch()
+live_room = threading.BoundedSemaphore(LIVE_BATCH_WORKERS)
+
+
+@contextlib.contextmanager
+def room_for_live_play():
+    """Hold back new practice matches once a live batch starts. The number of workers was only looked at between rounds,
+    so a batch's first match shared the PC with 20 simulators and got 762 decisions, not 955 (521 points, 2026-12-16)."""
+    if live_watch():
+        with live_room:
+            yield
+    else:
+        yield
 
 
 def focus_params():
@@ -451,6 +483,7 @@ def vary_robot(rng=random):
     intake = {'zone': {'ahead': round(rng.uniform(.68, .74), 3), 'side': round(rng.uniform(.46, .54), 3), 'height': .21,
                        'rate': round(rng.uniform(40, 60))}}
     return ['--frsim-intake', json.dumps(intake, separators=(',', ':')),
+            '--frsim-drive', json.dumps({'stator': round(rng.uniform(33, 44), 1)}),
             '--live-flaws', json.dumps({'act_delay_s': round(rng.uniform(.12, .27), 3),
                                         'heading_start_s': rng.choice([0, 0, 0, 1.2])}, separators=(',', ':'))]
 
@@ -472,8 +505,9 @@ def play(job, policy_path, explore, out_dir, seek=0.):
              + (['--moment', job['moment'], '--until', str(job['until'])] if job.get('moment') else [])
              + (['--moments', str(job['save'])] if job.get('save') else []) + (vary_robot() if explore else [])
              + (weaker_robot(seed) if job.get('weaker') else []))
-    proc = subprocess.run(match_cmd(seed, extra), cwd=ROOT, capture_output=True, text=True,
-                          env={**os.environ, 'SIM_HZ': str(job['hz'])} if job.get('hz') else None)
+    with room_for_live_play():
+        proc = subprocess.run(match_cmd(seed, extra), cwd=ROOT, capture_output=True, text=True,
+                              env={**os.environ, 'SIM_HZ': str(job['hz'])} if job.get('hz') else None)
     if proc.returncode or not out.exists():
         return None
     data = json.loads(out.read_text())

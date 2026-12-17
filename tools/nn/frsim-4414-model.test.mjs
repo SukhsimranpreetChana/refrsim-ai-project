@@ -14,7 +14,9 @@ test('the FRSim 4414 swaps the physical mechanisms for FRSim rate and capacity, 
   assert.equal(cfg.storage.capacity, 115);
   assert.equal(cfg.shooter.bps, 14);
   assert.equal(cfg.shooter.type, real.shooter.type);
-  assert.equal(cfg.drive, real.drive);
+  assert.equal(cfg.drive.maxSpeed, 4.3, 'FRSim\'s top speed, measured');
+  assert.ok(real.drive.maxSpeed < 3.6, 'the game\'s own 4414 keeps its gearing');
+  assert.equal(real.drive.brake, undefined);
   assert.equal(real.physical, '4414');
   assert.equal(real.storage.capacity, 88);
   assert.deepEqual(cfg.intake, { ...real.intake, zone: { ahead: .71, side: .52, height: .21, rate: 60 } }, 'FRSim\'s intake box, measured');

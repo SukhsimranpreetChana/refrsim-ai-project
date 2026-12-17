@@ -7,9 +7,9 @@ import numpy as np
 from PIL import Image
 from scipy.ndimage import distance_transform_edt, find_objects, label, maximum_filter
 
-from frsim_camera import FIELD_SIZE, HOME_CLEAR_X_M, OPTICAL_CENTER, project, rail_pixel
+from frsim_camera import FIELD_SIZE, FOLLOW_LAG_S, HOME_CLEAR_X_M, OPTICAL_CENTER, project
 from frsim_field_tags import FIELD_CONSTANTS, js_value
-from frsim_world_pose import Heading, WorldPose, body_rail, rear_heading, violet_rail
+from frsim_world_pose import Heading, WorldPose, light_bar, wrap
 
 
 INCH = js_value(FIELD_CONSTANTS, 'IN')
@@ -32,16 +32,12 @@ PACKED_X, PACKED_Z = (a.ravel() for a in np.meshgrid(np.arange(-8.2, 8.21, PACKE
 START = {'x': -3.757, 'z': -3.637, 'yaw': -1.583}
 
 
-def green_rail_trusted(phase, hub_lit):
-    """Whether a green rear-indicator reading can be believed. 4414's indicator is green while the Blue HUB is
-    lit. In shifts 1 and 3, six replays of live matches showed green readings a median of 30 degrees off (a third
-    over 45) unless the HUD showed the HUB lit, against 2 degrees in shifts 2 and 4. In End Game the indicator
-    glows violet. An unread phase keeps the reading."""
-    if phase == 'endgame':
-        return False
-    if phase in ('shift1', 'shift3'):
-        return hub_lit is True
-    return True
+def bar_colours(phase, hub_lit):
+    """The colour 4414's light bar should have, and the others, to believe only when nearly all of it shows."""
+    expected = ('violet' if phase == 'endgame' else 'green' if hub_lit is True or phase in ('auto', 'transition')
+                else 'cream' if hub_lit is False or phase in ('shift1', 'shift3') else None)
+    every = ('green', 'cream', 'violet')
+    return ((expected,), tuple(c for c in every if c != expected)) if expected else (every, ())
 
 
 def yellow(rgb):
@@ -137,20 +133,25 @@ def packed_fuel(mask, radius, projection):
     return points[ahead[under]][:, [0, 2]], patch
 
 
-def visible_fuel(rgb, projection, rail):
-    """Estimate visible ball centers above the field surface."""
+def robot_box(projection, robot):
+    """The image box around the robot and its hopper: (left, top, right, bottom)."""
+    if robot is None or robot[0] is None:
+        return 553, 290, 727, 495
+    corners = np.array([[robot[0] + a, h, robot[1] + c] for a in (-.45, .45) for c in (-.45, .45) for h in (.05, .75)])
+    pixels, _ = project(corners, *projection)
+    return (*np.floor(pixels.min(axis=0)).astype(int).tolist(), *np.ceil(pixels.max(axis=0)).astype(int).tolist())
+
+
+def visible_fuel(rgb, projection, robot):
+    """Estimate visible ball centers above the field surface. `robot`: its centre (x, z), or None."""
     if projection is None:
         return [], None
     center, basis, focal = projection
     mask = yellow(rgb[::2, ::2])
     # Ignore the scoreboard and the screen area occupied by the player's robot.
     mask[:60] = False
-    if rail is None:
-        avoid = (553, 290, 727, 495)
-    else:
-        x, y = rail
-        avoid = (int(x - 72), int(y - 62), int(x + 72), int(y + 83))
-    left, top, right, bottom = avoid
+    avoid = robot_box(projection, robot)
+    left, top, right, bottom = (max(0, edge) for edge in avoid)
     mask[top // 2:bottom // 2, left // 2:right // 2] = False
     radius = distance_transform_edt(mask)
     packed, patch = packed_fuel(mask, radius, projection)
@@ -172,59 +173,65 @@ def visible_fuel(rgb, projection, rail):
     return np.round(np.concatenate((points[on_field][:, [0, 2]], packed)), 3).tolist(), camera
 
 
+def speed_since(before, timestamp, x, z):
+    """[vx, vz] since an earlier (time, x, z), or None when that is too long ago or too far away to be one drive."""
+    if before is None or not .06 <= timestamp - before[0] <= .40:
+        return None
+    vx, vz = (x - before[1]) / (timestamp - before[0]), (z - before[2]) / (timestamp - before[0])
+    return [round(float(vx), 3), round(float(vz), 3)] if np.hypot(vx, vz) <= 6.5 else None
+
+
 class LiveVision:
     def __init__(self, *, recover_markings=True):
         self.tracker = WorldPose(recover_markings=recover_markings)
-        self.previous = None
+        self.previous = None        # (time, x, z) of the camera
+        self.robot = None           # (time, x, z) of the robot
         self.heading = Heading()
 
     def observe(self, frame, timestamp, *, turn=0., turn_sent_s=None, turn_until_s=None, phase=None, hub_lit=None):
         """`turn` is the gamepad turn axis last sent, at `turn_sent_s` and held until `turn_until_s` at most (both on
         the `timestamp` clock; by default it took effect at the previous frame). `phase` and `hub_lit` come from the
-        HUD and decide which rear-indicator readings to trust."""
+        HUD and say which colour the light bar should be."""
         sent = turn_sent_s if turn_sent_s is not None else self.heading.time
         if sent is not None:
             self.heading.command(sent, turn, turn_until_s)
         field = frame.resize(FIELD_SIZE, Image.Resampling.BICUBIC)
         rgb = np.asarray(field)
-        inside, x, z, source, tags = self.tracker.observe(np.asarray(field.convert('L')), timestamp, rgb=rgb)
-        rail = rail_pixel(rgb)
-        velocity = None
-        measured_heading = None
-        marker = None
+        _, x, z, source, tags = self.tracker.observe(np.asarray(field.convert('L')), timestamp, rgb=rgb)
+        projection = self.tracker.projection
+        measured_heading = marker = bar = None
         if x is not None and z is not None:
-            if self.previous is not None:
-                then, px, pz = self.previous
-                period = timestamp - then
-                if .06 <= period <= .40:
-                    vx, vz = (x - px) / period, (z - pz) / period
-                    if np.hypot(vx, vz) <= 6.5:
-                        velocity = [round(float(vx), 3), round(float(vz), 3)]
+            # The camera's own speed says how far the robot is ahead of it.
+            speed = speed_since(self.previous, timestamp, x, z)
             self.previous = (timestamp, x, z)
-            if green_rail_trusted(phase, hub_lit):
-                measured_heading = rear_heading(rgb, self.tracker.projection, (x, z), rail)
-                marker = 'rear_rail'
-            if measured_heading is None and phase == 'endgame':
-                violet = violet_rail(rgb, self.tracker.projection, (x, z))
-                measured_heading = rear_heading(rgb, self.tracker.projection, (x, z), violet, violet=True)
-                marker = 'violet_rear_rail' if measured_heading is not None else None
-            if rail is None:
-                # The teal trim locates the hopper for the fill reading and the FUEL mask. Its heading isn't used.
-                rail, _ = body_rail(rgb, self.tracker.projection, (x, z), self.heading.predict(timestamp))
+            if speed is not None:
+                x, z = x + FOLLOW_LAG_S * speed[0], z + FOLLOW_LAG_S * speed[1]
+            expected, others = bar_colours(phase, hub_lit)
+            # Without its speed (after a gap) the robot may be half a metre on, and the bar would turn round.
+            facing = self.heading.predict(timestamp) if speed is None else None
+            bar = (light_bar(rgb, projection, (x, z), expected, facing=facing)
+                   or (light_bar(rgb, projection, (x, z), others, cover=.8, facing=facing) if others else None))
+            if bar is not None:
+                measured_heading, marker = bar[0], 'rear_rail'
         if (phase == 'auto' and measured_heading is None and self.heading.angle is None and x is not None
                 and abs(x - START['x']) < .20 and abs(z - START['z']) < .12):
             measured_heading, marker = START['yaw'], 'start'
         yaw, omega, yaw_source, yaw_age = self.heading.observe(timestamp, measured_heading, marker)
+        if bar is not None and bar[1] is not None and yaw is not None and abs(wrap(yaw - bar[0])) < .05:
+            x, z = bar[1]
+        inside = velocity = None
         if x is not None:
+            velocity = speed_since(self.robot, timestamp, x, z)
+            self.robot = (timestamp, x, z)
             reach = .40 * abs(np.cos(yaw)) + .48 * abs(np.sin(yaw)) if yaw is not None else .40
             relative = x + HOME_CLEAR_X_M - .50 - reach
             inside = bool(relative < 0) if abs(relative) >= .14 else None
-        fuel, camera = visible_fuel(rgb, self.tracker.projection, rail)
-        fill = hopper_fill(rgb, self.tracker.projection, (x, z))
+        fuel, camera = visible_fuel(rgb, projection, (x, z))
+        fill = hopper_fill(rgb, projection, (x, z))
         return {'position_x_m': round(float(x), 3) if x is not None else None,
                 'position_z_m': round(float(z), 3) if z is not None else None,
                 'position_source': source, 'tags': tags, 'inside_blue_zone': inside,
-                'chassis_visible': rail is not None or marker == 'violet_rear_rail', 'velocity_mps': velocity,
+                'chassis_visible': bar is not None, 'velocity_mps': velocity,
                 'yaw_rad': yaw, 'omega_rad_s': omega, 'yaw_source': yaw_source, 'yaw_age_s': yaw_age,
                 'hopper_fill': fill, 'high_hopper_fuel': fill is not None and fill >= HIGH_FILL,
                 'fuel': fuel, 'camera': camera}

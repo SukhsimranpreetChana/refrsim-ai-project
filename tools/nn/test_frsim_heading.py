@@ -1,7 +1,7 @@
 import math
 from unittest import TestCase
 
-from frsim_live_vision import green_rail_trusted
+from frsim_live_vision import bar_colours
 from frsim_world_pose import (
     DEAD_RECKONING_S, TURN_DEADBAND, TURN_GAIN, TURN_LAG_S, TURN_LATENCY_S, Heading, turn_rate, wrap,
 )
@@ -76,13 +76,11 @@ class HeadingTest(TestCase):
         self.assertEqual(heading.observe(1., None), (None, None, 'unknown', None))
 
 
-class GreenRailTrustTest(TestCase):
-    def test_green_readings_are_trusted_while_the_blue_hub_is_lit(self):
-        for phase in ('auto', 'transition', 'shift2', 'shift4', None):
-            self.assertTrue(green_rail_trusted(phase, None))
-        self.assertTrue(green_rail_trusted('shift1', True))
-
-    def test_green_readings_are_ignored_in_dark_shifts_and_end_game(self):
-        self.assertFalse(green_rail_trusted('shift1', False))
-        self.assertFalse(green_rail_trusted('shift3', None))
-        self.assertFalse(green_rail_trusted('endgame', True))
+class BarColourTest(TestCase):
+    def test_the_light_bar_colour_follows_the_hud(self):
+        self.assertEqual(bar_colours('shift2', True)[0], ('green',))
+        self.assertEqual(bar_colours('shift1', False)[0], ('cream',), 'dark shifts: cream, not dark')
+        self.assertEqual(bar_colours('shift3', None)[0], ('cream',))
+        self.assertEqual(bar_colours('auto', None)[0], ('green',))
+        self.assertEqual(bar_colours('endgame', True)[0], ('violet',))
+        self.assertEqual(set(bar_colours(None, None)[0]), {'green', 'cream', 'violet'})

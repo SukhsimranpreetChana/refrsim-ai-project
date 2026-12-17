@@ -6,6 +6,7 @@
 // so the simulator's score can be held against FRSim's before anything is tried live.
 import { readFileSync } from 'node:fs';
 import { mulberry32 } from '../headless.mjs';
+import { GAMEPAD_TURN_RATE, STICK_DEADBAND, STICK_TURN_GAIN } from './frsim-controls.mjs';
 import { viewBlocker } from './frsim-fuel-map.mjs';
 
 // The share of the FUEL in clear view that live vision finds, over a recorded live match against its replay's true
@@ -54,6 +55,9 @@ export const LIVE_FLAWS = Object.freeze({
   // (about 0.7-0.9 s) late, so about 0.45 s on average; re-measure after the next batch.
   // {"start_delay_s":0.93} plays the reader as it was.
   start_delay_s: .45,
+  // 1: the sticks' dead zone cuts every drive and turn command, as it did live until 2026-12-17 (frsim-controls.mjs
+  // STICK_DEADBAND). The learned driver's sticks allow for it now.
+  stick_dead: 0,
   // FRSim's own input lag. The frame's age when the controller sees it (0.14 s) is --delay-frame.
   act_delay_s: .17,
   // The HUD's label was read a median 0.70 s late (shift 1 1.25 s), its clock about 0.2 s late (the reader
@@ -86,18 +90,30 @@ export const LIVE_FLAWS = Object.freeze({
   hopper_missing: .01,
   // 1: FUEL detections as live vision makes them (liveVision); 2: as it did until 2026-12-16; 0: the simulator's camera.
   live_vision: 1,
-  // 1: the heading as far off as it was in real live matches (HEADINGS below); 0: the simulator's small noise.
+  // 1: the heading as far off as live vision's is over a recorded match (HEADINGS below); 2: as it was until 2026-12-17,
+  // when the light bar went unread in shifts 1 and 3 and the heading drifted through them; 0: the simulator's small noise.
   live_heading: 1,
+  // How far the position is off, either way on each axis (m), and the speed (m/s). Live: 0.04 m and 0.3 m/s at the median.
+  pose_noise_m: .05,
+  speed_noise_mps: .35,
+  // The follow camera trails the robot with this time constant. Live vision makes up for it since 2026-12-17; before,
+  // the position was 0.36 m behind the robot at 3 m/s, and so was the speed: {"follow_lag_s":0.15}.
+  follow_lag_s: 0,
+  // The score is seen this late (two HUD reads have to agree). 1 in score_dark: it isn't read at all while our HUB is
+  // dark and its digits are dim, as until 2026-12-17.
+  score_lag_s: 1.8,
+  score_dark: 0,
   // No heading for this long after the first frame: the rear rail can't be read where the robot starts. 1.17 s in 40
   // matches on 2026-12-16; live vision now knows the heading it starts with (frsim_live_vision.py START).
   heading_start_s: 0,
 });
 
-// 1: the heading errors of real live matches, frame by frame. Live, half the headings are estimated from the turns sent.
-// The heading was off by a median 5.5 degrees but by over 20 in 15-22% of frames, for about a second at a time and up
-// to 8 s, so the robot drove through piles with its intake pointed aside. The simulator's own error is new every frame
-// and small, and the route scored 896 with it and FRSim's intake (frsim-4414-model.mjs), about 150 more than live.
-const HEADINGS = JSON.parse(readFileSync(new URL('./frsim-live-heading.json', import.meta.url), 'utf8')).matches;
+// The heading errors of real matches, frame by frame. Until 2026-12-17 half the headings were estimated from the turns
+// sent: off by a median 5.5 degrees, but by over 20 in 15-22% of frames while the route drove, and by a median 50-105 at
+// the end of shifts 1 and 3 with the learned driver. Now the light bar is read in 88-100% of frames, to 1-3 degrees.
+const HEADINGS = JSON.parse(readFileSync(new URL('./frsim-live-heading.json', import.meta.url), 'utf8'));
+// How fast the unread heading wandered, so that it ends a 25 s shift about as far off as it did live (rad per root s).
+const DARK_DRIFT = .30;
 const HOPPER = JSON.parse(readFileSync(new URL('./frsim-live-hopper.json', import.meta.url), 'utf8')).frames;
 const HIGH_FILL = .85;      // frsim_live_vision.py HIGH_FILL
 const HEADING_SOURCES = { t: 'turn_estimate', r: 'rear_rail', v: 'violet_rear_rail' };
@@ -115,6 +131,15 @@ export function liveFlawSettings(text) {
   return { ...LIVE_FLAWS, ...overrides };
 }
 
+/** What the robot does when a command is sent as sticks that don't allow for their dead zone. */
+function throughDeadZone(command, top = 4.3) {
+  const speed = Math.hypot(command.vx, command.vz), share = Math.min(1, speed / top);
+  const scale = speed > 0 ? Math.max(0, share - STICK_DEADBAND) / (1 - STICK_DEADBAND) / (speed / top) : 0;
+  const turn = Math.min(1, Math.abs(command.omega ?? 0) / GAMEPAD_TURN_RATE);
+  return { ...command, vx: command.vx * scale, vz: command.vz * scale,
+    omega: Math.sign(command.omega ?? 0) * STICK_TURN_GAIN * Math.max(0, turn - STICK_DEADBAND) };
+}
+
 export class LiveFlaws {
   constructor(flaws, seed) {
     this.flaws = flaws;
@@ -123,7 +148,12 @@ export class LiveFlaws {
     this.hud = [];
     this.gap = 0;
     // In step with the match, give or take 5 s: how far off it is depends on what the robot is doing.
-    this.headings = HEADINGS[Math.floor(this.rnd() * HEADINGS.length)];
+    const recorded = flaws.live_heading === 2 ? HEADINGS.before : HEADINGS.matches;
+    this.headings = recorded[Math.floor(this.rnd() * recorded.length)];
+    this.headingSign = this.rnd() < .5 ? -1 : 1;
+    this.drift = null;
+    this.camera = null;
+    this.scores = [];
     this.headingShift = 10 * (this.rnd() - .5);
     this.hopperAt = HOPPER.length;
     this.counts = { late_start_frames: 0, pose_gap_frames: 0, hud_wait_frames: 0, false_high_frames: 0 };
@@ -131,6 +161,7 @@ export class LiveFlaws {
 
   /** A command sent at match time t acts act_delay_s later. */
   send(t, command) {
+    if (this.flaws.stick_dead) command = throughDeadZone(command);
     this.pending.push({ at: t + this.flaws.act_delay_s, command });
   }
 
@@ -164,8 +195,15 @@ export class LiveFlaws {
     if (f.live_heading && Number.isFinite(state.true_yaw)) {
       const [off, source] = match.isAuto && match.phaseTime < f.start_delay_s + f.heading_start_s ? [null, null]
         : this.headings[Math.max(0, Math.min(this.headings.length - 1, Math.round((now + this.headingShift) / 163 * this.headings.length)))];
-      state.yaw_rad = off == null ? null : Math.atan2(Math.sin(state.true_yaw + off), Math.cos(state.true_yaw + off));
+      const error = off == null ? null : this.wander(shown.phase, this.headingSign * off, now, state.true_yaw);
+      state.yaw_rad = error == null ? null : Math.atan2(Math.sin(state.true_yaw + error), Math.cos(state.true_yaw + error));
       state.yaw_source = off == null ? 'unknown' : HEADING_SOURCES[source];
+    }
+    if (current.scores) {
+      this.scores.push({ t: now, scores: current.scores });
+      while (this.scores.length > 1 && this.scores[1].t <= now - f.score_lag_s) this.scores.shift();
+      if (!(f.score_dark && current.hub_lights?.blue === false) || !this.seenScores) this.seenScores = this.scores[0].scores;
+      state.scores = this.seenScores;
     }
     const x = current.position_x_m;
     const neutral = Math.abs(x) < 3.0;
@@ -198,6 +236,45 @@ export class LiveFlaws {
   /** Release every input, as the live runner does when it has no position to act on. */
   idle(t) {
     this.send(t, IDLE);
+  }
+
+  /**
+   * The heading's error as it was until 2026-12-17 (live_heading 2); otherwise `error`. Through shifts 1 and 3 the light
+   * bar went unread and the heading drifted. In the rest it turned round by half a turn whenever the robot drove intake
+   * first faster than about 2 m/s: the bar is 0.28 m behind the robot's centre, and the camera's lag put the centre
+   * farther back than that. Live it jumped by a median 149 degrees, 15 times each End Game.
+   */
+  wander(phase, error, now, yaw) {
+    if (this.flaws.live_heading !== 2) return error;
+    if (phase !== 'shift1' && phase !== 'shift3') {
+      this.drift = null;
+      const ahead = this.camera ? this.camera.vx * Math.cos(yaw) - this.camera.vz * Math.sin(yaw) : 0;
+      // Two readings in a row turn it round, and back.
+      const wrong = ahead > (this.turned ? 1.3 : 2.4);
+      this.turning = wrong === Boolean(this.turned) ? 0 : (this.turning ?? 0) + 1;
+      if (this.turning >= 2) {
+        this.turned = wrong;
+        this.turning = 0;
+      }
+      return this.turned ? error + Math.PI : error;
+    }
+    const last = this.drift ?? { t: now, off: error };
+    const gauss = Math.sqrt(-2 * Math.log(1 - this.rnd())) * Math.cos(2 * Math.PI * this.rnd());
+    this.drift = { t: now, off: last.off + DARK_DRIFT * Math.sqrt(Math.max(0, now - last.t)) * gauss };
+    return this.drift.off;
+  }
+
+  /** Where the follow camera's lag puts the robot, and how fast, at each frame: { x, z, vx, vz }. */
+  follow(t, x, z) {
+    const lag = this.flaws.follow_lag_s, last = this.camera;
+    if (!lag) return null;
+    if (!last || t <= last.t) this.camera = { t, x, z, vx: 0, vz: 0 };
+    else {
+      const gain = 1 - Math.exp(-(t - last.t) / lag);
+      const nx = last.x + gain * (x - last.x), nz = last.z + gain * (z - last.z);
+      this.camera = { t, x: nx, z: nz, vx: (nx - last.x) / (t - last.t), vz: (nz - last.z) / (t - last.t) };
+    }
+    return this.camera;
   }
 
   /** What the live reader (column of frsim-live-hopper.json) shows for this load, following the recorded match while its

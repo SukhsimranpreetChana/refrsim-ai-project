@@ -21,7 +21,23 @@ const cameraAxes = input => {
   return forward && [forward[0], forward[2]];
 };
 
-export function gamepadControl(control, input, robot, maxSpeed) {
+// FRSim's sticks do nothing up to this much and scale from there: over 80 live matches (2026-12-16) a drive stick of
+// 0.12 moved the robot at 0 m/s, 0.25 at 0.15 of full speed, 0.40 at 0.31 and 0.65 at 0.55-0.59, which is
+// (stick - 0.12) / 0.88. Turning is the same, at 5.3 rad/s per unit past it (frsim_world_pose.py turn_rate).
+export const STICK_DEADBAND = .12;
+export const STICK_TURN_GAIN = 5.3;
+
+/** The stick, 0 to 1, that gives a share of full speed. Under a hundredth it rests. */
+export const driveStick = share => share < .01 ? 0 : Math.min(1, STICK_DEADBAND + (1 - STICK_DEADBAND) * share);
+/** The turn stick, -1 to 1, that gives a yaw rate in rad/s. */
+export const turnStick = omega => Math.abs(omega) < .05 ? 0
+  : Math.sign(omega) * Math.min(1, STICK_DEADBAND + Math.abs(omega) / STICK_TURN_GAIN);
+
+/**
+ * The executed command as gamepad axes. exact: allow for the sticks' dead zone, so the robot moves and turns as fast as
+ * asked. The learned driver does; the route and the adaptive controller were tuned live without it.
+ */
+export function gamepadControl(control, input, robot, maxSpeed, { exact = false } = {}) {
   const { vx, vz, omega, intake, shoot, pass, outtake } = control.executed;
   const forward = input.drive_frame === 'robot'
     ? Number.isFinite(input.yaw_rad) && [Math.cos(robot.yaw), -Math.sin(robot.yaw)]
@@ -30,9 +46,15 @@ export function gamepadControl(control, input, robot, maxSpeed) {
   const [fx, fz] = length > .2 ? forward.map(value => value / length) : [0, 0];
   const reasons = !(length > .2) && Math.hypot(vx, vz) > .15
     ? [...control.reasons, 'drive_axes_unavailable'] : control.reasons;
-  return { ...control, reasons, gamepad: { right: clamp((vz * fx - vx * fz) / maxSpeed, -1, 1),
-    forward: clamp((vx * fx + vz * fz) / maxSpeed, -1, 1),
-    turn: clamp(omega / GAMEPAD_TURN_RATE, -1, 1), intake, score: shoot || pass, outtake } };
+  let right = clamp((vz * fx - vx * fz) / maxSpeed, -1, 1), ahead = clamp((vx * fx + vz * fz) / maxSpeed, -1, 1);
+  const share = Math.hypot(right, ahead);
+  if (exact && share > 0) {
+    const scale = driveStick(Math.min(1, share)) / share;
+    right *= scale;
+    ahead *= scale;
+  }
+  return { ...control, reasons, gamepad: { right, forward: ahead,
+    turn: exact ? turnStick(omega) : clamp(omega / GAMEPAD_TURN_RATE, -1, 1), intake, score: shoot || pass, outtake } };
 }
 
 export function blueBumperEdge(yaw) {

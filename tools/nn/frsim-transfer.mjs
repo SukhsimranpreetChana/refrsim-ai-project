@@ -28,10 +28,12 @@ const tick = Math.round(DECISION_DT / PHYSICS_DT);
 const blueHubX = +Field.hubCenter(BLUE).x.toFixed(3);
 
 // eyes: 0 the simulator's own camera, which detects 74% of the FUEL in its image; 1 live vision; 2 as it was until 2026-12-16.
-function observedState(game, rnd, occlusion, eyes = 0) {
+// live: the live flaws' settings (frsim-live-flaws.mjs) when they are on; trailing: the follow camera's view of the pose.
+function observedState(game, rnd, occlusion, live = null, trailing = null) {
   const { robot, match, fuel } = game;
   const noise = scale => (rnd() - .5) * 2 * scale;
-  const x = robot.pos.x, z = robot.pos.z;
+  const eyes = live?.live_vision ?? 0, off = live?.pose_noise_m ?? .10, offSpeed = live?.speed_noise_mps ?? .22;
+  const x = trailing?.x ?? robot.pos.x, z = trailing?.z ?? robot.pos.z;
   const f = rnd() < .90 ? 1 : -1;
   const c = Math.cos(.5063), s = Math.sin(.5063);
   const camera = { center: [x - f * 3.640, 2.5263, z],
@@ -50,11 +52,11 @@ function observedState(game, rnd, occlusion, eyes = 0) {
   const state = {
     capture_s: match.t,
     score_age_s: 0,
-    position_x_m: x + noise(.10), position_z_m: z + noise(.10),
+    position_x_m: x + noise(off), position_z_m: z + noise(off),
     yaw_rad: rnd() < .06 ? null : robot.yaw + noise(.25),
     true_yaw: robot.yaw, // for the live flaws; taken out before the controller sees the frame
     omega_rad_s: rnd() < .12 ? null : robot.omega + noise(.20),
-    velocity_mps: rnd() < .10 ? null : [robot.vel.x + noise(.22), robot.vel.z + noise(.22)],
+    velocity_mps: rnd() < .10 ? null : [(trailing?.vx ?? robot.vel.x) + noise(offSpeed), (trailing?.vz ?? robot.vel.z) + noise(offSpeed)],
     hopper_fill: rnd() < .20 ? null : Math.max(0, Math.min(1, fill * (1 + noise(.18)) + noise(.04))),
     phase: match.isAuto ? 'auto' : shiftNames[match.shiftIndex()],
     clock_s: Math.ceil((match.isAuto ? TIMING.auto : TIMING.teleop) - match.phaseTime),
@@ -64,6 +66,25 @@ function observedState(game, rnd, occlusion, eyes = 0) {
   };
   if (occlusion && fill > .37 && Math.floor(match.t / 1.9) % 3 === 1) state.hopper_fill = 0;
   return state;
+}
+
+/** The simulator's own state, as a reader of the game's memory would get it. */
+function trueState(game) {
+  const { robot, fuel } = game;
+  return { x: robot.pos.x, z: robot.pos.z, yaw: robot.yaw, omega: robot.omega, velocity: [robot.vel.x, robot.vel.z],
+    fill: robot.stored.length / robot.cfg.storage.capacity, home: robot.inAllianceZone(),
+    floor: fuel.balls.filter(b => b.state === 'field' && !b.held && b.pos.y < .25).map(b => [b.pos.x, b.pos.z]) };
+}
+
+function trueReadings(s, names) {
+  const out = {};
+  if (names.has('hopper')) Object.assign(out, { hopper_fill: Math.min(1, s.fill), high_hopper_fuel: s.fill >= .85 });
+  if (names.has('pose')) {
+    Object.assign(out, { position_x_m: s.x, position_z_m: s.z, velocity_mps: s.velocity, inside_blue_zone: s.home, position_source: 'field_tags' });
+  }
+  if (names.has('heading')) Object.assign(out, { yaw_rad: s.yaw, omega_rad_s: s.omega, yaw_source: 'rear_rail' });
+  if (names.has('map')) out.fuel = s.floor;
+  return out;
 }
 
 function teacherAuto(coach, match) {
@@ -146,10 +167,17 @@ async function main() {
     aim: { type: 'string', default: 'truth' },
     // Intake overrides for the FRSim 4414, as JSON: '{"squeeze":1.5}' (inches the roller grabs FUEL within).
     'frsim-intake': { type: 'string' },
+    // changes to the FRSim 4414's drivetrain (frsim-4414-model.mjs FRSIM_DRIVE), as JSON
+    'frsim-drive': { type: 'string' },
     // Play with the live system's measured flaws (frsim-live-flaws.mjs): a late AUTO start, FRSim's input
     // lag, a late HUD, lost poses and false hopper readings. --live-flaws '{"hud_lag_s":0}' changes one.
     live: { type: 'boolean' },
     'live-flaws': { type: 'string' },
+    // --truth hopper,pose,heading,map: give the controller the simulator's own value of these in place of what live
+    // vision would read (after the live flaws, so every random draw stays the same), to see what a better reading of
+    // each is worth. map: the world model's map set to the true FUEL each frame. pose also needs the position gaps off:
+    // --live-flaws '{"pose_gap_net":0,"pose_gap_rate":0}'.
+    truth: { type: 'string' },
   } });
   const seed = Number(args.seed), pose = args.pose?.split(',').map(Number);
   const headingBudget = Number(args['heading-budget'] ?? DEFAULT_HEADING_BUDGET);
@@ -168,7 +196,8 @@ async function main() {
   // see 115 FUEL where the live controller assumes 88.
   if (args.shooter === 'frsim') {
     const intake = args['frsim-intake'] ? JSON.parse(args['frsim-intake']) : FRSIM_4414.intake;
-    ROBOTS['4414'] = frsim4414(ROBOTS['4414'], { ...FRSIM_4414, intake });
+    ROBOTS['4414'] = frsim4414(ROBOTS['4414'], { ...FRSIM_4414, intake,
+      drive: { ...FRSIM_4414.drive, ...(args['frsim-drive'] ? JSON.parse(args['frsim-drive']) : {}) } });
   }
   if (!Number.isInteger(seed) || (pose && (pose.length !== 3 || !pose.every(Number.isFinite)))) {
     throw new Error('Expected integer --seed and optional --pose X,Z,YAW');
@@ -190,6 +219,11 @@ async function main() {
   const delayedFrame = Boolean(args['delay-frame']);
   if (keyboard && !adaptive) throw new Error('--keyboard-controls needs --adaptive-cycles');
   if (delayedFrame && !args.benchmark) throw new Error('--delay-frame needs --benchmark');
+  const truth = new Set((args.truth ?? '').split(',').filter(Boolean));
+  for (const name of truth) {
+    if (!['hopper', 'pose', 'heading', 'map'].includes(name)) throw new Error(`--truth knows hopper, pose, heading and map, not ${name}`);
+  }
+  if (truth.size && (!args.benchmark || args['hopper-false-full'])) throw new Error('--truth needs --benchmark without forced hopper errors');
   const liveFlaws = liveFlawSettings(args['live-flaws'] ?? (args.live ? '' : null));
   if (liveFlaws && (!args.benchmark || !delayedFrame)) throw new Error('--live needs --benchmark and --delay-frame');
   if (adaptive && (expert || !args.benchmark || !feed || args.drive !== 'analog')) {
@@ -260,7 +294,7 @@ async function main() {
   const guards = {};
   let distance = 0, stopped = 0, loadedTrench = 0;
   let priorPose = null;
-  let priorObservation = null;
+  let priorObservation = null, priorTruth = null;
   let pushed = false;
   let tracedPhase = null, tracedHalf = null;
   let coach;
@@ -364,7 +398,9 @@ async function main() {
         return;
       }
       if (step % interval || !(game.match.isAuto || game.match.isTeleop)) return;
-      const current = observedState(game, rnd, args['hopper-occlusion'], liveFlaws?.live_vision);
+      const seenTruth = truth.size ? (delayedFrame && priorTruth) || trueState(game) : null;
+      if (truth.size) priorTruth = trueState(game);
+      const current = observedState(game, rnd, args['hopper-occlusion'], liveFlaws, flaws?.follow(game.match.t, game.robot.pos.x, game.robot.pos.z) ?? null);
       let state = delayedFrame && priorObservation?.phase === current.phase ? priorObservation : current;
       if (delayedFrame) state.frame_age_ms = Math.round(1_000 * (current.capture_s - state.capture_s));
       priorObservation = current;
@@ -407,6 +443,9 @@ async function main() {
         pushed = false;
         if (flaws?.frame(match, state, current, robot.stored.length / robot.cfg.storage.capacity,
           { bridge: Boolean(bridge) })) return;
+        // What the frame would have shown read perfectly: one frame old, as everything else the controller gets.
+        if (truth.size) Object.assign(state, trueReadings(seenTruth, truth));
+        if (truth.has('map')) planner?.world?.restage(seenTruth.floor);
         delete state.true_yaw;
         const decision = decide(state, policy, planner, bridge);
         // What the simulator knows at each learned decision, for the trainer's reward (never shown to the driver).
@@ -431,7 +470,9 @@ async function main() {
           const plan = controls.solo_plan;
           appendFileSync(process.env.FRSIM_TRACE, JSON.stringify({ t: +state.capture_s.toFixed(2), now: +match.t.toFixed(3), cmd: ['vx', 'vz', 'omega'].map(k => +(controls?.executed?.[k] ?? 0).toFixed(2)), phase: state.phase,
             clock: state.clock_s, lit: state.hub_lights.blue, x: +robot.pos.x.toFixed(2), z: +robot.pos.z.toFixed(2),
-            cargo: robot.stored.length, fill: state.hopper_fill, fuel: personalFuel, reasons: controls.reasons.slice(0, 3),
+            cargo: robot.stored.length, fill: state.hopper_fill, fuel: personalFuel, reasons: controls.reasons.slice(0, process.env.FRSIM_TRACE_ALL ? 99 : 3),
+            // (FRSIM_TRACE_ALL=1: every reason; and the heading the controller was given, beside the true one below)
+            intake: Boolean(controls.executed?.intake), seenyaw: state.yaw_rad == null ? null : +state.yaw_rad.toFixed(2), ysrc: state.yaw_source,
             plan: plan && { kind: plan.kind, x: plan.target?.x && +plan.target.x.toFixed(2),
               z: plan.target?.z && +plan.target.z.toFixed(2), fuel: plan.expected_fuel ?? null, reason: plan.reason ?? null },
             near: plan?.target ? state.fuel.filter(([fx, fz]) => Math.hypot(fx - plan.target.x, fz - plan.target.z) < 1.2)

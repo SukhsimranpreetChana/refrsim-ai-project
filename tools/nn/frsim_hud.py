@@ -107,10 +107,23 @@ def read_phase(frame, *, retry=False):
     return phase
 
 
+def score_threshold(frame, box):
+    """How bright a score's digits have to be. While a side's HUB is dark its panel turns nearly see-through and its
+    digits drop from about 230 to 75-80, over 30-50 behind them: with a fixed 165 no score was read in shifts 1 and 3
+    (a median 16 s old on 2026-12-16), and what the transition scored at its end wasn't seen until shift 2."""
+    left, top, right, bottom = box
+    values = sorted(min(frame[at], frame[at + 1]) for row in range(top, bottom, 2)
+                    for at in range((row * WIDTH + left) * 3, (row * WIDTH + right) * 3, 6))
+    bright, behind = values[int(.95 * (len(values) - 1))], values[len(values) // 2]
+    return 165 if bright >= 165 else max(55, round(behind + .6 * (bright - behind)))
+
+
 def read_score(frame, side, *, retry=False):
-    text = read_text(frame, SCORE_BOXES[side], whitelist='0123456789', threshold=165)
+    box = SCORE_BOXES[side]
+    threshold = score_threshold(frame, box)
+    text = read_text(frame, box, whitelist='0123456789', threshold=threshold)
     if retry and not re.fullmatch(r'\d+', text):
-        text = read_text(frame, SCORE_BOXES[side], whitelist='0123456789', threshold=165, psm=8)
+        text = read_text(frame, box, whitelist='0123456789', threshold=threshold, psm=8)
     return int(text) if re.fullmatch(r'\d+', text) else None
 
 

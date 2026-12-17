@@ -1546,6 +1546,54 @@ The saved driver is now picked on three things (`blend`): 40% our field, 25% pra
 
 **It only knows one order of shifts.** One weaker-robot match scored 2 in AUTO, so our HUB was lit in shifts 1 and 3 instead of 2 and 4; the driver passed and waited at the wrong times and scored 419. Playing alone we always win AUTO. Against opponents it has to learn both.
 
+### Its second live batch: 815, and a simulator that now says so (2026-12-16)
+
+40 matches of PPO round 396 with the vision fixed the day before (3b9c634): 815 on average, 697-876, all 40 counted. Round 20 had averaged 614, the route 737.
+
+The simulator still said 1,073. What was left between them:
+
+1. **The heading was never read in shifts 1 and 3.** 4414's light bar is green while our HUB is lit, violet in End Game, and cream while it is dark. Only green and violet were read, so through 25 s of collecting the heading was a guess from the turns sent: off by a median 50-105 degrees when it was next read.
+2. **It turned round when the robot drove at a pile.** Front was told from back by which side of the bar the robot's position was on, and the position lagged (3). Driving intake first above about 2 m/s put it on the wrong side. Of the live frames above 2.2 m/s with the bar read, 2% said intake first and about 55% shooter first.
+3. **The position was behind the robot.** The follow camera trails it with a time constant of 0.15 s, so at 3 m/s the position was 0.36-0.48 m behind.
+4. **The sticks have a dead zone of 0.12**, then scale: 0.12 gives no speed, 0.25 gives 0.15 of full speed, 0.40 gives 0.31 (80 live matches). The driver's slow, careful moves hardly happened. Turning is the same.
+5. **The score went unread while our HUB was dark**, when its digits dim from 230 to 78. The FUEL map counts on it for what the HUB rolls out.
+6. **The simulated robot wasn't FRSim's.** FRSim's drives at 4.3 m/s and takes 0.53 s from rest to 3 m/s. Ours topped out at 3.54 and was there in 0.30.
+
+| Live vision against the recorded match's replay | Before | Now |
+|---|---|---|
+| Light bar read: shifts 1 and 3 / the rest | 0% / 63-77% | 88-89% / 92-100% |
+| Heading, median (over 20 degrees) | 50-105 degrees at the end of a dark shift | 1-3 degrees (0-5%) |
+| Position, median / 90% | 0.15 / 0.38 m | 0.02-0.04 / 0.09 m |
+| Hopper, on average (of 115) | 16 FUEL | 10 |
+
+`light_bar` (frsim_world_pose.py) fits the bar's line in any of its three colours and knows where on the robot it is, so it also gives the robot's position. The learned driver's sticks allow for the dead zone (`gamepadControl`, `exact`); the route and the adaptive controller keep theirs, which were tuned live without it.
+
+**The simulator now agrees with live play.** Round 396 on 40 held-out tracks, with that batch's own errors put back (`--live-flaws '{"live_heading":2,"follow_lag_s":0.15,"score_dark":1,"pose_noise_m":0.06,"stick_dead":1}'`):
+
+| | AUTO | Transition | Shift 1 | Shift 2 | Shift 3 | Shift 4 | End Game | Match |
+|---|---|---|---|---|---|---|---|---|
+| Live (39 results screens) | 99 | 71 | 8 | 241 | 5 | 237 | 152 | **812** |
+| Simulator, that batch's errors | 109 | 69 | 14 | 186 | 19 | 223 | 165 | **785** |
+| Simulator, all of it fixed | 106 | 77 | 28 | 242 | 18 | 258 | 250 | **979** |
+
+Scores from before 2026-12-16 20:00 don't compare with later ones: the robot is different.
+
+**What perfect readings are worth** (`frsim-transfer.mjs --truth`, round 396, 40 held-out tracks, before the fixes above): the true heading +58 (±11), the true hopper +11 (±13), the true position +13 (±14), every true FUEL position -30 (±11: the driver has learned to play with its own map), all four +56 (±11). Reading the game's own state would need a third-party extension that patches FRSim as it loads (`window.__nixGame` isn't in the stock game), for what the light bar now gives.
+
+**36 rounds on FRSim's drivetrain** (PPO 397-432), 40 held-out tracks in the corrected simulator:
+
+| | Our field | Worst-best | Practice FUEL and start | A weaker robot |
+|---|---|---|---|---|
+| Round 396, that batch's errors | 785 | 528-1,015 | | |
+| Round 396, errors fixed | 979 (±16) | 748-1,147 | 968 (±19) | 868 (±16) |
+| **Round 432 (saved)** | **1,073 (±12)**, 32 of 40 at 1,000 or more | 832-1,196 | **1,016 (±16)** | **987 (±11)** |
+
+By period: AUTO 120, transition 82, shift 1 32, shift 2 269, shift 3 17, shift 4 277, End Game 277. Round 432 has not played live. The simulator came within 4% of the last batch, so about 1,000 live is the forecast, if the fixed readings work live as they do on the recording.
+
+Twelve rounds later the trainer's check put round 444 ahead (1,034 against 1,001 for all three together). On the 40 held-out tracks it wasn't: 1,072, 1,011 and 941 against round 432's 1,073, 1,016 and 987. A check is 72 matches, so its best of several rounds is partly luck; score a new best on the held-out tracks before shipping it. Round 432 stays the driver.
+
+Training now holds back its next matches within about 10 s of a live batch starting (`room_for_live_play`). It used to look only between rounds, so the batch's first match ran short of CPU.
+
 ## Before the first run
 
 Set up FRSim, ViGEmBus, `vgamepad` and Tesseract as described in [frsim-4414-checkpoint.md](frsim-4414-checkpoint.md). Then find the capture rectangle of the FRSim window. The examples use `0,0,2560,1384`.

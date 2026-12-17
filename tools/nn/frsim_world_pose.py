@@ -1,4 +1,4 @@
-"""Track a 4414 follow camera and estimate chassis heading from the rear rail."""
+"""Track a 4414 follow camera and read the robot's heading from its light bar."""
 
 import math
 
@@ -158,99 +158,95 @@ class WorldPose:
         return inside, x, z, source, used
 
 
-def violet_led(red, green, blue):
-    return (red >= 100) & (blue >= 140) & (red - green >= 23) & (blue - green >= 62)
+# 4414's light bar, from a recorded live match against its replay's true poses: 0.72 m long, 0.28 m behind the robot's
+# centre, 0.54 m up, seen along 92-95% of its length.
+BAR_HEIGHT, BAR_BEHIND, BAR_LENGTH = .54, .28, .72
+BAR_TOLERANCE = .022
+BAR_BIN = .04
+BAR_WINDOW = 19             # bins: the bar's length and a little over
+BAR_TRIES = 220
+BAR_POINTS = 900
 
 
-def violet_rail(rgb, projection, robot):
-    """Find 4414's rear indicator where it glows violet, as it does in End Game."""
+def bar_masks(rgb):
+    """Where the light bar's colours are: green while our HUB is lit, cream while it is dark, violet in End Game."""
+    r, g, b = rgb.astype(np.int16).transpose(2, 0, 1)
+    return {'green': (g >= 105) & (g - r >= 36) & (g - b >= 28),
+            'violet': (r >= 100) & (b >= 140) & (r - g >= 23) & (b - g >= 62),
+            'cream': ((r >= 190) & (g >= 170) & (b >= 120) & (b <= 222) & (r - b >= 22) & (np.abs(r - g) <= 32)
+                      & (g - b >= 12))}
+
+
+def longest_line(points, rng):
+    """The straight line with the most of a bar's length covered by `points` (x, z in metres): its middle, direction,
+    length and covered share; None if there is none. Glints and FUEL rims of the bar's colour cover little of any line."""
+    i, j = rng.integers(0, len(points), (2, BAR_TRIES))
+    start, along = points[i], points[j] - points[i]
+    length = np.hypot(*along.T)
+    if not (length > .12).any():
+        return None
+    start, along = start[length > .12], along[length > .12] / length[length > .12][:, None]
+    across = np.stack((-along[:, 1], along[:, 0]), 1)
+    off = np.abs(across @ points.T - (across * start).sum(1)[:, None])
+    at = along @ points.T - (along * start).sum(1)[:, None]
+    on = off < BAR_TOLERANCE
+    bins = np.clip(np.floor((at + 1.2) / BAR_BIN).astype(int), 0, 59)
+    covered = np.zeros((len(start), 60), bool)
+    covered[np.nonzero(on)[0], bins[on]] = True
+    total = np.pad(covered.cumsum(1), ((0, 0), (1, 0)))
+    windows = total[:, BAR_WINDOW:] - total[:, :-BAR_WINDOW]
+    best = int(windows.max(1).argmax())
+    first = int(windows[best].argmax())
+    low = first * BAR_BIN - 1.2
+    chosen = points[on[best] & (at[best] >= low) & (at[best] < low + BAR_WINDOW * BAR_BIN)]
+    if len(chosen) < 12:
+        return None
+    middle = chosen.mean(0)
+    direction = np.linalg.eigh(np.cov((chosen - middle).T))[1][:, 1]
+    reach = (chosen - middle) @ direction
+    return (middle + direction * (reach.min() + reach.max()) / 2, direction, reach.max() - reach.min(),
+            windows[best, first] * BAR_BIN / BAR_LENGTH)
+
+
+def light_bar(rgb, projection, robot, colours, *, cover=.5, facing=None):
+    """The robot's heading from its light bar, and its centre (x, z) when the whole bar is seen: (yaw, centre or None),
+    or None. `robot`: about where its centre is, to within 0.15 m, which tells the bar's front from its back. When that
+    isn't known so well, `facing`, the heading expected, tells them apart instead."""
     if projection is None:
         return None
-    px, _ = project(np.array([[robot[0], .56, robot[1]]]), *projection)
-    x, y = np.round(px[0]).astype(int)
-    if not 120 <= x < rgb.shape[1] - 120 or not 75 <= y < rgb.shape[0] - 75:
-        return None
-    r, g, b = rgb[y - 66:y + 67, x - 108:x + 109].astype(np.int16).transpose(2, 0, 1)
-    ys, xs = np.nonzero(violet_led(r, g, b))
-    if len(xs) < 24 or np.ptp(xs) > 140 or np.ptp(ys) > 104:
-        return None
-    return np.array([x - 108 + np.median(xs), y - 66 + np.median(ys)])
-
-
-def rear_heading(rgb, projection, robot, rail, *, violet=False):
-    if rail is None or projection is None:
-        return None
     center, basis, focal = projection
-    rx, rz = robot
-    pixel, _ = project(np.array([[rx, .56, rz]]), center, basis, focal)
-    if np.linalg.norm(rail - pixel[0]) > 69:
+    robot = np.asarray(robot, float)
+    u, v = np.rint(project(np.array([[robot[0], BAR_HEIGHT, robot[1]]]), *projection)[0][0]).astype(int)
+    left, right = max(0, u - 85), min(rgb.shape[1], u + 85)
+    top, bottom = max(0, v - 72), min(rgb.shape[0], v + 72)
+    if right - left < 60 or bottom - top < 60:
         return None
-    x, y = np.round(rail).astype(int)
-    rgb = rgb[y - 34:y + 35, x - 77:x + 78].astype(np.int16)
-    r, g, b = rgb.transpose(2, 0, 1)
-    lit = violet_led(r, g, b) if violet else (g >= 105) & (g - r >= 36) & (g - b >= 28)
-    py, px = np.nonzero(lit)
-    if len(px) < 24:
+    rng = np.random.default_rng(4414)
+    masks, best = bar_masks(rgb[top:bottom, left:right]), None
+    for colour in colours:
+        y, x = np.nonzero(masks[colour])
+        if len(x) > BAR_POINTS:
+            some = rng.choice(len(x), BAR_POINTS, replace=False)
+            x, y = x[some], y[some]
+        rays = np.column_stack(((np.column_stack((x + left, y + top)) - OPTICAL_CENTER) / focal, np.ones(len(x)))) @ basis
+        points = (center + ((BAR_HEIGHT - center[1]) / np.minimum(rays[:, 1], -.05))[:, None] * rays)[:, [0, 2]]
+        points = points[np.hypot(*(points - robot).T) < .75]
+        line = longest_line(points, rng) if len(points) >= 20 else None
+        if line is not None and line[3] >= cover and line[2] >= .35 and (best is None or line[3] > best[3]):
+            best = line
+    if best is None:
         return None
-    uv = np.column_stack((px + x - 77, py + y - 34))
-    rays = np.column_stack(((uv - OPTICAL_CENTER) / focal, np.ones(len(px)))) @ basis
-    if rays[:, 1].max() >= -.18:
-        return None
-    points = (center + ((.58 - center[1]) / rays[:, 1])[:, None] * rays)[:, [0, 2]]
-    back = points.mean(axis=0) - [rx, rz]
-    if not .105 < np.linalg.norm(back) < .61:
-        return None
-    eig, vectors = np.linalg.eigh(np.cov(points.T))
-    if eig[1] < .012 or eig[1] < 4 * eig[0]:
-        return None
-    across = vectors[:, 1]
-    front = np.array([across[1], -across[0]])
-    if abs(front @ back) < .085:
-        return None
-    if front @ back > 0:
-        front *= -1
-    return math.atan2(-front[1], front[0])
-
-
-def body_rail(rgb, projection, robot, previous):
-    """Find the teal trim on 4414 when the green scoring indicator is dark. Its heading is too rough to steer by
-    (median 25-80 degrees off in replays of live matches), so live vision only uses where it is."""
-    if projection is None or previous is None:
-        return None, None
-    center, basis, focal = projection
-    rx, rz = robot
-    center_uv, _ = project(np.array([[rx, .54, rz]]), center, basis, focal)
-    x, y = np.round(center_uv[0]).astype(int)
-    if not 110 <= x < rgb.shape[1] - 110 or not 75 <= y < rgb.shape[0] - 75:
-        return None, None
-    r, g, b = rgb[y - 56:y + 53, x - 103:x + 104].astype(np.int16).transpose(2, 0, 1)
-    py, px = np.nonzero((g >= 60) & (g - r >= 32) & (b - r >= 24) & (np.abs(g - b) < 33))
-    if len(px) < 45:
-        return None, None
-    uv = np.column_stack((px + x - 103, py + y - 56))
-    rays = np.column_stack(((uv - OPTICAL_CENTER) / focal, np.ones(len(px)))) @ basis
-    if rays[:, 1].max() >= -.17:
-        return None, None
-    points = (center + ((.58 - center[1]) / rays[:, 1])[:, None] * rays)[:, [0, 2]] - [rx, rz]
-    # The side trim can resemble the rear rail. Only use it to update a heading we already saw.
-    angles = previous + np.linspace(-.63, .63, 17)
-    best = None
-    for angle in angles:
-        c, s = math.cos(angle), math.sin(angle)
-        across = points @ np.array([s, c])
-        rear = points @ np.array([-c, s])
-        on_rail = (abs(across) < .42) & (abs(rear - .38) < .077)
-        if on_rail.sum() < 24:
-            continue
-        spread = np.bincount(np.floor((across[on_rail] + .42) / .07).astype(int), minlength=12)
-        covered = (spread >= 2).sum()
-        if covered < 8:
-            continue
-        score = covered + min(1.4, on_rail.sum() / 180.)
-        score -= .9 * abs(wrap(angle - previous))
-        if best is None or score > best[0]:
-            best = score, wrap(angle), np.median(uv[on_rail], axis=0)
-    return (best[2], best[1]) if best is not None else (None, None)
+    middle, along, length, _ = best
+    front = np.array([-along[1], along[0]])
+    if facing is not None:
+        ahead = front @ [math.cos(facing), -math.sin(facing)]
+    else:
+        ahead = (robot - middle) @ front
+        if not .12 < abs(ahead) < .46:
+            return None
+    front = front if ahead > 0 else -front
+    centre = middle + BAR_BEHIND * front if .62 <= length <= .84 else None
+    return math.atan2(-front[1], front[0]), centre
 
 
 # FRSim's response to the gamepad's turn axis, fitted to six replays of live trainer matches (2026-12-08): no turn
@@ -261,8 +257,9 @@ TURN_GAIN = 5.3  # rad/s per unit of stick past the deadband
 TURN_DEADBAND = .12
 TURN_LAG_S = .07
 TURN_LATENCY_S = .17
-# How long the turn model carries a heading after the last trusted marker. The rear indicator is dark for most of
-# shifts 1 and 3 (25 s each); by then the model's median error had grown to about 20 degrees.
+# How long the turn model carries a heading after the last reading. Until 2026-12-16 the light bar was only read while
+# green or violet, so it carried the learned driver's heading through all 25 s of shifts 1 and 3, and was off by a
+# median 50-105 degrees when the bar was next read.
 DEAD_RECKONING_S = 30.
 # A marker reading must agree with the carried heading, within a margin that widens with its age. Two readings in a
 # row that agree with each other replace the estimate anyway, so a wrong estimate cannot lock out the marker.
