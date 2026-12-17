@@ -23,6 +23,10 @@ NET_EXIT_STICK, NET_EXIT_S = .65, 1.3
 DRIVE_BREAKAWAY = .30
 DRIVE_DEADBAND = .15
 RESTING_SPEED = .25
+# A drive stick up to this much does nothing, and the rest is the robot's speed (frsim-controls.mjs STICK_DEADBAND).
+STICK_REST = .12
+# How often the sticks move while they glide, and how often the inputs are looked after otherwise.
+GLIDE_TICK, WATCH_TICK = .008, .018
 
 
 def breakaway(pad, velocity):
@@ -36,6 +40,25 @@ def breakaway(pad, velocity):
         return pad
     scale = DRIVE_BREAKAWAY / size
     return {**pad, 'forward': pad['forward'] * scale, 'right': pad['right'] * scale}
+
+
+def glided(sent, goal, dt):
+    """The pad dt seconds on from `sent`, its drive stick on its way to `goal` by goal['glide_s'] (a time constant) in robot
+    speed, as a thumb moves and not in one jump: FRSim's 4414 stops firing while its velocity changes, and a driver that
+    chooses six times a second jerked it 54 times a match while it shot, where the players do 10 times (2026-12-17). The
+    simulator glides by the same law (frsim-live-flaws.mjs drive). Turning, the triggers and the rest act at once."""
+    def speed(pad):
+        size = math.hypot(pad['right'], pad['forward'])
+        share = max(0., size - STICK_REST) / (1 - STICK_REST) / size if size else 0.
+        return pad['right'] * share, pad['forward'] * share
+
+    share = 1 - math.exp(-max(0., dt) / goal['glide_s'])
+    right, forward = (a + share * (b - a) for a, b in zip(speed(sent), speed(goal)))
+    size = math.hypot(right, forward)
+    stick = (STICK_REST + (1 - STICK_REST) * size) / size if size >= .01 else 0.
+    return {**goal, 'right': right * stick, 'forward': forward * stick}
+
+
 TURN_BURST_MIN = .064
 PAD_REFRESH = .14
 # When a late frame lets the input lease expire, the sticks are released at once but the score and intake
@@ -107,6 +130,8 @@ class InputLease:
         self.gamepad = gamepad
         self.gamepad_state = None
         self.gamepad_updated = -math.inf
+        self.goal = None        # the pad the sticks are gliding to, and when they last moved
+        self.glided_at = 0.
         self.lock = threading.Lock()
         self.done = threading.Event()
         self.pressed = set()
@@ -150,13 +175,17 @@ class InputLease:
 
     def watch(self):
         try:
-            while not self.done.wait(.018):
+            while not self.done.wait(GLIDE_TICK if self.goal else WATCH_TICK):
                 with self.lock:
                     if not game_window_matches(self.window, self.keyboard.foreground(), self.title):
                         self.failure = 'focus_lost'
                         break
                     now = time.monotonic()
+                    if self.goal is not None and self.gamepad_state is not None and now < self.deadline:
+                        self.apply(self.pressed, glided(self.gamepad_state, self.goal, now - self.glided_at))
+                        self.glided_at = now
                     if (self.pressed or self.gamepad_state is not None) and now >= self.deadline:
+                        self.goal = None
                         pad = self.gamepad_state
                         if pad is not None and (pad['score'] or pad['intake']) and now < self.deadline + BUTTON_GRACE:
                             still = {**pad, 'forward': 0., 'right': 0., 'turn': 0.}
@@ -189,8 +218,15 @@ class InputLease:
             self.deadline = min(captured + CONTROL_AGE, now + duration)
             self.turn_deadline = min(self.deadline, now + pulse)
             if now < self.deadline:
+                glides = gamepad is not None and gamepad.get('glide_s') and self.gamepad_state is not None
+                if glides:
+                    gamepad, goal = glided(self.gamepad_state, gamepad, now - self.glided_at if self.goal else 0.), gamepad
+                    self.goal, self.glided_at = goal, now
+                else:
+                    self.goal = None
                 self.apply(set(keys), gamepad)
             else:
+                self.goal = None
                 self.apply(set())
             return bool(self.pressed or self.gamepad_state is not None)
 
@@ -346,6 +382,7 @@ class MatchDrive:
             pad = breakaway(controls.get('gamepad'), row.get('velocity_mps'))
             if pad is not controls.get('gamepad'):
                 events.append('drive_breakaway')
+                pad.pop('glide_s', None)        # a small stick only starts a resting robot at once
             accepted = self.lease.set([], captured, gamepad=pad)
             self.last_turn = pad['turn'] if accepted else 0.
             return {'source': 'solo_plan' if controls.get('solo_plan') else 'checkpoint',

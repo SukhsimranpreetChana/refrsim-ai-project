@@ -349,13 +349,18 @@ class ScoreValidation(TestCase):
         log = self.match_log([0, 120, 400, 579])
         with log.open('a', encoding='utf-8') as file:
             file.write(json.dumps({'type': 'results_panel_unseen', 'last_hud_score': {'blue': 713}}) + '\n')
-        self.assertEqual(train.last_match_hud(log), (579, True))
+        self.assertEqual(train.last_match_hud(log), (579, True, False))
         self.assertEqual(train.post_end_correction(713, 'alliance_total', log), (579, 'hud_last'))
         # FUEL still in the air at the buzzer counts, and the results screen is trusted.
         self.assertEqual(train.post_end_correction(596, 'alliance_total', log), (596, 'alliance_total'))
         self.assertEqual(train.post_end_correction(713, 'personal_fuel', log), (713, 'personal_fuel'))
         seen = self.match_log([0, 120, 400, 579])
         self.assertEqual(train.post_end_correction(713, 'alliance_total', seen), (713, 'alliance_total'))
+        # On Dec 10 late FUEL added 17 at most. Logs that kept the reads after the buzzer have shown 65 points of it.
+        self.assertEqual(train.post_end_correction(630, 'alliance_total', log), (579, 'hud_last'))
+        with log.open('a', encoding='utf-8') as file:
+            file.write(json.dumps({'type': 'post_end_scores', 'end_score': {'blue': 579}, 'reads': []}) + '\n')
+        self.assertEqual(train.post_end_correction(630, 'alliance_total', log), (630, 'alliance_total'))
 
 
 class FocusTraining(TestCase):
@@ -371,6 +376,23 @@ class FocusTraining(TestCase):
     def test_a_missed_results_screen_counts_the_hud_rises(self):
         periods = {'auto': 54, 'transition': 58, 'shift2': 200, 'shift4': 165, 'endgame': 80}
         self.assertEqual(train.hud_fallback(None, None, periods, 'HUD score changes'), (557, 'hud_periods'))
+
+    def test_the_last_shots_count_after_the_buzzer(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        log = self.hud_log(folder.name, [('endgame', 740), ('endgame', 772)])
+        with log.open('a', encoding='utf-8') as file:
+            file.write(json.dumps({'type': 'post_end_scores', 'end_score': {'blue': 772}, 'reads': [
+                [0., {'blue': 804}], [.5, {'blue': 810}], [1., {'blue': None}], [1.5, {'blue': 811}], [2.5, {'blue': 36}], [3.5, {'blue': 815}]]}) + '\n')
+        self.assertEqual(train.settled_score(772, log), 811, 'not the menu that follows the HUD')
+        self.assertEqual(train.settled_score(None, log), None)
+        # 2026-12-16: the menu's 724 was within reach of a match that ended on 697.
+        menu = self.hud_log(folder.name, [('endgame', 690), ('endgame', 697)])
+        with menu.open('a', encoding='utf-8') as file:
+            file.write(json.dumps({'type': 'post_end_scores', 'end_score': {'blue': 697}, 'reads': [
+                [0., {'blue': 697}], [2., {'blue': 724}], [2.5, {'blue': 734}]]}) + '\n')
+        self.assertEqual(train.settled_score(697, menu), 697)
+        self.assertEqual(train.settled_score(772, Path(folder.name) / 'none'), 772)
 
     def test_a_results_screen_score_is_kept(self):
         periods = {'auto': 54, 'shift2': 200}

@@ -5,7 +5,7 @@ import { NavGrid } from '../../js/nav.js';
 import { mulberry32 } from '../headless.mjs';
 import { HEADINGS, SPEEDS } from './frsim-driver.mjs';
 import { FuelWorld, stagedFuel } from './frsim-fuel-world.mjs';
-import { practiceField, SeekTurns, startMoment, takeMoment } from './frsim-practice.mjs';
+import { LateShift, practiceField, SeekTurns, startMoment, takeMoment } from './frsim-practice.mjs';
 
 const rows = stagedFuel().slice(0, -48);
 
@@ -66,4 +66,22 @@ test('a match can start from a saved moment, with its FUEL, hopper and clock, an
   assert.ok(later.lit && later.hopper >= 58, 'it lights on time, and the load stays aboard');
   assert.ok(again.fuel.length > 350 && Math.abs(again.t - 58.5) < .1, `and it can be saved again (${again.fuel.length} FUEL at ${again.t})`);
   assert.ok(again.fuel.every(([x, z]) => Math.hypot(x - moment.x, z - moment.z) > .35), 'no FUEL under the robot');
+});
+
+test('a moment just after our light went out still has its grace', () => {
+  const at = t => {
+    const match = { hubActive: side => side === 'red', shiftIndex: () => 1, score: { blue: {} }, lastDeactivate: { blue: -1e9, red: -1e9 } };
+    const game = { match, robot: { stored: [], loadFuel() {} }, fuel: { balls: [] } };
+    startMoment(game, { t, x: -6, z: 1, yaw: 0, hopper: 0, fuel: [] });
+    return +(match.t - match.lastDeactivate.blue).toFixed(2);
+  };
+  assert.deepEqual([at(33), at(34.5), at(83.2), at(100)], [0, 1.5, .2, 17]);
+});
+
+test('AUTO can be played at home as late in shift 2, and only there', () => {
+  const asked = [], late = new LateShift({ choose: obs => ({ action: [obs.t, 6, 16, 1] }) }, 15);
+  const seen = as => { asked.push(as); return as; };
+  assert.deepEqual(late.choose(null, { x: -6, t: 8, seen }), [66, 6, 16], 'the driver\'s own choice for then; firing stays its own for now');
+  assert.deepEqual(asked, [{ phase: 'shift2', t: 66 }]);
+  for (const [x, t] of [[-6, 4], [-6, 15], [-3, 8], [-6, NaN]]) assert.equal(late.choose(null, { x, t, seen }), null);
 });

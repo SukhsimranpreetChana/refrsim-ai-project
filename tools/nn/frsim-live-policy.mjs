@@ -141,8 +141,15 @@ export class PoseBridge {
 
 const clamp = (value, low, high) => Math.max(low, Math.min(high, value));
 
-/** The controller's command for one observation; `{ no_pose: true }` when it has no position to act on. */
+/**
+ * The controller's command for one observation; `{ no_pose: true }` when it has no position to act on.
+ * hold_start: the period named by the observation's phase hasn't begun; the answer is the move to hold until it does.
+ */
 export function decide(input, policy, planner = null, bridge = null) {
+  if (input.hold_start) {
+    if (!planner?.driver || !Number.isFinite(input.position_x_m) || !Number.isFinite(input.position_z_m)) return { no_pose: true };
+    return { controls: planner.holdStart(liveObservation(input, policy).robot, input), hold_start: true };
+  }
   if (bridge) {
     const bridged = bridge.fill(input);
     if (!bridged) return { no_pose: true };

@@ -55,6 +55,9 @@ export const LIVE_FLAWS = Object.freeze({
   // (about 0.7-0.9 s) late, so about 0.45 s on average; re-measure after the next batch.
   // {"start_delay_s":0.93} plays the reader as it was.
   start_delay_s: .45,
+  // TELEOP was first acted on about this late (two matches of 2026-12-17: 0.8-0.9 s), as AUTO's end was only known from its
+  // last clock read. hold_starts has the driver's first move held meanwhile.
+  transition_delay_s: .8,
   // 1: the sticks' dead zone cuts every drive and turn command, as it did live until 2026-12-17 (frsim-controls.mjs
   // STICK_DEADBAND). The learned driver's sticks allow for it now.
   stick_dead: 0,
@@ -65,7 +68,7 @@ export const LIVE_FLAWS = Object.freeze({
   // clock, so both come 0.2 s late here; re-measure after the next batch. {"hud_lag_s":0.7,"clock_age_s":0.5}
   // plays the reader as it was. The light badge is on time.
   hud_lag_s: .20,
-  // How old the HUD reports its clock reading; the controller makes that up.
+  // How old the HUD reports a new second to be; the controller makes that up.
   clock_age_s: 0,
   // No position where the follow camera, 3.7 m behind the robot, is inside our HUB's net and can't read a field tag:
   // 13-41% of frames within 0.8 m of the middle line and 2.7 m our side of the centre to 0.8 m past it, 1-9% out to
@@ -99,9 +102,10 @@ export const LIVE_FLAWS = Object.freeze({
   // The follow camera trails the robot with this time constant. Live vision makes up for it since 2026-12-17; before,
   // the position was 0.36 m behind the robot at 3 m/s, and so was the speed: {"follow_lag_s":0.15}.
   follow_lag_s: 0,
-  // The score is seen this late (two HUD reads have to agree). 1 in score_dark: it isn't read at all while our HUB is
+  // The score is seen this late (two HUD reads have to agree): 2.10-2.25 s in three matches of 2026-12-17 against their
+  // replays. 1 in score_dark: it isn't read at all while our HUB is
   // dark and its digits are dim, as until 2026-12-17.
-  score_lag_s: 1.8,
+  score_lag_s: 2.15,
   score_dark: 0,
   // No heading for this long after the first frame: the rear rail can't be read where the robot starts. 1.17 s in 40
   // matches on 2026-12-16; live vision now knows the heading it starts with (frsim_live_vision.py START).
@@ -145,12 +149,14 @@ export class LiveFlaws {
     this.flaws = flaws;
     this.rnd = mulberry32(seed ^ 0x51f1e5);
     this.pending = [];
+    this.goal = null;         // the command the sticks are gliding to
     this.hud = [];
     this.gap = 0;
     // In step with the match, give or take 5 s: how far off it is depends on what the robot is doing.
     const recorded = flaws.live_heading === 2 ? HEADINGS.before : HEADINGS.matches;
     this.headings = recorded[Math.floor(this.rnd() * recorded.length)];
     this.headingSign = this.rnd() < .5 ? -1 : 1;
+    this.second = null;       // the clock's reading, and since when it has shown
     this.drift = null;
     this.camera = null;
     this.scores = [];
@@ -165,6 +171,24 @@ export class LiveFlaws {
     this.pending.push({ at: t + this.flaws.act_delay_s, command });
   }
 
+  /**
+   * Moves the robot's command on by dt to time t. One with a glide_s is approached by that time constant, as the live
+   * sticks do between frames (frsim_match_drive.py glided); any other acts at once.
+   */
+  drive(cmd, t, dt) {
+    const arrived = this.due(t);
+    if (arrived) {
+      const { vx, vz } = cmd;
+      Object.assign(cmd, arrived);
+      this.goal = arrived.glide_s ? arrived : null;
+      if (this.goal) Object.assign(cmd, { vx, vz });
+    }
+    if (!this.goal) return;
+    const share = 1 - Math.exp(-dt / this.goal.glide_s);
+    cmd.vx += share * (this.goal.vx - cmd.vx);
+    cmd.vz += share * (this.goal.vz - cmd.vz);
+  }
+
   /** The newest command that has reached the robot by time t, if any arrived since the last call. */
   due(t) {
     let command = null;
@@ -174,10 +198,11 @@ export class LiveFlaws {
 
   /**
    * One capture frame. Shows the HUD as it was hud_lag_s ago, adds the hopper's false-high readings, and
-   * says whether the trainer can act on this frame at all. When it can't, it has already sent the release.
+   * says whether the trainer can act on this frame at all: false, or why not. Then the robot gets `held` (what it holds
+   * while it waits for a period to begin), or the release.
    * state is what the controller will see; current is the true state at this moment.
    */
-  frame(match, state, current, fill, { bridge = false } = {}) {
+  frame(match, state, current, fill, { bridge = false, held = null } = {}) {
     if (state === current) throw new Error('Pass a copy of the observation: the true state must stay true');
     const f = this.flaws, now = current.capture_s;
     this.hud.push({ t: now, phase: current.phase, clock_s: current.clock_s });
@@ -185,7 +210,12 @@ export class LiveFlaws {
     const shown = this.hud[0];
     state.phase = shown.phase;
     state.clock_s = shown.clock_s;
-    state.clock_age_s = Math.min(f.clock_age_s, f.hud_lag_s);
+    // Like LiveHud, which counts from the first frame that showed this second. It was 0 until 2026-12-17, so here the
+    // trigger opened up to a second later before a light than it did live.
+    if (this.second?.clock !== shown.clock_s || this.second.phase !== shown.phase) {
+      this.second = { clock: shown.clock_s, phase: shown.phase, since: state.capture_s };
+    }
+    state.clock_age_s = Math.min(f.clock_age_s, f.hud_lag_s) + Math.max(0, Math.min(.99, state.capture_s - this.second.since));
     if (f.live_hopper) {
       state.hopper_fill = this.hopper(fill, f.live_hopper === 2 ? 2 : 1);
       state.high_hopper_fuel = state.hopper_fill >= HIGH_FILL;
@@ -216,7 +246,7 @@ export class LiveFlaws {
     }
     let blind = null;
     if (match.isAuto && match.phaseTime < f.start_delay_s) blind = 'late_start_frames';
-    else if (shown.phase === 'auto' && current.phase !== 'auto') blind = 'hud_wait_frames';
+    else if (current.phase === 'transition' && (shown.phase === 'auto' || match.phaseTime < f.transition_delay_s)) blind = 'hud_wait_frames';
     else if (this.gap > 0 || this.rnd() < this.gapChance(x, Math.abs(current.position_z_m))) {
       this.gap = this.gap > 0 ? this.gap - 1 : this.length();
       blind = 'pose_gap_frames';
@@ -229,8 +259,8 @@ export class LiveFlaws {
         inside_blue_zone: null, velocity_mps: null, fuel: [], camera: null, high_hopper_fuel: null });
       return false;
     }
-    this.send(match.t, IDLE);
-    return true;
+    this.send(match.t, blind === 'pose_gap_frames' ? IDLE : held?.(blind === 'late_start_frames' ? 'auto' : 'transition') ?? IDLE);
+    return blind;
   }
 
   /** Release every input, as the live runner does when it has no position to act on. */

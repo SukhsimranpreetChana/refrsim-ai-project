@@ -13,13 +13,16 @@
     "rejoin_gap_m": 2.2818,
     "settle_min_fill": 0.1378,
     "full_fill": 0.7748,
-    "edge_lead_s": 1.5645,
-    "edge_grace_s": 2.3397,
+    "edge_lead_s": 2.9,
+    "edge_grace_s": 1.2,
     "home_lead_s": 0.3593,
     "alt_trip_delay_s": 0.611,
     "endgame_trip_s": 6.6059,
     "pose_bridge_s": 1.0,
     "pile_seek": true,
+    "dark_pass_fill": 0.4,
+    "hold_starts": true,
+    "glide_s": 0.08,
     "learned_driver": true
   }
 }

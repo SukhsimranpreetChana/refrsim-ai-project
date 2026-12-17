@@ -109,11 +109,17 @@ export const PARAMS = {
   // The edges of lit windows (frsim-edges.mjs).
   edge_shots: { default: false, kind: 'bool',
     help: 'Inside the zone, hold the score trigger from edge_lead_s before the blue HUB lights until edge_grace_s after it goes dark. FRSim credits FUEL for up to 4.3 s after the light goes off, and a shot takes 2-2.5 s to be credited; the expert landed 50 FUEL after each dark-shift start, we landed 9-38.' },
-  edge_lead_s: { default: 1.5, min: 0, max: 2.5, kind: 'float', requires: 'edge_shots',
+  edge_lead_s: { default: 1.5, min: 0, max: 3.2, kind: 'float', requires: 'edge_shots',
     help: 'Seconds before the HUB lights that shooting starts. The expert started 0.5-0.8 s early and every early FUEL counted.' },
   edge_grace_s: { default: 2.0, min: 0, max: 3.5, kind: 'float', requires: 'edge_shots',
     help: 'Seconds after the HUB goes dark that shooting goes on. Our shots up to 1.7 s after all counted, the last credited 4.3 s after the light went off; the expert shot until 2.5 s after.' },
 
+  dark_pass_fill: { default: 0, min: 0, max: 1, kind: 'float',
+    help: 'With the learned driver: pass home whenever the hopper reads at least this full in a dark shift with over 8 s left, whatever the driver chose. 0 is off. Live it held its load through shift 3\'s first 8 s, was full after 7 and took in 9 FUEL every 2.5 s from then on; the players pass from the start, keep 50-70 aboard and take in 27-40.' },
+  glide_s: { default: 0, min: 0, max: .4, kind: 'float', requires: 'learned_driver',
+    help: 'While the learned driver shoots at home, the sticks move to each new choice with this time constant in place of jumping there six times a second; 0 is off. FRSim\'s 4414 stops firing while its velocity changes: live our robot turned sharply 54 times a match at home with the light on, the players 10, and it cost 142 shots to their 48 (2026-12-17). With live play\'s jitter (a sharper drive, noisier poses) the simulator gives +12 (±6) at 0.08 s and +6 (±6) at 0.15 over 32 tracks; with its usual steadier robot it costs 18 (±9) at 0.1.' },
+  hold_starts: { default: false, kind: 'bool',
+    help: 'Hold the learned driver\'s first move through the countdown and the 3 s after AUTO, so the robot moves as the period begins. The players do: all were moving 0.07 s into AUTO, ours 0.3-0.7 s in and 0.4-1.2 s into TELEOP (2026-12-17).' },
   home_by_light: { default: false, kind: 'bool',
     help: 'In the last seconds of a dark shift, set off home over the nearer BUMP when the way back takes all but home_lead_s of the time left. In the focus batch the robot was still on the BUMP when the HUB lit in 6 of 9 matches at 108 s.' },
   home_lead_s: { default: 0.6, min: 0, max: 4.0, kind: 'float', requires: 'home_by_light',

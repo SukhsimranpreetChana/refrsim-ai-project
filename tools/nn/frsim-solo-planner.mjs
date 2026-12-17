@@ -4,6 +4,7 @@ import { BLUE, BUMP, HALF_L, HALF_W, HUB, TRENCH } from '../../js/constants.js';
 import { Field } from '../../js/field.js';
 import { obstacleAt, towerRect } from '../../js/nav.js';
 import { returnLane, towerPickup, wallPickup } from '../../js/tactical4414.js';
+import { FRSIM_HUB } from './frsim-4414-model.mjs';
 import { feedLane, fieldNavigation } from './frsim-controls.mjs';
 
 const replay = JSON.parse(readFileSync(new URL('./frsim-4414-solo-profile.json', import.meta.url)));
@@ -16,6 +17,11 @@ const trench = HALF_W - TRENCH.clearWidth / 2;
 const midfieldX = gate + 1.37;
 const maxFeedX = 2.43;
 const reserveSeconds = 2.25;
+// The trigger may go down this long before the first FUEL that counts leaves: the frame, the stick and the shooter's
+// spin-up take 0.8 s, and live the clock reads 0.1-0.6 s behind (40 lights, 2026-12-17), once 0.1 s ahead.
+const LEAD_S = .5;
+// And up this long before the last one that counts: the frame, the stick and the wait for the next decision.
+const RELEASE_S = .45;
 const clamp = (x, lo, hi) => Math.max(lo, Math.min(hi, x));
 const distance = (a, b) => Math.hypot(a.x - b.x, a.z - b.z);
 const angleError = (target, yaw) => Math.atan2(Math.sin(target - yaw), Math.cos(target - yaw));
@@ -235,16 +241,14 @@ export class SoloPlanner {
     }
     if (input.hub_lights.blue === false && input.hub_lights.red === true) this.lastInactive = { end, time };
     const age = input.clock_age_s ?? 0;
-    const distanceToHub = Math.hypot(robot.pos.x - gate, robot.pos.z);
-    const flight = clamp(.75 + .115 * distanceToHub, .92, 1.45);
     const toOpen = clock - end - age;
     if (this.lastInactive?.end === end && time - this.lastInactive.time <= 1.2
-        && /^shift[1-4]$/.test(input.phase) && toOpen >= -1 && toOpen <= flight + .12) return 'lead';
+        && /^shift[1-4]$/.test(input.phase) && toOpen >= -1 && toOpen <= FRSIM_HUB.count_s + LEAD_S) return 'lead';
 
     const lit = this.lastLit;
     if (lit && lit.end > 0 && lit.clock - lit.end <= 3 && Math.abs(clock - lit.end) <= 3) {
       const elapsed = Math.max(time - lit.time, lit.end - clock);
-      if (elapsed < HUB.scoreGrace - flight - .12) return 'grace';
+      if (elapsed < FRSIM_HUB.grace_s - FRSIM_HUB.count_s - RELEASE_S) return 'grace';
     }
     return null;
   }

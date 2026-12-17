@@ -1524,7 +1524,7 @@ Behind a HUB the world model now ignores the camera: believing it put 76 of the 
 
 **Standing still for two minutes.** Between the HUBs the follow camera is inside a HUB's net and reads no tag: the position is missing in 13-41% of frames within 0.8 m of the middle line there, and in under 1% everywhere else. The flipped camera is in the other HUB's net, and turning doesn't move it. `frsim_match_drive.py` now drives out sideways first (`leaving_the_net`).
 
-**Stuck.** The learned driver had no stall recovery. `Unstick` (frsim-driver.mjs) backs it off after 1.2 s of pushing without moving, or 4 s lit without moving or scoring, trying every way while turning. One simulated match wedged in our TOWER goes from 740 to 945.
+**Stuck.** The learned driver had no stall recovery. `Unstick` (frsim-driver.mjs) backs it off after 1.2 s of pushing without moving, or 7 s (4 until 2026-12-17) lit without moving or scoring, trying every way while turning. One simulated match wedged in our TOWER goes from 740 to 945.
 
 **"hud_score_misread_at_start" was the Winter Pass level.** The menu shows it where the HUD's score goes, and 37 of 40 matches began with a score of 32-34, so they didn't count. Scores read before the countdown are now dropped.
 
@@ -1593,6 +1593,120 @@ By period: AUTO 120, transition 82, shift 1 32, shift 2 269, shift 3 17, shift 4
 Twelve rounds later the trainer's check put round 444 ahead (1,034 against 1,001 for all three together). On the 40 held-out tracks it wasn't: 1,072, 1,011 and 941 against round 432's 1,073, 1,016 and 987. A check is 72 matches, so its best of several rounds is partly luck; score a new best on the held-out tracks before shipping it. Round 432 stays the driver.
 
 Training now holds back its next matches within about 10 s of a live batch starting (`room_for_live_play`). It used to look only between rounds, so the batch's first match ran short of CPU.
+
+### Its third live batch: 905, and five things FRSim does that the simulator didn't (2026-12-17)
+
+20 matches of PPO round 432 on 5bf07e0: 905 on average (±10), 811-972, all counted. Round 396 had averaged 825 counted the same way. The trainer recorded 891: 7 of the 20 were read before their last shots had landed (see `settled_score` below).
+
+What the robot saw was right. Against the replays of three of the matches its position was off by 0.03 m at the median (90%: 0.07 m), its heading by 1.2 degrees (5.4), its hopper by about 6 FUEL, and 94% of the FUEL it saw was there. The simulator still said 1,071. 53 replays at 30 frames a second, three of them this batch's, showed why:
+
+1. **FRSim's HUB counts a FUEL 2.5 s after it leaves the robot** (the middle half 2.4-2.6 s, from any distance), as it rolls out of the HUB; the simulator's counted it after 1.3 s. It scores if it is counted between our light coming on and 4.3 s after it goes out. So the first shot that scores leaves 2.5 s before the light, and the last 1.8 s after it (`FRSIM_HUB`).
+2. **The shooter slows down whenever the robot changes speed or direction.** Its aim leads the shot by the robot's velocity and has to catch up: 14 a second while the velocity is steady, 10.5 at 5.4-6.8 m/s2, 8.1 at 6.8-9, 5.9 at 9-11.4 and 2.1 past that. Turning costs nothing. Our driver nudges its sticks six times a second and fired 11.9 a second where the players fire 13.3 (`FRSIM_AIM`, fitted again the same day: see "Where live play loses its shots").
+3. **Shots miss with speed**: 1% standing still, 5-7% at 1 m/s, 10% at 1.6, 25% above 2, for the players as for us. The simulator missed almost none.
+4. **Passes get home from anywhere.** Of 4,519 passes 95% landed in our zone: 96% from within 1.1 m of the middle, 98% while turning faster than 3 rad/s. Our controller allowed them only from lanes round the HUBs, and live that blocked the trigger for 5 s of the two dark shifts.
+5. **FRSim takes a stick that is already held** the moment the robots are enabled. Every player is moving 0.07 s into AUTO. Ours waited for the HUD to say AUTO had begun (first moving 0.33-0.67 s in), spent the next third of a second going sideways because its starting spot counted as blocked, and moved 0.4-1.2 s into TELEOP, with a full hopper 1-2 m from home.
+
+With the first three in, round 432 scores 982 (±12) in the simulator, not 1,071, and its periods match the three replays:
+
+| | AUTO | Transition | Shift 1 | Shift 2 | Shift 3 | Shift 4 | End Game | Match |
+|---|---|---|---|---|---|---|---|---|
+| Live, the 3 matches with replays | 100 | 67 | 43 | 240 | 32 | 222 | 239 | **942** |
+| Simulator until now | 120 | 87 | 27 | 282 | 12 | 280 | 263 | **1,071** |
+| Simulator with 1-3 | 112 | 65 | 40 | 235 | 26 | 237 | 267 | **982** |
+
+**Where the points are.** Our three matches against 12 of the players' over 1,000:
+
+| A match | Ours | Players |
+|---|---|---|
+| Picked up in shifts 1 / 3 | 256 / 211 | 258 / 274 |
+| Passed home in shifts 1 / 3 | 148 / 92 | 160 / 163 |
+| FUEL lying at home as shifts 2 / 4 begin | 211 / 139 | 276 / 282 |
+| Shots from home in shifts 2 / 4 | 285 / 254 | 318 / 308 |
+| Shot in AUTO | 98 | 151 |
+
+In shift 3 ours was full after 7 s and then took in 9 FUEL every 2.5 s: it chose to hold its load 40-77% of the time through the first 8 s. The players pass from the start and never carry more than about 70.
+
+**What changed in how it plays:**
+
+- **Held starts** (`hold_starts`): the driver's own first move, worked out from where the robot is, is held through the countdown and the 3 s after AUTO (`ExpertCycles.holdStart`). `alongTrench` drives straight along a TRENCH where the move would cut its corner.
+- **Passing**: `passClear` asks only whether our HUB is dark and the robot stays out of our zone. `dark_pass_fill` (0.4) passes whatever the driver chose while the hopper is that full and over 8 s are left. In the simulator it now passes 386 a match, not 257, and takes in 1,502, not 1,350.
+- **Sticks between steps** (`DriverPolicy.between`): the driver still picks one of 13 steps, but drives between it and its neighbours by how likely each is. +32 (±15) over 32 tracks for round 516.
+- **Shots at the light's edges** use FRSim's 2.5 s and 4.3 s (`scoreTiming`).
+
+**More decisions a second don't help by themselves.** With the same total delay as live, round 432 at 12 frames a second scored -0 (±13) against 6, at 20 +4 (±17), and choosing 12 times a second +1 (±19). Live vision takes 58 ms a frame, so about 15 a second is the most it could do.
+
+**Training** starts some of its practice with a player driving (`GuidedStart`): the first 3-20 s of an opening, or 3-15 s from a player's own moment in a later period. It isn't the driver's choice, so it is learned from only where it turned out better than the driver expected (30-60% of it). The best openings push 80-100 FUEL home in front of a loaded robot and shoot 195 in AUTO.
+
+`settled_score` (frsim-train.py) reads the final score from the HUD after the buzzer when the results screen goes unread. Up to 65 points are still to come then: 2.5 s of shots on their way and a HUD read 2.2 s late.
+
+#### What a review found before it was played
+
+Four reviewers read the night's changes, and four more tried to refute what they found. What held up, and is fixed:
+
+| Found | What it did | Fix |
+|---|---|---|
+| `Unstick` counted the 3 s pause after AUTO as pushing | TELEOP began with the robot backing away from home for 0.8 s: in 7 of the 20 live matches of 2026-12-17, replayed through the new code | It forgets what it saw before a gap of 0.7 s. Now 0 of 20 |
+| Its 4 s without a point is shorter than a shot takes to show (2.5 s to count, 2.2 s to read) | It stopped 27 volleys in those 20 matches, 20 of them in End Game | 7 s, and an unread score doesn't count as none |
+| The countdown's held move starts the input watchdog early | A blink of lost focus during the countdown ended the match as AUTO began | The match loop starts a new one |
+| The simulator's clock was never part of a second old | The trigger opened up to a second later before a light than live | `clock_age_s` as LiveHud reports it. The trigger may go down 3.0 s before the light and comes up 1.35 s after it (`LEAD_S`, `RELEASE_S`, `edge_lead_s`, `edge_grace_s`) |
+| Standing still, the blended sticks asked for 0.2 m/s, which live play raises until the robot moves | 169 single-frame jolts of up to 0.9 m/s while shooting, in 20 matches | Standing still is exactly that |
+| Practice clips that start just after our light goes out had no grace | Shots FRSim counts scored nothing there | `startMoment` sets when the light went out |
+| Clips ended with FUEL still on its way | Their last 2.5 s of shots looked worthless | They play on for `COUNT_S`, and nothing is learned from those seconds |
+| `best.json` didn't say which rules its score came from | Round 480's 1,057 from before would have kept out every later driver | It keeps a hash of the simulator and settings; `ppo` checks the saved driver again when it differs |
+| A new best replaced the driver in the middle of a live batch | Matches recorded under the wrong version | It waits in `runs/driver/best-policy.json` until the batch ends |
+| The final score took any HUD read up to 70 points higher | A menu's 724 after a 697 | From 1.35 s after the buzzer it goes up by 16 at most. Over all 172 logs that keep these reads only the two wrong ones change |
+
+Together they are worth +11 (±9) over 80 tracks to a driver that hadn't practised with them.
+
+#### How FUEL rolls
+
+The best players' AUTO is one trip: they come home with about 95 FUEL aboard and 80 more rolling ahead of them, then shoot while they sweep it up, 195 shots by 20 s. Ours stood still to shoot its 115, left about 70 lying at home and went out again: 119.
+
+Our robot couldn't learn that in the simulator, for two reasons.
+
+1. **FUEL stopped too soon.** Over 8,558 rolls in six replays it slows by 0.23 m/s2 (0.40 at 3 m/s, from the air); the simulator had 0.36 and 0.53. A FUEL at 1 m/s rolls 2.2 m, not 1.4. The HUB's roll-out had been fitted to that by slowing it less than it should: FRSim's leaves the ramp at 1.3 m/s, the simulator's at 1.6. With both right (`FRSIM_FUEL`: 0.225 and 0.6) FUEL out of the HUB stops 2.4 m past its centre (2.6 live, 2.9 a player's), and round 432 still scores 981.
+2. **The guide drove behind the player.** `GuidedStart` steered by the sticks, with their lag, so it ran a second late, took the pile in and brought 30 home. It now moves the robot along the path itself (`carry`). From the same path it has 104 FUEL at home at 5 s, as the player had 102, and 163 points in AUTO, as they had 163.
+
+A driver that has never practised from there gets nothing more out of it yet: +6 (±16) when it takes over at 6 s, -85 at 14 s. That is what the training now in progress is for.
+
+The average of the networks after PPO rounds 573-612 scored 1,084 (±7) on the held-out tracks with all of the above in. Round 432 scored 981 (±12) in the same simulator and 905 live.
+
+#### Where live play loses its shots
+
+The three replays of the 2026-12-17 batch line up with their own logs to 4 cm, so for the first time the sticks, the robot and the shots could be put side by side (14 replays in all, at 30 frames a second).
+
+While it stands loaded at home with the light on, the best two players fire 13.8 and 13.6 shots a second. Ours fired 11.9. It isn't away or empty longer than they are. It turns back and forth:
+
+| A match, at home with the light on | Sharp turns | Shots lost to every sharp change |
+|---|---|---|
+| Players | 10 | 48 |
+| Round 432 live | 54 | 142 |
+| Round 432 in the simulator | 27 | 73 |
+
+Those 69 shots are the 76 points between its 981 in the simulator and its 905 live. Live, its choices reverse half as often again (31 a match against 20), and the robot answers each about a fifth more sharply. More noise or more delay in the simulator doesn't reproduce it.
+
+What changed:
+
+1. **The firing rule is steeper and no longer charged twice** (`FRSIM_AIM`). The simulator's own turret and flywheel also made a moving robot wait, 9 s a match, on top of a rule that has FRSim's in it already. A player's own path now fires what it fired in FRSim, within 2%.
+2. **The sticks glide** (`glide_s`, 0.08 s). While the driver shoots at home, each new choice is approached as a thumb would, about 60 times a second, in place of a jump every sixth of a second. Under live play's jitter that is worth 12 (±6) over 32 tracks; on the simulator's usual steadier robot a longer 0.1 s cost 18 (±9), so it is kept short.
+3. **Practice robots jitter too** (`vary_robot`): some answer the sticks more sharply and see themselves less steadily. Fed the same recorded live frames, round 708 turns back on itself 17.7 times a match and round 432 26.7.
+4. **The robot stays square between our wall and the TOWER** (`alongTower`). In 1 simulated match in 20 it turned in there, was pinned, and stood for 14 to 85 s. With it 1 in 70 does, for 4 to 10 s. It has not happened in 99 live matches.
+
+Two changes are for learning only. Exploring draws now have a memory (`EXPLORE_MEMORY`): drawn afresh six times a second they cancel out, and nothing ever tries pushing a pile for a whole second. And a quarter of the practice openings play AUTO at home as the driver plays late in shift 2 (`LateShift`). From 5 to 14 s of AUTO it parks among 60 FUEL and takes in none; shown shift 2's clock it sweeps as it shoots, and scores 148 in AUTO, not 116. It then stands empty as TELEOP begins, which is what it has to learn. AUTO is still 115.
+
+Tried and dropped: evolving an opening as a fixed path from the players' eleven. It got to 241 points by the end of the transition (the driver: 237), and to 155 when the physics step changed, because where FUEL comes to rest is chaotic. AUTO has to be driven by what the robot sees.
+
+**The driver as it stands** is PPO round 708. On the 40 held-out tracks:
+
+| | Average | Over 1,000 |
+|---|---|---|
+| Our field | 1,134 (±11), 841-1,219 | 38 of 40 |
+| Practice fields | 1,077 (±12), 904-1,188 | 32 of 40 |
+| A weaker robot | 1,017 (±10), 884-1,106 | 25 of 40 |
+
+In this simulator round 432 scores 1,032 (±19, 8 tracks), so it stands 127 above live, and about 1,000 live is a fair guess for round 708 if nothing here helps more live than it does in the simulator. Nothing here has been played live yet.
+
+Scores from before 2026-12-17 14:00 don't compare with later ones.
 
 ## Before the first run
 

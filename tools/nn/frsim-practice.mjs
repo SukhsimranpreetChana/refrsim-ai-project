@@ -95,6 +95,30 @@ export function startMoment(game, moment) {
   match.score.blue.autoFuel = 100;
   match.lastShift = match.shiftIndex();
   match.prevActive = { blue: match.hubActive('blue'), red: match.hubActive('red') };
+  // When our light went out, for the FUEL that still counts just after it. Until 2026-12-17 it scored nothing in a clip.
+  if (!match.prevActive.blue) match.lastDeactivate.blue = match.t - (moment.t - TELEOP_FROM - TIMING.transition) % (2 * TIMING.shift);
+}
+
+// The first load is home and the first shots can leave; late in shift 2 is this much further on (78 s is 20).
+const LATE_FROM_S = 5.3, LATE_BY_S = 58, HOME_X = -4;
+
+/**
+ * Plays AUTO at home as the driver plays late in shift 2 (--late-auto UNTIL, while exploring): it is shown that clock in
+ * place of its own. With 60 FUEL lying round it, it parked from 5 to 14 s of AUTO and took in none, then left for more;
+ * in shift 2 it sweeps as it shoots, and shown shift 2's clock round 660 scored 148 in AUTO, not 116. What it does not know
+ * is what to do next, empty as TELEOP begins. So it learns from these turns only where they turn out better, and from the
+ * rest of the opening by itself.
+ */
+export class LateShift {
+  constructor(driver, until) {
+    this.driver = driver;
+    this.until = until;
+  }
+
+  choose(_world, { x, t, seen }) {
+    if (!Number.isFinite(t) || t < LATE_FROM_S || t >= this.until || !(x < HOME_X)) return null;
+    return this.driver.choose(seen({ phase: 'shift2', t: t + LATE_BY_S })).action.slice(0, 3);
+  }
 }
 
 /**

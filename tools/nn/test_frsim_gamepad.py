@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from unittest import TestCase, main
 from unittest.mock import Mock, patch
 
-from frsim_match_drive import MatchDrive, VirtualXbox
+from frsim_match_drive import MatchDrive, VirtualXbox, glided
 
 
 def load_match():
@@ -145,6 +145,69 @@ class GamepadLeaseTest(TestCase):
                     finally:
                         drive.close('end')
                 self.assertEqual(drive.keys(), [])
+
+
+class GlideTest(TestCase):
+    PAD = {'right': 0., 'forward': .5, 'turn': .3, 'intake': True, 'score': True, 'outtake': False}
+
+    def speed(self, pad):
+        size = math.hypot(pad['right'], pad['forward'])
+        return max(0., size - .12) / .88
+
+    def test_the_stick_approaches_its_goal_in_robot_speed(self):
+        # The same law as the simulator's (frsim-live-flaws.test.mjs): two thirds of the way after the time constant.
+        sent, goal = self.PAD, {**self.PAD, 'forward': -.5, 'turn': -.2, 'score': False, 'glide_s': .15}
+        for _ in range(15):
+            sent = glided(sent, goal, .01)
+        full = self.speed(self.PAD)
+        self.assertAlmostEqual(self.speed(sent), full * abs(1 - 2 * (1 - math.exp(-1))), 6)
+        self.assertLess(sent['forward'], 0)
+        self.assertEqual((sent['turn'], sent['score']), (-.2, False), 'turning and the triggers act at once')
+        for _ in range(100):
+            sent = glided(sent, {**goal, 'forward': 0.}, .01)
+        self.assertEqual((sent['right'], sent['forward']), (0., 0.), 'and it comes to rest')
+
+    def test_a_live_pad_glides_between_frames_and_stops_when_frames_do(self):
+        keyboard, pad, sent = Keyboard(), Mock(), []
+        pad.apply.side_effect = lambda state: sent.append((time.monotonic(), None if state is None else state['forward']))
+        row = {'phase': 'shift2', 'position_x_m': -6., 'velocity_mps': (1., 0.)}
+        act = lambda **pad_: {'controls': {'keys': ['analog'], 'turn': 0., 'reasons': [], 'gamepad': {**self.PAD, **pad_}}}
+        drive = MatchDrive(keyboard, keyboard.window, 6., gamepad=pad)
+        try:
+            drive.observe(row, act(), time.monotonic())
+            start = time.monotonic()
+            drive.observe(row, act(forward=-.5, glide_s=.1), start)
+            time.sleep(.3)
+            moves = [f for t, f in sent if f is not None and t >= start]
+            self.assertGreater(len(moves), 6, 'it moves many times between two frames')
+            self.assertEqual(moves, sorted(moves, reverse=True), 'one way')
+            self.assertGreater(moves[0], .3, 'from where it was')
+            self.assertLess(moves[-1], -.4)
+            drive.observe(row, act(forward=.2), time.monotonic())
+            self.assertEqual(sent[-1][1], .2, 'without a glide it jumps')
+            drive.observe(row, act(forward=.5, glide_s=.1), time.monotonic())
+            deadline = time.monotonic() + 1.5
+            while time.monotonic() < deadline and drive.keys():
+                time.sleep(.015)
+            self.assertEqual(drive.keys(), [], 'the lease still runs out')
+            self.assertIsNone(drive.lease.goal)
+        finally:
+            drive.close('end')
+
+    def test_a_resting_robot_is_started_at_once(self):
+        keyboard, pad = Keyboard(), Mock()
+        drive = MatchDrive(keyboard, keyboard.window, 6., gamepad=pad)
+        try:
+            row = {'phase': 'shift2', 'position_x_m': -6., 'velocity_mps': (0., 0.)}
+            small = {'controls': {'keys': ['analog'], 'turn': 0., 'reasons': [], 'gamepad': {**self.PAD, 'forward': .2, 'glide_s': .15}}}
+            drive.observe(row, small, time.monotonic())
+            out = drive.observe(row, small, time.monotonic())
+            self.assertIn('drive_breakaway', out['events'])
+            self.assertAlmostEqual(pad.apply.call_args.args[0]['forward'], .3)
+            self.assertNotIn('glide_s', out['gamepad'])
+            self.assertIn('glide_s', small['controls']['gamepad'], 'the policy\'s own answer is left as it was')
+        finally:
+            drive.close('end')
 
 
 class BreakawayTest(TestCase):
@@ -355,8 +418,17 @@ class LiveRouteTest(TestCase):
             self.assertEqual((started['phase'], started['clock_s'], started['clock_source']), ('auto', 20, 'predicted'))
             self.assertAlmostEqual(started['clock_age_s'], .2)
             self.assertEqual(between(14.3)['clock_s'], 19)
+            self.assertEqual([hud.coming_start(t) for t in (10.5, 11.5, 12.9, 16.)], [None, 'auto', 'auto', None],
+                             'the first move is held through the countdown, not for ever')
             confirmed = capture('auto', 19, 14.4)
             self.assertEqual((confirmed['phase'], confirmed['clock_source']), ('auto', 'hud'))
+
+            # AUTO's end is known from the seconds read soonest after they showed: 33.2, though one read says 33.8, and one,
+            # misread, 32.
+            for clock, stamp in ((18, 15.1), (17, 16.8), (16, 16.), (1, 32.2), (0, 33.1)):
+                capture('auto', clock, stamp)
+            self.assertAlmostEqual(hud.auto_end, 33.1)
+            self.assertEqual([hud.coming_start(t) for t in (33.5, 34.5, 36.5)], [None, 'transition', 'transition'])
 
             # A HUD that stops reading isn't carried into AUTO.
             hud = match.LiveHud(Mock())

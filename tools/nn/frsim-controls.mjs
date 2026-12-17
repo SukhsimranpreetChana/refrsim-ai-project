@@ -34,11 +34,12 @@ export const turnStick = omega => Math.abs(omega) < .05 ? 0
   : Math.sign(omega) * Math.min(1, STICK_DEADBAND + Math.abs(omega) / STICK_TURN_GAIN);
 
 /**
- * The executed command as gamepad axes. exact: allow for the sticks' dead zone, so the robot moves and turns as fast as
+ * The executed command as gamepad axes. A glide_s in it goes along: the sticks get there by that time constant
+ * (frsim_match_drive.py glided; the simulator's is LiveFlaws.drive). exact: allow for the sticks' dead zone, so the robot moves and turns as fast as
  * asked. The learned driver does; the route and the adaptive controller were tuned live without it.
  */
 export function gamepadControl(control, input, robot, maxSpeed, { exact = false } = {}) {
-  const { vx, vz, omega, intake, shoot, pass, outtake } = control.executed;
+  const { vx, vz, omega, intake, shoot, pass, outtake, glide_s: glide } = control.executed;
   const forward = input.drive_frame === 'robot'
     ? Number.isFinite(input.yaw_rad) && [Math.cos(robot.yaw), -Math.sin(robot.yaw)]
     : cameraAxes(input);
@@ -54,7 +55,8 @@ export function gamepadControl(control, input, robot, maxSpeed, { exact = false 
     ahead *= scale;
   }
   return { ...control, reasons, gamepad: { right, forward: ahead,
-    turn: exact ? turnStick(omega) : clamp(omega / GAMEPAD_TURN_RATE, -1, 1), intake, score: shoot || pass, outtake } };
+    turn: exact ? turnStick(omega) : clamp(omega / GAMEPAD_TURN_RATE, -1, 1), intake, score: shoot || pass, outtake,
+    ...(glide ? { glide_s: glide } : {}) } };
 }
 
 export function blueBumperEdge(yaw) {

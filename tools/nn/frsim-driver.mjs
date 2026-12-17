@@ -16,9 +16,9 @@
 // The choices cap what training can reach: --driver-policy route plays the route through them. These score 733 of its
 // 742 on held-out tracks. An earlier version chose a 1 m grid cell, one of 3 headings and one of 2 speeds twice a
 // second, and scored 437.
-import { BLUE, HALF_L, HALF_W } from '../../js/constants.js';
+import { BLUE, HALF_L, HALF_W, TOWER } from '../../js/constants.js';
 import { NavGrid, underTrench } from '../../js/nav.js';
-import { blueBumperEdge, feedLane, GAMEPAD_TURN_RATE } from './frsim-controls.mjs';
+import { blueBumperEdge, GAMEPAD_TURN_RATE } from './frsim-controls.mjs';
 import { PERIOD_ENDS } from './frsim-edges.mjs';
 import { cellCentre as worldCell } from './frsim-fuel-world.mjs';
 
@@ -104,10 +104,14 @@ export function actionFor(control, yaw, speed) {
     executed.shoot || executed.pass ? 1 : 0];
 }
 
-/** The command for a choice, held until the next: field speed, a turn toward the heading, intake on, fire if chosen. */
-export function driverCommand(robot, input, action, speed, previousOmega = 0) {
-  const [i, j, k, fire] = action;
-  let vx = SPEEDS[i] * speed, vz = SPEEDS[j] * speed;
+/**
+ * The command for a choice, held until the next: field speed, a turn toward the heading, intake on, fire if chosen.
+ * fine: the same choice between its steps (DriverPolicy.choose), to drive by in its place.
+ */
+export function driverCommand(robot, input, action, speed, previousOmega = 0, fine = null) {
+  const [i, j, , fire] = action, k = fine?.[2] ?? action[2], stands = !SPEEDS[i] && !SPEEDS[j];
+  // Standing still is standing still: live, a stick a little over is raised until the robot moves, at 0.9 m/s.
+  let vx = stands ? 0 : (fine?.[0] ?? SPEEDS[i]) * speed, vz = stands ? 0 : (fine?.[1] ?? SPEEDS[j]) * speed;
   const limit = Math.max(1, Math.hypot(vx, vz) / speed);
   vx /= limit;
   vz /= limit;
@@ -121,17 +125,56 @@ export function driverCommand(robot, input, action, speed, previousOmega = 0) {
 
 /** Whether the next quarter second of this command keeps the robot clear of walls and structures. */
 export function clearAhead(robot, input, { vx, vz }) {
-  const { x, z } = robot.pos, px = x + .24 * vx, pz = z + .24 * vz;
+  let { x, z } = robot.pos;
+  // FRSim starts 4414 0.40 m from the side wall, a few cm past the grid's last free square, and the players drive off
+  // along the wall from there. It counted as blocked, so until 2026-12-17 every match began with a third of a second
+  // sideways, off the wall.
+  if (Math.abs(z) > HALF_W - .42 && Math.abs(z) < HALF_W - .36 && vz * z <= 0) z = Math.sign(z) * (HALF_W - .42);
+  const px = x + .24 * vx, pz = z + .24 * vz;
   return tight.free(x, z) && tight.free(px, pz) && (input.trench_open === true || !underTrench(px, pz, .12));
 }
 
-const FREE_PUSH = .25, STUCK_M = .12, STUCK_S = 1.2, IDLE_S = 4, BACK_OFF_S = .8, GIVES_S = .4, TURN_STEPS = 4;
+/**
+ * The command, or straight along the TRENCH at the same speed where it would cut the corner into the TRENCH's arm or the
+ * side wall. Every match starts under one, and the detour around "an obstacle" there led sideways.
+ */
+export function alongTrench(robot, input, command) {
+  const { x, z } = robot.pos, { vx, vz } = command;
+  if (!underTrench(x, z, .30) || Math.abs(vx) < 1 || clearAhead(robot, input, command)) return command;
+  const along = { ...command, vx: Math.sign(vx) * Math.hypot(vx, vz), vz: 0 };
+  return clearAhead(robot, input, along) ? along : command;
+}
+
+// Between our wall and the TOWER's uprights (a robot's centre): how far out, and how far to either side of its middle.
+const TOWER_LANE_X = -7.25, TOWER_LANE_HALF = .95, TOWER_Z = HALF_W - TOWER.fy, TOWER_SQUARE = .7;
+
+/**
+ * The command, held square to our wall while the robot is between it and the TOWER's uprights. There is room for its width
+ * and a hand: sweeping along the wall it fits, but turned 20 degrees on the way it was pinned, and neither backing off nor
+ * raising the intake got it out. 1 simulated match in 20 stood there for 14 to 85 s (2026-12-17: 461 points in place of
+ * 1,062); with this 1 in 70 does, for 4 to 10 s, when it was already turning as it came in. None of 99 live matches did.
+ * Coming in from the front it is turned further than TOWER_SQUARE from that, and is left alone.
+ */
+export function alongTower(robot, input, command) {
+  const { x, z } = robot.pos, { yaw } = robot;
+  if (x > TOWER_LANE_X || Math.abs(z - TOWER_Z) > TOWER_LANE_HALF || !Number.isFinite(input.yaw_rad)) return command;
+  const square = Math.sign(Math.sin(yaw)) * Math.PI / 2, off = angleError(square, yaw);
+  return Math.abs(off) > TOWER_SQUARE ? command
+    : { ...command, omega: clamp(TURN_GAIN * off, -GAMEPAD_TURN_RATE, GAMEPAD_TURN_RATE) };
+}
+
+const FREE_PUSH = .25, STUCK_M = .12, STUCK_S = 1.2, IDLE_S = 7, BACK_OFF_S = .8, GIVES_S = .4, TURN_STEPS = 4,
+  LOOKED_AWAY_S = .7;
 
 /**
  * Backs the robot off when it is stuck, turning as it goes: it has pushed for a while without moving, or stood for
  * longer with our HUB lit and nothing scored. The same view gives the same choice, so nothing else ends it: in one
  * simulated match it wedged between our TOWER's uprights, 17 degrees round from how it went in, and stayed there from
  * shift 4 to the end (740 points, 0 in End Game). A way that gives nothing is left for the next at once.
+ *
+ * A volley's first point shows 4.7 s after its first FUEL leaves (2.5 s to count, 2.2 s to read), so IDLE_S is longer. At
+ * 4 s it stopped 27 volleys in 20 live matches (2026-12-17), most of them in End Game. And it forgets what it saw before
+ * a gap: the pause after AUTO counted as 3 s of pushing, and TELEOP began with the robot backing away from home.
  */
 export class Unstick {
   constructor() {
@@ -140,11 +183,15 @@ export class Unstick {
     this.score = null;      // the last score, and when it last rose
     this.move = null;       // the way out: { choice: [right, forward, heading], at, until, x, z }
     this.tries = 0;
+    this.last = null;       // when it last looked
   }
 
   /** The speeds and heading to choose in place of the driver's, or null. lit: our HUB is. score: ours on the HUD. */
   update({ x, z }, now, [i, j], { yaw = 0, lit = false, score = null } = {}) {
+    if (now - (this.last ?? now) > LOOKED_AWAY_S) this.from = this.pushing = this.move = this.score = null;
+    this.last = now;
     if (!this.score || (score ?? 0) > this.score.points) this.score = { points: score ?? 0, t: now };
+    else if (score === null) this.score.t = now;      // unread: that says nothing about the volley
     const move = this.move;
     if (move) {
       const gives = Math.hypot(x - move.x, z - move.z) > .05;
@@ -178,14 +225,17 @@ export class Unstick {
   }
 }
 
-/** Whether a pass home is safe now: out of our zone with our HUB dark, and still lined up where the robot is heading. */
-export function passClear(robot, input, { vx, vz, omega }) {
+/**
+ * Whether the trigger passes home now: out of our zone, and staying out while the press lasts, with our HUB dark. FRSim's
+ * passes get there from anywhere: of 4,519 in 15 replays 95% landed in our zone, 96% from within 1.1 m of the middle and
+ * 98% while turning faster than 3 rad/s. Until 2026-12-17 lanes round the HUBs, the middle and turning were ruled out;
+ * live that blocked the trigger for 5 s of each two dark shifts, with a full hopper that could take in nothing more.
+ */
+export function passClear(robot, input, { vx }) {
   const { x, z } = robot.pos;
-  if (input.inside_blue_zone !== false || input.hub_lights?.blue !== false || input.hub_lights?.red !== true
-      || !/^shift[1-4]$/.test(input.phase ?? '') || underTrench(x, z, .32) || Math.abs(omega) >= 3.6) return false;
-  const [ux, uz] = input.velocity_mps ?? [0, 0];
-  const px = x + .42 * Math.min(vx, ux, 0), pz = z + .42 * (Math.abs(vz) > Math.abs(uz) ? vz : uz);
-  return px > blueBumperEdge(input.yaw_rad) + .50 && z * pz > 0 && feedLane(x, z, true) && feedLane(px, pz, true);
+  if (input.inside_blue_zone !== false || input.hub_lights?.blue !== false || input.hub_lights?.red === false
+      || !/^shift[1-4]$/.test(input.phase ?? '') || underTrench(x, z, .32)) return false;
+  return x + .42 * Math.min(vx, input.velocity_mps?.[0] ?? 0, 0) > blueBumperEdge(input.yaw_rad) + .15;
 }
 
 function dense(x, { w, b }) {
@@ -206,16 +256,40 @@ function softmax(logits) {
   return exp.map(e => e / total);
 }
 
+/** The share of a normal distribution below z (Abramowitz and Stegun 26.2.17). */
+function normalShare(z) {
+  const t = 1 / (1 + .2316419 * Math.abs(z));
+  const tail = Math.exp(-z * z / 2) / Math.sqrt(2 * Math.PI)
+    * t * (.319381530 + t * (-.356563782 + t * (1.781477937 + t * (-1.821255978 + t * 1.330274429))));
+  return z > 0 ? 1 - tail : tail;
+}
+
 /** The exported network (frsim-driver.py): tanh hidden layers, one softmax head per choice, and a value head. */
 export class DriverPolicy {
-  constructor(net, { explore = false, random = Math.random } = {}) {
+  /** memory: how much like the last one each exploring draw is (draw). */
+  constructor(net, { explore = false, random = Math.random, memory = 0 } = {}) {
     if (net.obs_dim !== DRIVER_OBS_DIM || net.heads?.join() !== HEADS.join()) {
       throw new Error('The driver policy was trained for different observations or choices');
     }
     this.net = net;
     this.explore = explore;
     this.random = random;
+    this.memory = memory;
+    this.leaning = HEADS.map(() => null);
     this.steps = [];
+  }
+
+  /**
+   * The random number a head's choice is drawn with. Each choice stays as likely as the network says, but with a memory a
+   * leaning lasts (0.7: about half a second). Drawn afresh six times a second the leanings cancel out, and nothing ever
+   * tries pushing a pile for a whole second.
+   */
+  draw(head) {
+    const fresh = this.random();
+    if (!this.memory) return fresh;
+    const normal = Math.sqrt(-2 * Math.log(1 - fresh)) * Math.cos(2 * Math.PI * this.random()), last = this.leaning[head];
+    this.leaning[head] = last === null ? normal : this.memory * last + Math.sqrt(1 - this.memory ** 2) * normal;
+    return normalShare(this.leaning[head]);
   }
 
   evaluate(obs) {
@@ -231,14 +305,15 @@ export class DriverPolicy {
     return { heads, value: dense(h, this.net.value)[0] };
   }
 
-  choose(obs) {
-    const { heads, value } = this.evaluate(obs);
+  /** greedy: the likeliest choice of each, even while exploring (a held start: nothing is learned from it). */
+  choose(obs, _answer = null, { greedy = false } = {}) {
+    const { heads, value } = this.evaluate(obs), sampling = this.explore && !greedy;
     const action = [];
     let logp = 0;
-    for (const p of heads) {
+    for (const [head, p] of heads.entries()) {
       let k = p.indexOf(Math.max(...p));
-      if (this.explore) {
-        const r = this.random();
+      if (sampling) {
+        const r = this.draw(head);
         let acc = 0;
         k = p.findIndex(v => (acc += v) >= r);
         if (k < 0) k = p.length - 1;
@@ -246,7 +321,27 @@ export class DriverPolicy {
       action.push(k);
       logp += Math.log(Math.max(p[k], 1e-8));
     }
-    return { action, logp, value };
+    return { action, logp, value, fine: sampling ? null : this.between(heads, action) };
+  }
+
+  /**
+   * The sticks and heading between the likeliest step and its neighbours, by how likely each is. Played as whole steps
+   * the choice flickers between neighbours, and every change of speed costs FRSim's 4414 shots. Round 516 scored 1,053
+   * this way and 1,020 in whole steps (32 tracks, +32 ±15).
+   */
+  between(heads, action) {
+    const near = (p, k, at, wrap) => {
+      let weight = 0, sum = 0;
+      for (const n of [-1, 0, 1]) {
+        const i = wrap ? (k + n + p.length) % p.length : k + n;
+        if (!(p[i] > 0)) continue;
+        weight += p[i];
+        sum += p[i] * at(i, n);
+      }
+      return sum / weight;
+    };
+    return [near(heads[0], action[0], i => SPEEDS[i]), near(heads[1], action[1], i => SPEEDS[i]),
+      action[2] + near(heads[2], action[2], (_, n) => n, true)];
   }
 }
 
